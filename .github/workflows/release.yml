@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Flatpak bundle
         run: tools/vivid.sh flatpak build
-      - name: Verify scene release configuration
+      - name: Verify release decoders and scene configuration
         shell: bash
         run: |
           ROOT_DIR="${GITHUB_WORKSPACE}/producer"
@@ -74,6 +74,14 @@ jobs:
           import sys
 
           build = pathlib.Path(sys.argv[1])
+          # Development builds can omit hardware decoding. Release both backends
+          # for video files and for videos embedded in scenes.
+          for kind in ("scene", "video"):
+              worker = (build.parent / kind / "out" / f"vivid-{kind}-renderer").read_bytes()
+              for library in (b"libgstcuda-1.0.so", b"libgstva-1.0.so"):
+                  if library not in worker:
+                      sys.exit(f"Release {kind} worker missing {library.decode()}")
+
           cache = {}
           for line in (build / "CMakeCache.txt").read_text().splitlines():
               if line and not line.startswith(("#", "//")) and "=" in line:
@@ -163,6 +171,11 @@ jobs:
           image="./Vivid-${VIVID_APPIMAGE_VERSION}-${VIVID_BUILD_ARCH}.AppImage"
           VIVID_PRODUCER_ONLY=1 "${image}" --appimage-extract-and-run --help | grep -- --renderer-registry
           "${image}" --appimage-extract
+          for kind in scene video; do
+            for backend in cuda va; do
+              readelf -d "AppDir/.bin/vivid-${kind}-renderer" | grep -F "libgst${backend}-1.0.so"
+            done
+          done
           # Load the packaged plugin directly. Its decoder factories are
           # registered only when a compatible NVIDIA driver and GPU are present.
           GST_PLUGIN_SYSTEM_PATH_1_0= GST_REGISTRY_1_0="${PWD}/gst-check.bin" \
