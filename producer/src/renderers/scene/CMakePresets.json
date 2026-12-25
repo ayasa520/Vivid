@@ -30,8 +30,7 @@
   "buildPresets": [
     {
       "name": "debug",
-      "configurePreset": "debug",
-      "targets": ["vivid-scene-renderer", "VividScene", "scene_identity_test", "lockstep_contract_test"]
+      "configurePreset": "debug"
     },
     {
       "name": "release",
