@@ -148,7 +148,7 @@ jobs:
             meson ninja patchelf glib2-devel libatomic \
             json-glib gdk-pixbuf2 pango lz4 libdrm mesa libglvnd libva \
             vulkan-headers vulkan-icd-loader ffnvcodec-headers \
-            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va \
+            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va gst-libav \
             alsa-lib libpulse nss libcups at-spi2-core libxcomposite \
             libxdamage libxrandr libxkbcommon
       - uses: actions/checkout@v4
@@ -167,6 +167,11 @@ jobs:
           # registered only when a compatible NVIDIA driver and GPU are present.
           GST_PLUGIN_SYSTEM_PATH_1_0= GST_REGISTRY_1_0="${PWD}/gst-check.bin" \
             gst-inspect-1.0 "${PWD}/AppDir/lib/gstreamer-1.0/libgstnvcodec.so"
+          # These decoders must be usable even on runners without a GPU.
+          for decoder in avdec_h264 avdec_h265 vp9dec av1dec; do
+            GST_PLUGIN_SYSTEM_PATH_1_0="${PWD}/AppDir/lib/gstreamer-1.0" \
+              GST_REGISTRY_1_0="${PWD}/gst-check.bin" gst-inspect-1.0 --exists "${decoder}"
+          done
           export SHARUN_DIR="${PWD}/AppDir" PYTHONHOME="${PWD}/AppDir"
           AppDir/bin/python3 AppDir/share/vivid-producer/webui/vivid_webui_server.py --help
           for kind in scene video web; do

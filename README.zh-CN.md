@@ -41,8 +41,12 @@ chmod +x ./Vivid-1.0.6-x86_64.AppImage
 ```
 
 AppImage 使用宿主机的显卡驱动，配置默认保存在 `~/.config/vivid-producer`，
-与 Flatpak 分开。NVIDIA 视频硬解需要驱动提供 CUDA 和 `libnvcuvid.so.1`。
-仅提供 V4L2 解码接口的 Jetson 设备无法使用这条解码路径。
+与 Flatpak 分开。
+
+播放 MP4 文件和场景内嵌视频时，Vivid 会优先使用所选显卡上兼容的 NVDEC 或
+VA-API 解码器。NVIDIA 硬解需要驱动提供 CUDA 和 `libnvcuvid.so.1`。
+硬件不支持当前视频格式、缺少硬解插件，或 Jetson 只提供 V4L2 解码接口时，
+Vivid 会尝试软件解码。渲染仍需设备支持 Vulkan 和 DMA-BUF。
 
 ### Flatpak 渲染端
 

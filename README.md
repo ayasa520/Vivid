@@ -43,9 +43,13 @@ chmod +x ./Vivid-1.0.6-x86_64.AppImage
 ```
 
 The AppImage uses the host GPU drivers and stores settings in
-`~/.config/vivid-producer` by default, separately from Flatpak. NVIDIA video
-decoding requires a driver providing CUDA and `libnvcuvid.so.1`. Jetson devices
-that only expose the V4L2 decoder cannot use this path.
+`~/.config/vivid-producer` by default, separately from Flatpak.
+
+For MP4 files and videos embedded in scenes, Vivid prefers a compatible
+NVDEC or VA-API decoder on the selected GPU. NVIDIA hardware decoding needs
+CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
+tries a software decoder, including on Jetson systems with only V4L2 decoding.
+Rendering still requires Vulkan and DMA-BUF support.
 
 ### Flatpak producer
 
