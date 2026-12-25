@@ -1200,7 +1200,7 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
     };
     VkSubresourceLayout plane_layout {
         .offset = static_cast<VkDeviceSize>(plane_offset),
-        .size = static_cast<VkDeviceSize>(plane_stride) * height,
+        .size = 0, // Explicit DRM modifier layouts take only offset and row pitch for 2D images.
         .rowPitch = static_cast<VkDeviceSize>(plane_stride),
         .arrayPitch = 0,
         .depthPitch = 0,
