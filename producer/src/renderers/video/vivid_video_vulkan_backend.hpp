@@ -150,6 +150,7 @@ struct VividVideoCudaSyncInterop
 
 struct VividVideoVulkanImportedImage
 {
+    GstBuffer* buffer { nullptr };
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
     VkDeviceMemory memory { VK_NULL_HANDLE };
@@ -207,6 +208,10 @@ struct VividVideoVulkanBackend
     VividVideoCudaSyncInterop cuda_sync;
     VividVideoCudaExternalBuffer cuda_rgba_buffer;
 #endif
+
+    // An imported fd keeps the allocation alive. The GstBuffer also
+    // reserves its decoder surface until the GPU has finished reading it.
+    VividVideoVulkanImportedImage pending_import;
 
     // Allocated only for software decoding, shared across export slots.
     VkBuffer staging_buffer { VK_NULL_HANDLE };
@@ -283,6 +288,6 @@ struct VividVideoVulkanBackend
 
     std::optional<VividVideoVulkanImportedImage>
     import_video_frame(const wallpaper::video::FrameFormat& format, GstBuffer* buffer);
-    bool submit_imported_image(const VividVideoVulkanImportedImage& source,
-                               VideoFillMode fill_mode);
+    bool submit_imported_image(VividVideoVulkanImportedImage&& source,
+                               VideoFillMode fill_mode, int& acquire_fd);
 };

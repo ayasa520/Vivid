@@ -338,6 +338,7 @@ VividVideoVulkanImportedImage::operator=(VividVideoVulkanImportedImage&& other) 
     if (this == &other)
         return *this;
     reset();
+    buffer = std::exchange(other.buffer, nullptr);
     device = std::exchange(other.device, VK_NULL_HANDLE);
     image = std::exchange(other.image, VK_NULL_HANDLE);
     memory = std::exchange(other.memory, VK_NULL_HANDLE);
@@ -371,6 +372,7 @@ VividVideoVulkanImportedImage::reset()
             memory = VK_NULL_HANDLE;
         }
     }
+    gst_clear_buffer(&buffer);
     device = VK_NULL_HANDLE;
     format = VK_FORMAT_UNDEFINED;
     width = 0;
@@ -408,6 +410,7 @@ VividVideoVulkanBackend::release_output()
     // releasing the resources whose size depends on the old output.
     if (device)
         (void)vkDeviceWaitIdle(device);
+    pending_import.reset();
     if (staging_mapped) vkUnmapMemory(device, staging_memory);
     if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);
     if (staging_memory) vkFreeMemory(device, staging_memory, nullptr);
@@ -1741,18 +1744,20 @@ VividVideoVulkanBackend::import_video_frame(const wallpaper::video::FrameFormat&
                   static_cast<guint64>(modifier), vk_result_name(status));
         return std::nullopt;
     }
+    result.buffer = gst_buffer_ref(buffer);
     return result;
 }
 
 bool
-VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedImage& source,
-                                                   VideoFillMode fill_mode)
+VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& source,
+                                                VideoFillMode fill_mode, int& acquire_fd)
 {
     auto& backend = *this;
-    const VkCommandBuffer command_buffer = uploads.front().command;
-    if (backend.device == VK_NULL_HANDLE || command_buffer == VK_NULL_HANDLE ||
-        !source)
+    auto& upload = uploads.front();
+    const VkCommandBuffer command_buffer = upload.command;
+    if (!command_buffer || !source || !upload.wait(device))
         return false;
+    pending_import.reset();
 
     VividVideoVulkanExportImage& target = backend.in_progress_image();
     if (!target)
@@ -2028,24 +2033,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     if (result != VK_SUCCESS)
         return false;
 
-    VkSubmitInfo submit_info {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .pNext = nullptr,
-        .waitSemaphoreCount = 0,
-        .pWaitSemaphores = nullptr,
-        .pWaitDstStageMask = nullptr,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &command_buffer,
-        .signalSemaphoreCount = 0,
-        .pSignalSemaphores = nullptr,
-    };
-    result = vkQueueSubmit(backend.graphics_queue, 1, &submit_info, VK_NULL_HANDLE);
-    if (result != VK_SUCCESS)
+    if (!submit_upload(upload, false, acquire_fd))
         return false;
-    result = vkQueueWaitIdle(backend.graphics_queue);
-    if (result != VK_SUCCESS)
-        return false;
-
+    if (upload.pending)
+        pending_import = std::move(source);
     backend.mark_frame_ready();
     return true;
 }

@@ -1585,7 +1585,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
             return false;
         }
 
-        if (!self->vulkan.submit_imported_image(imported.value(), self->fill_mode)) {
+        const auto width = imported->width;
+        const auto height = imported->height;
+        const bool linear = imported->supports_linear_filter();
+        if (!self->vulkan.submit_imported_image(std::move(*imported), self->fill_mode, acquire_fd)) {
             g_warning("VividVideoProducer: failed to submit VA frame into DMA-BUF ring");
             return false;
         }
@@ -1594,15 +1597,15 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         if (!self->logged_first_upload) {
             const VideoFitParameters fit =
                 compute_video_fit_parameters(self->fill_mode,
-                                             imported->width,
-                                             imported->height,
+                                             width,
+                                             height,
                                              self->width,
                                              self->height);
             g_message("VividVideoProducer: first GPU VA video frame uploaded src=%ux%u "
                       "dst=%ux%u fill=%s draw=%ux%u+%d+%d step=%.3fx%.3f filter=%s "
                       "minify-steps=%u decoder=%s samples=%" G_GUINT64_FORMAT,
-                      imported->width,
-                      imported->height,
+                      width,
+                      height,
                       self->width,
                       self->height,
                       fill_mode_name(self->fill_mode),
@@ -1612,7 +1615,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
                       fit.dst_y,
                       fit.step_x_fp / 65536.0,
                       fit.step_y_fp / 65536.0,
-                      imported->supports_linear_filter() ? "linear" : "nearest",
+                      linear ? "linear" : "nearest",
                       self->vulkan.last_downsample_steps,
                       decoder.factory.c_str(),
                       self->uploaded_samples);
