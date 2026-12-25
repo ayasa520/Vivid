@@ -61,7 +61,7 @@ struct VividVideoVulkanExportRequest
 enum class VideoFrameTransferPath
 {
     None,
-    CudaNv12,
+    CudaYuv420,
     VaMemoryBgra,
 };
 
@@ -133,7 +133,7 @@ struct VividVideoCudaExternalBuffer
 };
 
 /*
- * GPU-side ordering between the CUDA NV12->RGBA kernel and the Vulkan
+ * GPU-side ordering between the CUDA YUV420->RGBA kernel and the Vulkan
  * buffer->image copy, replacing the historical CuStreamSynchronize +
  * vkQueueWaitIdle CPU stalls:
  *

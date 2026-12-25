@@ -78,7 +78,7 @@ CUresult CUDAAPI CuCtxSynchronize(void);
 
 /*
  * CUDA conversion stays in the producer because it is part of the video sample
- * upload path: NVDEC gives NV12 CUDAMemory, this kernel scales/crops into the
+ * upload path: NVDEC gives NV12 or P010 CUDAMemory, this kernel scales/crops into the
  * backend-owned transfer buffer, and the Vulkan backend publishes that buffer
  * into the stable DMA-BUF ring.
  *
@@ -99,12 +99,12 @@ CUresult CUDAAPI CuCtxSynchronize(void);
  * fixed-point terms of the limited/full range YCbCr->RGB matrix chosen by the
  * host from the stream's colorimetry.
  */
-constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
+constexpr char kYuv420ToRgbaScaleCudaPtx[] = R"ptx(
 .version 6.0
 .target sm_52
 .address_size 64
 
-.visible .entry VividNv12ToRgbaScale(
+.visible .entry VividYuv420ToRgbaScale(
     .param .u64 y_plane_param,
     .param .u64 uv_plane_param,
     .param .u64 rgba_param,
@@ -135,7 +135,8 @@ constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
     .param .s32 r_v_param,
     .param .s32 g_u_param,
     .param .s32 g_v_param,
-    .param .s32 b_u_param
+    .param .s32 b_u_param,
+    .param .u32 sample_bytes_param
 )
 {
     .reg .pred %p<16>;
@@ -173,6 +174,8 @@ constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
     ld.param.s32 %r110, [g_u_param];
     ld.param.s32 %r111, [g_v_param];
     ld.param.s32 %r112, [b_u_param];
+    ld.param.u32 %r122, [sample_bytes_param];
+    cvt.u64.u32 %rd24, %r122;
 
     mov.u32 %r16, %ctaid.x;
     mov.u32 %r17, %ntid.x;
@@ -320,6 +323,8 @@ LOOP_X:
     min.u32 %r52, %r52, %r48;
     sub.u32 %r56, %r36, %r51;
 
+    mul.lo.u32 %r30, %r30, %r122;
+    mul.lo.u32 %r32, %r32, %r122;
     add.u32 %r40, %r118, %r30;
     cvt.u64.u32 %rd21, %r40;
     add.u64 %rd21, %rd1, %rd21;
@@ -349,29 +354,31 @@ LOOP_X:
 
     shl.b32 %r58, %r50, 1;
     shl.b32 %r59, %r52, 1;
+    mul.lo.u32 %r58, %r58, %r122;
+    mul.lo.u32 %r59, %r59, %r122;
     add.u32 %r60, %r120, %r58;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r61, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r62, [%rd23];
     add.u32 %r60, %r120, %r59;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r63, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r64, [%rd23];
     add.u32 %r60, %r121, %r58;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r65, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r66, [%rd23];
     add.u32 %r60, %r121, %r59;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r67, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r68, [%rd23];
 
     mul.lo.u32 %r69, %r61, %r56;
@@ -699,6 +706,7 @@ enum class VideoCodecKind
 {
     Unknown,
     H264,
+    H265,
     Mpeg4,
 };
 
@@ -708,6 +716,8 @@ video_codec_kind_name(VideoCodecKind kind)
     switch (kind) {
     case VideoCodecKind::H264:
         return "h264";
+    case VideoCodecKind::H265:
+        return "h265";
     case VideoCodecKind::Mpeg4:
         return "mpeg4-part2";
     case VideoCodecKind::Unknown:
@@ -729,6 +739,8 @@ video_codec_kind_from_caps(const GstCaps* caps)
 
     if (g_str_equal(name, "video/x-h264"))
         return VideoCodecKind::H264;
+    if (g_str_equal(name, "video/x-h265"))
+        return VideoCodecKind::H265;
 
     if (g_str_equal(name, "video/mpeg")) {
         gint mpegversion = 0;
@@ -921,14 +933,14 @@ select_va_element_factory_for_render_node(const char* render_node,
 bool
 is_cuda_transfer_path(VideoFrameTransferPath path)
 {
-    return path == VideoFrameTransferPath::CudaNv12;
+    return path == VideoFrameTransferPath::CudaYuv420;
 }
 
 const char*
 video_transfer_path_name(VideoFrameTransferPath path)
 {
     switch (path) {
-    case VideoFrameTransferPath::CudaNv12: return "cuda-nv12-to-vulkan-dmabuf";
+    case VideoFrameTransferPath::CudaYuv420: return "cuda-yuv420-to-vulkan-dmabuf";
     case VideoFrameTransferPath::VaMemoryBgra: return "va-bgra-to-vulkan-dmabuf";
     case VideoFrameTransferPath::None: return "none";
     }
@@ -1242,7 +1254,7 @@ configure_decoder_ranks(VividGpuDecoderRoute route)
     }
 
     /*
-     * NVIDIA route: stateful nvh264dec is the stable default, the stateless
+     * NVIDIA route: the stateful decoder is the stable default, the stateless
      * decoder stays enabled one rank below as an alternate decoder for the
      * same selected CUDA device when the stateful element is missing from this
      * nvcodec build.
@@ -1253,8 +1265,8 @@ configure_decoder_ranks(VividGpuDecoderRoute route)
     set_plugin_decoder_ranks("nvcodec", preferred_rank, true);
 }
 
-constexpr const char* kCudaNv12SinkCaps =
-    "video/x-raw(memory:CUDAMemory),format=(string)NV12";
+constexpr const char* kCudaYuv420SinkCaps =
+    "video/x-raw(memory:CUDAMemory),format=(string){NV12,P010_10LE}";
 constexpr const char* kVaBgraSinkCaps =
     "video/x-raw(memory:VAMemory),format=(string)BGRA";
 
@@ -1303,42 +1315,34 @@ select_video_decoder(VividGpuDecoderRoute route,
             return std::nullopt;
         }
 
-        if (codec == VideoCodecKind::H264) {
-            const guint nvh264_rank = element_factory_rank("nvh264dec");
-            const guint nvh264sl_rank = element_factory_rank("nvh264sldec");
-
-            if (has_cuda_loader && nvh264_rank > GST_RANK_NONE) {
+        if (codec == VideoCodecKind::H264 || codec == VideoCodecKind::H265) {
+            const bool hevc = codec == VideoCodecKind::H265;
+            const char* stateful = hevc ? "nvh265dec" : "nvh264dec";
+            const char* stateless = hevc ? "nvh265sldec" : "nvh264sldec";
+            const guint stateful_rank = element_factory_rank(stateful);
+            const guint stateless_rank = element_factory_rank(stateless);
+            if (has_cuda_loader && (stateful_rank > GST_RANK_NONE || stateless_rank > GST_RANK_NONE)) {
+                const char* decoder = stateful_rank > GST_RANK_NONE ? stateful : stateless;
+                if (stateful_rank == GST_RANK_NONE)
+                    g_message("VividVideoProducer: %s is unavailable; using %s on "
+                              "the selected CUDA device", stateful, stateless);
                 return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
-                    .decoder_factory = "nvh264dec",
-                    .parser_factory = "h264parse",
+                    .transfer_path = VideoFrameTransferPath::CudaYuv420,
+                    .decoder_factory = decoder,
+                    .parser_factory = hevc ? "h265parse" : "h264parse",
                     .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
-                    .expected_cuda_device_id =
-                        static_cast<int>(expected_cuda_device.value()),
-                    .decode_label = "nvdec-hardware",
-                };
-            }
-            if (has_cuda_loader && nvh264sl_rank > GST_RANK_NONE) {
-                g_message("VividVideoProducer: stateful nvh264dec is unavailable; "
-                          "using stateless nvh264sldec on the selected CUDA device");
-                return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
-                    .decoder_factory = "nvh264sldec",
-                    .parser_factory = "h264parse",
-                    .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
+                    .sink_caps = kCudaYuv420SinkCaps,
                     .expected_cuda_device_id =
                         static_cast<int>(expected_cuda_device.value()),
                     .decode_label = "nvdec-hardware",
                 };
             }
             g_warning("VividVideoProducer: NVDEC decoder for the selected NVIDIA "
-                      "device is unavailable cuda-loader=%s nvh264dec-rank=%u "
-                      "nvh264sldec-rank=%u pci=%s; CPU fallback is disabled",
+                      "device is unavailable cuda-loader=%s %s-rank=%u "
+                      "%s-rank=%u pci=%s; CPU fallback is disabled",
                       bool_to_string(has_cuda_loader),
-                      nvh264_rank,
-                      nvh264sl_rank,
+                      stateful, stateful_rank,
+                      stateless, stateless_rank,
                       pci_address && *pci_address ? pci_address : "(unknown-pci)");
             return std::nullopt;
         }
@@ -1347,11 +1351,11 @@ select_video_decoder(VividGpuDecoderRoute route,
             const guint nvmpeg4_rank = element_factory_rank("nvmpeg4videodec");
             if (has_cuda_loader && nvmpeg4_rank > GST_RANK_NONE) {
                 return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
+                    .transfer_path = VideoFrameTransferPath::CudaYuv420,
                     .decoder_factory = "nvmpeg4videodec",
                     .parser_factory = "mpeg4videoparse",
                     .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
+                    .sink_caps = kCudaYuv420SinkCaps,
                     .expected_cuda_device_id =
                         static_cast<int>(expected_cuda_device.value()),
                     .decode_label = "nvdec-hardware",
@@ -1388,18 +1392,19 @@ select_video_decoder(VividGpuDecoderRoute route,
             return std::nullopt;
         }
 
-        if (codec == VideoCodecKind::H264) {
+        if (codec == VideoCodecKind::H264 || codec == VideoCodecKind::H265) {
+            const bool hevc = codec == VideoCodecKind::H265;
             std::string decoder_diagnostic;
             const auto decoder =
                 select_va_element_factory_for_render_node(render_node,
-                                                          "h264dec",
+                                                          hevc ? "h265dec" : "h264dec",
                                                           true,
                                                           decoder_diagnostic);
             if (decoder.has_value()) {
                 return VideoDecoderSelection {
                     .transfer_path = VideoFrameTransferPath::VaMemoryBgra,
                     .decoder_factory = decoder->factory_name,
-                    .parser_factory = "h264parse",
+                    .parser_factory = hevc ? "h265parse" : "h264parse",
                     .postproc_factory = postproc->factory_name,
                     .decoder_device_path = decoder->device_path,
                     .postproc_device_path = postproc->device_path,
@@ -2599,12 +2604,12 @@ ensure_cuda_kernel(VividVideoProducer* self, GstCudaContext* cuda_context)
 
     bool pushed = gst_cuda_context_push(cuda_context);
     CUresult result = pushed
-        ? CuModuleLoadData(&self->cuda_module, kNv12ToRgbaScaleCudaPtx)
+        ? CuModuleLoadData(&self->cuda_module, kYuv420ToRgbaScaleCudaPtx)
         : CUDA_ERROR_UNKNOWN;
     if (result == CUDA_SUCCESS) {
         result = CuModuleGetFunction(&self->cuda_kernel,
                                      self->cuda_module,
-                                     "VividNv12ToRgbaScale");
+                                     "VividYuv420ToRgbaScale");
     }
     if (pushed) {
         CUcontext popped {};
@@ -2612,7 +2617,7 @@ ensure_cuda_kernel(VividVideoProducer* self, GstCudaContext* cuda_context)
     }
 
     if (result != CUDA_SUCCESS || !self->cuda_kernel) {
-        g_warning("VividVideoProducer: failed to load embedded CUDA NV12 converter result=%s",
+        g_warning("VividVideoProducer: failed to load embedded CUDA YUV420 converter result=%s",
                   cuda_error_name(result));
         free_cuda_kernel(self);
         return false;
@@ -2695,13 +2700,14 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     if (!is_cuda_transfer_path(self->transfer_path))
         return false;
 
-    if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12 ||
+    if ((GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12 &&
+         GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_P010_10LE) ||
         gst_buffer_n_memory(buffer) == 0 ||
         !gst_is_cuda_memory(gst_buffer_peek_memory(buffer, 0))) {
         if (!self->logged_unexpected_caps) {
             gchar* caps_text = gst_caps_to_string(caps);
             g_warning("VividVideoProducer: unexpected video sample caps=%s memories=%u; "
-                      "expected NV12 CUDAMemory",
+                      "expected NV12 or P010 CUDAMemory",
                       caps_text ? caps_text : "(none)",
                       gst_buffer_n_memory(buffer));
             g_free(caps_text);
@@ -2745,6 +2751,12 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
     CUdeviceptr uv_ptr =
         reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+    // P010 stores each component in the high bits of a little-endian word.
+    // Sample its high byte for the existing 8-bit RGBA conversion. Row pitches
+    // already count bytes, so only horizontal offsets need the component stride.
+    unsigned int sample_bytes = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE ? 2u : 1u;
+    y_ptr += sample_bytes - 1u;
+    uv_ptr += sample_bytes - 1u;
     CUdeviceptr rgba_ptr = self->cuda_rgba_buffer.cuda_ptr;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
@@ -2792,6 +2804,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         &color.g_u,
         &color.g_v,
         &color.b_u,
+        &sample_bytes,
     };
 
     bool pushed = gst_cuda_context_push(cuda_context);
@@ -2831,7 +2844,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     gst_video_frame_unmap(&frame);
 
     if (cuda_result != CUDA_SUCCESS) {
-        g_warning("VividVideoProducer: CUDA NV12->RGBA scale launch failed result=%s",
+        g_warning("VividVideoProducer: CUDA YUV420->RGBA scale launch failed result=%s",
                   cuda_error_name(cuda_result));
         return false;
     }
