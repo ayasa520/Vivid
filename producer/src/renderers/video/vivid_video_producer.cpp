@@ -1113,7 +1113,6 @@ struct _VividVideoProducer
 
     VividVideoVulkanBackend vulkan;
     VividVideoVulkanExportRequest export_request {};
-    VividVideoCudaExternalBuffer cuda_rgba_buffer;
     CUmodule cuda_module {};
     CUfunction cuda_kernel {};
     /* Acquire SYNC_FD of the most recent async upload, owned until published. */
@@ -1141,8 +1140,8 @@ free_cuda_kernel(VividVideoProducer* self)
         return;
 
     bool pushed = false;
-    if (self->cuda_rgba_buffer.cuda_context)
-        pushed = gst_cuda_context_push(self->cuda_rgba_buffer.cuda_context);
+    if (self->vulkan.cuda_rgba_buffer.cuda_context)
+        pushed = gst_cuda_context_push(self->vulkan.cuda_rgba_buffer.cuda_context);
     (void)CuModuleUnload(self->cuda_module);
     if (pushed) {
         CUcontext popped {};
@@ -1191,7 +1190,6 @@ reset_vulkan(VividVideoProducer* self)
         return;
 
     free_cuda_kernel(self);
-    self->cuda_rgba_buffer.reset();
     if (self->pending_acquire_fd >= 0) {
         close(self->pending_acquire_fd);
         self->pending_acquire_fd = -1;
@@ -1485,10 +1483,10 @@ retry_first_frame(VividVideoProducer* self)
     if (self->uploaded_samples != 0 || !self->plan.advance())
         return;
     stop_pipeline(self);
-    if (self->cuda_rgba_buffer) {
+    if (self->vulkan.cuda_rgba_buffer) {
         free_cuda_kernel(self);
         self->vulkan.cuda_sync.reset();
-        self->cuda_rgba_buffer.reset();
+        self->vulkan.cuda_rgba_buffer.reset();
     }
     (void)ensure_pipeline(self);
 }
@@ -1592,18 +1590,16 @@ ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
     if (!self || !cuda_context || !self->vulkan_ready)
         return false;
 
-    const guint64 rgba_size =
-        static_cast<guint64>(self->width) * self->height * 4u;
-    if (self->cuda_rgba_buffer && self->cuda_rgba_buffer.size == rgba_size)
+    if (self->vulkan.cuda_rgba_buffer)
         return true;
 
-    free_cuda_kernel(self);
-    self->cuda_rgba_buffer.reset();
+    // The buffer has the same lifetime and extent as the export ring.
+    const guint64 rgba_size = static_cast<guint64>(self->width) * self->height * 4u;
     auto buffer = self->vulkan.create_cuda_external_transfer_buffer(rgba_size, cuda_context);
     if (!buffer.has_value())
         return false;
 
-    self->cuda_rgba_buffer = std::move(buffer.value());
+    self->vulkan.cuda_rgba_buffer = std::move(buffer.value());
     /* Best effort: failure keeps the synchronous upload path. */
     (void)self->vulkan.ensure_cuda_sync_interop(cuda_context);
     g_message("VividVideoProducer: created CUDA/Vulkan shared RGBA transfer buffer bytes=%llu",
@@ -1758,7 +1754,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         g_warning("VividVideoProducer: CUDA sample memory has no context");
         return false;
     }
-    const auto* owner = self->cuda_rgba_buffer.cuda_context;
+    const auto* owner = self->vulkan.cuda_rgba_buffer.cuda_context;
     if (owner ? owner != cuda_context
               : !video::MatchesCudaDevice(G_OBJECT(cuda_context), decoder.cuda_device)) {
         gst_video_frame_unmap(&frame);
@@ -1786,7 +1782,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     unsigned int sample_bytes = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE ? 2u : 1u;
     y_ptr += sample_bytes - 1u;
     uv_ptr += sample_bytes - 1u;
-    CUdeviceptr rgba_ptr = self->cuda_rgba_buffer.cuda_ptr;
+    CUdeviceptr rgba_ptr = self->vulkan.cuda_rgba_buffer.cuda_ptr;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
     int dst_width = static_cast<int>(self->width);
@@ -1884,7 +1880,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     }
 
     int acquire_fd = -1;
-    if (!self->vulkan.submit_rgba_buffer(self->cuda_rgba_buffer.buffer, &acquire_fd)) {
+    if (!self->vulkan.submit_rgba_buffer(self->vulkan.cuda_rgba_buffer.buffer, &acquire_fd)) {
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }

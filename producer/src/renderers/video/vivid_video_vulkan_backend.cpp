@@ -37,6 +37,7 @@ gboolean gst_cuda_context_pop(CUcontext* cuda_ctx);
 CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
+CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
 CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
 CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
                                                  CUexternalMemory extMem,
@@ -427,6 +428,8 @@ VividVideoCudaExternalBuffer::reset()
         bool pushed = false;
         if (cuda_context)
             pushed = gst_cuda_context_push(cuda_context);
+        if (cuda_ptr)
+            (void)CuMemFree(cuda_ptr);
         (void)CuDestroyExternalMemory(cuda_memory);
         if (pushed) {
             CUcontext popped {};
@@ -519,6 +522,9 @@ VividVideoVulkanBackend::reset()
 {
     if (device != VK_NULL_HANDLE)
         (void)vkDeviceWaitIdle(device);
+    // A submitted copy can still read the shared CUDA buffer after playback
+    // stops. Release both sides of the mapping only after the device is idle.
+    cuda_rgba_buffer.reset();
     cuda_sync.reset();
     if (staging_mapped) vkUnmapMemory(device, staging_memory);
     if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);

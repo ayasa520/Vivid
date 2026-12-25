@@ -202,6 +202,7 @@ struct VividVideoVulkanBackend
     std::array<VkSemaphore, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_acquire_semaphores {};
     std::array<bool, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fence_in_flight {};
     VividVideoCudaSyncInterop cuda_sync;
+    VividVideoCudaExternalBuffer cuda_rgba_buffer;
 
     // Allocated only for software decoding. The synchronous copy completes
     // before the next conversion can write to the same mapping.
