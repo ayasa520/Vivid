@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "vivid_vulkan_dmabuf.h"
 #include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
 #ifdef WP_VIDEO_HAS_CUDA
@@ -199,7 +200,7 @@ struct VividVideoVulkanBackend
     VkQueue graphics_queue { VK_NULL_HANDLE };
     VkCommandPool command_pool { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
-    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
+    VividVulkanDmaBufImporter importer {};
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr

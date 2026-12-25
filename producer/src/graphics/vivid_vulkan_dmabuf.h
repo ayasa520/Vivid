@@ -36,11 +36,22 @@ typedef struct {
     guint32 stride;
 } VividVulkanDmaBuf;
 
+/* One per Vulkan device. Only the memory type mask survives a frame. */
+typedef struct {
+    PFN_vkGetMemoryFdPropertiesKHR get_properties;
+    struct {
+        guint64 device;
+        guint64 inode;
+        guint32 memory_types;
+    } recent[8];
+    guint next;
+} VividVulkanDmaBufImporter;
+
 /* The source fd is borrowed. The caller owns both handles on success. */
-VkResult vivid_vulkan_import_dmabuf(VkDevice                       device,
-                                    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties,
-                                    const VividVulkanDmaBuf*       source,
-                                    VkImage*                       image,
-                                    VkDeviceMemory*                memory);
+VkResult vivid_vulkan_import_dmabuf(VkDevice                   device,
+                                    VividVulkanDmaBufImporter* importer,
+                                    const VividVulkanDmaBuf*   source,
+                                    VkImage*                   image,
+                                    VkDeviceMemory*            memory);
 
 G_END_DECLS

@@ -6,7 +6,6 @@
  */
 
 #include "vivid_video_vulkan_backend.hpp"
-#include "vivid_vulkan_dmabuf.h"
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
 #include "Video/DmaBufTransfer.hpp"
@@ -429,7 +428,7 @@ VividVideoVulkanBackend::reset()
     transfer = {};
     graphics_queue = VK_NULL_HANDLE;
     get_memory_fd = nullptr;
-    get_fd_properties = nullptr;
+    importer = {};
     get_semaphore_fd = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
     target_format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -548,7 +547,7 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
     backend.get_memory_fd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(backend.device,
                                                                     "vkGetMemoryFdKHR"));
-    backend.get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+    backend.importer.get_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
         vkGetDeviceProcAddr(backend.device, "vkGetMemoryFdPropertiesKHR"));
     backend.get_image_drm_format_modifier_properties =
         reinterpret_cast<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(
@@ -1594,7 +1593,7 @@ VividVideoVulkanBackend::import_video_frame(const wallpaper::video::FrameFormat&
         .stride = frame.stride,
     };
     const auto status = vivid_vulkan_import_dmabuf(
-        device, get_fd_properties, &source, &result.image, &result.memory);
+        device, &importer, &source, &result.image, &result.memory);
     if (status != VK_SUCCESS) {
         g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
                   "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",

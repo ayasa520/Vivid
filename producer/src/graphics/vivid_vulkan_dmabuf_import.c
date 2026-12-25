@@ -1,24 +1,60 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "vivid_vulkan_dmabuf.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
-VkResult
-vivid_vulkan_import_dmabuf(VkDevice                       device,
-                           PFN_vkGetMemoryFdPropertiesKHR get_fd_properties,
-                           const VividVulkanDmaBuf*       source,
-                           VkImage*                       image,
-                           VkDeviceMemory*                memory)
+static VkResult
+dmabuf_memory_types(VkDevice device, VividVulkanDmaBufImporter* importer, int fd, guint32* types)
 {
-    if (!get_fd_properties)
+    if (!importer->get_properties)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 
-    const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    /* CEF and GStreamer rotate a small pool of DMA-BUFs. A duplicated fd
+     * still identifies the same DMA-BUF inode, whereas the fd number can be
+     * recycled immediately. Never retain a borrowed fd or an imported image. */
+    struct stat st;
+    const gboolean identified = fstat(fd, &st) == 0 && st.st_ino != 0;
+    if (identified) {
+        for (guint i = 0; i < G_N_ELEMENTS(importer->recent); ++i) {
+            if (importer->recent[i].inode == st.st_ino &&
+                importer->recent[i].device == st.st_dev) {
+                *types = importer->recent[i].memory_types;
+                return VK_SUCCESS;
+            }
+        }
+    }
+
     VkMemoryFdPropertiesKHR properties = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
-    VkResult result = get_fd_properties(device, handle, source->fd, &properties);
+    const VkResult result = importer->get_properties(
+        device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &properties);
     if (result != VK_SUCCESS)
         return result;
 
+    *types = properties.memoryTypeBits;
+    if (identified) {
+        const guint i = importer->next;
+        importer->recent[i].device = st.st_dev;
+        importer->recent[i].inode = st.st_ino;
+        importer->recent[i].memory_types = *types;
+        importer->next = (i + 1) % G_N_ELEMENTS(importer->recent);
+    }
+    return VK_SUCCESS;
+}
+
+VkResult
+vivid_vulkan_import_dmabuf(VkDevice                   device,
+                           VividVulkanDmaBufImporter* importer,
+                           const VividVulkanDmaBuf*   source,
+                           VkImage*                   image,
+                           VkDeviceMemory*            memory)
+{
+    guint32 memory_types;
+    VkResult result = dmabuf_memory_types(device, importer, source->fd, &memory_types);
+    if (result != VK_SUCCESS)
+        return result;
+
+    const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     /* An explicit 2D modifier layout takes only the plane offset and row
      * pitch. The DMA-BUF size belongs to the allocation, not the layout. */
     const VkSubresourceLayout plane = {
@@ -57,7 +93,7 @@ vivid_vulkan_import_dmabuf(VkDevice                       device,
 
     VkMemoryRequirements requirements;
     vkGetImageMemoryRequirements(device, imported, &requirements);
-    const guint32 compatible = requirements.memoryTypeBits & properties.memoryTypeBits;
+    const guint32 compatible = requirements.memoryTypeBits & memory_types;
     if (!compatible) {
         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
         goto fail;

@@ -7,7 +7,6 @@
  */
 
 #include "vivid_web_vulkan_route.hpp"
-#include "vivid_vulkan_dmabuf.h"
 
 #include <glib.h>
 #include <fcntl.h>
@@ -150,7 +149,7 @@ VividWebVulkanRoute::reset()
     transfer = {};
     graphics_queue = VK_NULL_HANDLE;
     get_memory_fd = nullptr;
-    get_fd_properties = nullptr;
+    importer = {};
     get_image_drm_format_modifier_properties = nullptr;
 }
 
@@ -176,7 +175,7 @@ VividWebVulkanRoute::abandon_for_process_lifetime()
     command_pool = VK_NULL_HANDLE;
     command_buffer = VK_NULL_HANDLE;
     get_memory_fd = nullptr;
-    get_fd_properties = nullptr;
+    importer = {};
     get_image_drm_format_modifier_properties = nullptr;
 }
 
@@ -245,12 +244,12 @@ VividWebVulkanRoute::ensure(const VividGpuDevice& gpu_device,
     get_memory_fd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device,
                                                                     "vkGetMemoryFdKHR"));
-    get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+    importer.get_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
         vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"));
     get_image_drm_format_modifier_properties =
         reinterpret_cast<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(
             vkGetDeviceProcAddr(device, "vkGetImageDrmFormatModifierPropertiesEXT"));
-    if (!graphics_queue || !get_memory_fd || !get_fd_properties ||
+    if (!graphics_queue || !get_memory_fd || !importer.get_properties ||
         !get_image_drm_format_modifier_properties) {
         g_warning("VividWebProducer: Vulkan device gpu=%s missing queue/getMemoryFd/getMemoryFdProperties/"
                   "getImageDrmFormatModifierProperties",
@@ -546,7 +545,7 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
         .stride = plane_stride,
     };
     const auto status = vivid_vulkan_import_dmabuf(
-        device, get_fd_properties, &source, &result_image.image, &result_image.memory);
+        device, &importer, &source, &result_image.image, &result_image.memory);
     if (status != VK_SUCCESS) {
         g_warning("VividWebProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
                   "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",

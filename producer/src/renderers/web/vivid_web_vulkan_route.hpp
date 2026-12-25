@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include "vivid_vulkan_dmabuf.h"
 #include "vivid_vulkan_transfer.hpp"
 
 #include <vulkan/vulkan.h>
@@ -84,7 +85,7 @@ struct VividWebVulkanRoute
     VkCommandPool command_pool { VK_NULL_HANDLE };
     VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
-    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
+    VividVulkanDmaBufImporter importer {};
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };
     VividWebVulkanRoute() = default;
     VividWebVulkanRoute(const VividWebVulkanRoute&) = delete;
