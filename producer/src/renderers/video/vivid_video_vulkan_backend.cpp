@@ -16,14 +16,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #ifdef WP_VIDEO_HAS_CUDA
 extern "C" {
@@ -945,40 +946,6 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
 namespace
 {
 
-constexpr size_t kMaxDownsampleSteps = 8;
-
-/*
- * Intermediate extents for minifying a source region into a destination rect.
- * Each step halves whichever axis is still more than 2x larger than the
- * destination, so every blit in the chain (including the final one into the
- * export image) minifies by at most 2x and stays within the reach of a linear
- * filter. An empty plan means a single blit suffices.
- */
-std::vector<VkExtent2D>
-compute_downsample_plan(uint32_t src_width,
-                        uint32_t src_height,
-                        uint32_t dst_width,
-                        uint32_t dst_height)
-{
-    std::vector<VkExtent2D> plan;
-    if (src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0)
-        return plan;
-
-    uint32_t width = src_width;
-    uint32_t height = src_height;
-    while ((width > 2u * dst_width || height > 2u * dst_height) &&
-           plan.size() < kMaxDownsampleSteps) {
-        const uint32_t next_width = width > 2u * dst_width ? (width + 1u) / 2u : width;
-        const uint32_t next_height = height > 2u * dst_height ? (height + 1u) / 2u : height;
-        if (next_width == width && next_height == height)
-            break;
-        plan.push_back(VkExtent2D { next_width, next_height });
-        width = next_width;
-        height = next_height;
-    }
-    return plan;
-}
-
 bool
 downsample_format_usable(VividVideoVulkanBackend& backend, VkFormat format)
 {
@@ -1003,26 +970,19 @@ downsample_format_usable(VividVideoVulkanBackend& backend, VkFormat format)
 bool
 ensure_downsample_chain(VividVideoVulkanBackend& backend,
                         VkFormat format,
-                        const std::vector<VkExtent2D>& plan)
+                        std::span<const VkExtent2D> plan)
 {
-    if (backend.downsample_chain.size() == plan.size()) {
-        bool same = true;
-        for (size_t i = 0; i < plan.size(); i++) {
-            const auto& stage = backend.downsample_chain[i];
-            if (stage.format != format || stage.width != plan[i].width ||
-                stage.height != plan[i].height) {
-                same = false;
-                break;
-            }
-        }
-        if (same)
-            return true;
-    }
+    if (std::ranges::equal(backend.downsample_chain, plan, [format](const auto& image, auto extent) {
+            return image.format == format && image.width == extent.width &&
+                   image.height == extent.height;
+        }))
+        return true;
 
     destroy_downsample_chain(backend);
     if (!downsample_format_usable(backend, format))
         return false;
 
+    backend.downsample_chain.reserve(plan.size());
     for (const VkExtent2D& extent : plan) {
         VividVideoVulkanBackend::DownsampleImage stage;
         stage.width = extent.width;
@@ -1102,6 +1062,26 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
               plan.back().width,
               plan.back().height);
     return true;
+}
+
+std::span<const VividVideoVulkanBackend::DownsampleImage>
+downsample_stages(VividVideoVulkanBackend& backend, VkFormat format,
+                  uint32_t width, uint32_t height, uint32_t dst_width, uint32_t dst_height)
+{
+    // One linear sample covers two source texels per axis. Halve only the
+    // axes beyond that ratio and reuse the matching intermediate images.
+    std::array<VkExtent2D, 8> plan;
+    size_t count = 0;
+    while (count < plan.size() && (width > 2 * dst_width || height > 2 * dst_height)) {
+        if (width > 2 * dst_width)
+            width = (width + 1) / 2;
+        if (height > 2 * dst_height)
+            height = (height + 1) / 2;
+        plan[count++] = { width, height };
+    }
+    if (!count || !ensure_downsample_chain(backend, format, { plan.data(), count }))
+        return {};
+    return backend.downsample_chain;
 }
 
 } // namespace
@@ -1878,30 +1858,16 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
         vkCmdCopyImage(command_buffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     } else {
-        /*
-         * The decoded frame rarely matches the output size (a 4K or 1080p
-         * video on a 1440p output is the common case), so these blits are the
-         * only resampling step between the decoder and the screen. Point
-         * sampling produces visible stair-stepping on every edge, so bilinear
-         * filtering is used whenever the imported format allows it. A linear
-         * blit only reaches two source texels, so when the region is minified
-         * by more than 2x it first passes through halving steps in the cached
-         * chain images; each hop, including the last one into the export slot,
-         * then scales by at most 2x and no source texel is skipped.
-         */
-        std::vector<VkExtent2D> plan;
+        std::span<const DownsampleImage> stages;
         if (linear_filter)
-            plan = compute_downsample_plan(region_width, region_height,
-                                           regions.draw_width, regions.draw_height);
-        if (!plan.empty() && !ensure_downsample_chain(backend, source.format, plan))
-            plan.clear();
-        backend.last_downsample_steps = static_cast<uint32_t>(plan.size());
+            stages = downsample_stages(backend, source.format, region_width, region_height,
+                                       regions.draw_width, regions.draw_height);
+        last_downsample_steps = static_cast<uint32_t>(stages.size());
 
         VkImage blit_source = source.image;
         VkOffset3D blit_src0 = regions.src0;
         VkOffset3D blit_src1 = regions.src1;
-        for (size_t i = 0; i < plan.size(); i++) {
-            const VividVideoVulkanBackend::DownsampleImage& stage = backend.downsample_chain[i];
+        for (const auto& stage : stages) {
             const VkOffset3D stage_end {
                 static_cast<int32_t>(stage.width),
                 static_cast<int32_t>(stage.height),
@@ -1975,7 +1941,7 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
             blit_src1 = stage_end;
         }
 
-        const VkFilter blit_filter = (!plan.empty() || linear_filter)
+        const VkFilter blit_filter = linear_filter
             ? VK_FILTER_LINEAR
             : VK_FILTER_NEAREST;
         VkImageBlit blit {
