@@ -62,6 +62,7 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
     }
     memset(common, 0, sizeof(*common));
     common->drm_fd = -1;
+    common->signaled_sync_fd = -1;
     common->host = host;
     g_mutex_init(&common->release_lock);
     if (!resolve_expected_gpu(init,
@@ -509,9 +510,15 @@ vivid_renderer_worker_common_publish_frame(
                             "worker frame does not reference the active pool");
         return FALSE;
     }
-    if (*acquire_sync_fd < 0 &&
-        !create_signaled_sync_file(common, acquire_sync_fd, error)) {
-        return FALSE;
+    /* Synchronous copies still need an acquire fd on the wire. A signaled
+     * sync_file stays signaled and the host duplicates borrowed fds when
+     * queueing. Asynchronous submissions always supply their own fence. */
+    const gint* fence = acquire_sync_fd;
+    if (*acquire_sync_fd < 0) {
+        if (common->signaled_sync_fd < 0 &&
+            !create_signaled_sync_file(common, &common->signaled_sync_fd, error))
+            return FALSE;
+        fence = &common->signaled_sync_fd;
     }
     const guint64 release_point =
         vivid_renderer_release_timeline_allocate_point(&common->release_timeline);
@@ -542,14 +549,11 @@ vivid_renderer_worker_common_publish_frame(
                                       VIVID_RENDERER_FRAME_READY_RELEASE_POINT_OFFSET,
                                   release_point);
 
-    if (!vivid_renderer_host_publish_moved(common->host,
-                                           VIVID_RENDERER_MSG_FRAME_READY,
-                                           0,
-                                           payload,
-                                           sizeof(payload),
-                                           acquire_sync_fd,
-                                           1,
-                                           error)) {
+    const gboolean published = vivid_renderer_host_publish_borrowed(
+        common->host, VIVID_RENDERER_MSG_FRAME_READY, 0,
+        payload, sizeof(payload), fence, 1, error);
+    vivid_renderer_transport_close_fds(acquire_sync_fd, 1);
+    if (!published) {
         g_autoptr(GError) signal_error = NULL;
         if (!vivid_renderer_release_timeline_signal(&common->release_timeline,
                                                     release_point,
@@ -612,6 +616,7 @@ vivid_renderer_worker_common_clear(VividRendererWorkerCommon* common)
         vivid_renderer_release_timeline_clear(&common->release_timeline);
         common->release_timeline_initialized = FALSE;
     }
+    vivid_renderer_transport_close_fds(&common->signaled_sync_fd, 1);
     if (common->drm_fd >= 0) {
         close(common->drm_fd);
         common->drm_fd = -1;

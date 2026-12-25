@@ -39,6 +39,7 @@ typedef struct
     gchar* settings_json;
     gchar* properties_json;
     gint drm_fd;
+    gint signaled_sync_fd;
     VividRendererReleaseTimeline release_timeline;
     gboolean release_timeline_initialized;
     guint64 pool_generation;
