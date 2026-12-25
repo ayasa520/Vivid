@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "vivid_producer_buffer.h"
+
 #include <glib.h>
 #include <unistd.h>
 
@@ -20,8 +22,8 @@
 namespace vivid::producer
 {
 
-constexpr guint kFrameRouteMaxPlanes = 4u;
-constexpr guint kFrameRouteMaxBuffers = 3u;
+constexpr guint kFrameRouteMaxPlanes = VIVID_PRODUCER_MAX_PLANES;
+constexpr guint kFrameRouteMaxBuffers = VIVID_PRODUCER_MAX_BUFFERS;
 
 struct DmabufPlaneView
 {
@@ -49,9 +51,8 @@ struct DmabufBufferSetView
     std::array<DmabufBufferView, kFrameRouteMaxBuffers> buffers {};
 };
 
-template<typename BufferSet>
-void
-init_dmabuf_buffer_set(BufferSet& set)
+inline void
+init_dmabuf_buffer_set(VividProducerBufferSet& set)
 {
     std::memset(&set, 0, sizeof(set));
     for (auto& buffer : set.buffers) {
@@ -60,9 +61,8 @@ init_dmabuf_buffer_set(BufferSet& set)
     }
 }
 
-template<typename BufferSet>
-void
-clear_dmabuf_buffer_set(BufferSet& set)
+inline void
+clear_dmabuf_buffer_set(VividProducerBufferSet& set)
 {
     for (guint buffer = 0; buffer < set.n_buffers; buffer++) {
         auto& entry = set.buffers[buffer];
@@ -76,10 +76,9 @@ clear_dmabuf_buffer_set(BufferSet& set)
     init_dmabuf_buffer_set(set);
 }
 
-template<typename BufferSet>
-bool
+inline bool
 copy_dmabuf_buffer_set(const DmabufBufferSetView& route_set,
-                       BufferSet&                 out_set,
+                       VividProducerBufferSet&    out_set,
                        const char*                log_domain)
 {
     init_dmabuf_buffer_set(out_set);
@@ -169,9 +168,8 @@ public:
 
     void reset() { sequence_ = 0; }
 
-    template<typename BufferSet>
     bool publish_buffer_set(const DmabufBufferSetView& route_set,
-                            BufferSet&                 out_set) const
+                            VividProducerBufferSet&    out_set) const
     {
         return copy_dmabuf_buffer_set(route_set, out_set, log_domain_);
     }

@@ -4,6 +4,7 @@
 #include <glib.h>
 
 #include "vivid_gpu_devices.h"
+#include "vivid_producer_buffer.h"
 #include "vivid_renderer_host.h"
 #include "vivid_renderer_release_gate.h"
 #include "vivid_renderer_release_timeline.h"
@@ -28,33 +29,6 @@ typedef struct
     guint32 sync_mode;
     guint64 modifier;
 } VividRendererWorkerNegotiation;
-
-typedef struct
-{
-    gint fd;
-    guint32 stride;
-    guint32 offset;
-    guint64 size;
-} VividRendererWorkerPlane;
-
-typedef struct
-{
-    guint32 index;
-    guint32 n_planes;
-    VividRendererWorkerPlane planes[VIVID_RENDERER_MAX_PLANES];
-} VividRendererWorkerBuffer;
-
-typedef struct
-{
-    guint32 width;
-    guint32 height;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    gboolean renegotiable;
-    guint32 n_buffers;
-    VividRendererWorkerBuffer buffers[VIVID_RENDERER_MAX_POOL_BUFFERS];
-} VividRendererWorkerPool;
 
 typedef struct
 {
@@ -102,7 +76,8 @@ gboolean vivid_renderer_worker_common_publish_pool(
     VividRendererWorkerCommon* common,
     guint64 request_id,
     const VividRendererWorkerNegotiation* negotiation,
-    const VividRendererWorkerPool* pool,
+    const VividProducerBufferSet* pool,
+    gboolean renegotiable,
     GError** error);
 
 /* acquire_sync_fd is consumed and set to -1 on every path. */

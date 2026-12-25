@@ -286,41 +286,6 @@ bool prepare_web_pool(WebWorker* worker,
     return false;
 }
 
-bool convert_web_pool(const VividWebProducerBufferSet& source,
-                      VividRendererWorkerPool& target)
-{
-    if (source.n_buffers == 0 ||
-        source.n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS)
-        return false;
-    target = {
-        .width = source.width,
-        .height = source.height,
-        .fourcc = source.fourcc,
-        .modifier = source.modifier,
-        .premultiplied = source.premultiplied,
-        .renegotiable = TRUE,
-        .n_buffers = source.n_buffers,
-    };
-    for (guint32 i = 0; i < source.n_buffers; i++) {
-        const auto& source_buffer = source.buffers[i];
-        auto& target_buffer = target.buffers[i];
-        if (source_buffer.n_planes == 0 ||
-            source_buffer.n_planes > VIVID_RENDERER_MAX_PLANES)
-            return false;
-        target_buffer.index = source_buffer.index;
-        target_buffer.n_planes = source_buffer.n_planes;
-        for (guint32 plane = 0; plane < source_buffer.n_planes; plane++) {
-            target_buffer.planes[plane] = {
-                .fd = source_buffer.planes[plane].fd,
-                .stride = source_buffer.planes[plane].stride,
-                .offset = source_buffer.planes[plane].offset,
-                .size = source_buffer.size,
-            };
-        }
-    }
-    return true;
-}
-
 void web_frame_event(gpointer user_data)
 {
     auto* worker = static_cast<WebWorker*>(user_data);
@@ -382,18 +347,11 @@ gboolean web_negotiate(VividRendererHost* host,
         !prepare_web_pool(worker, negotiation, error)) {
         return FALSE;
     }
-    VividRendererWorkerPool pool {};
-    if (!convert_web_pool(worker->pool, pool)) {
-        g_set_error_literal(error,
-                            G_IO_ERROR,
-                            G_IO_ERROR_INVALID_DATA,
-                            "web backend produced invalid pool metadata");
-        return FALSE;
-    }
     if (!vivid_renderer_worker_common_publish_pool(&worker->common,
                                                    packet->header.request_id,
                                                    &negotiation,
-                                                   &pool,
+                                                   &worker->pool,
+                                                   TRUE,
                                                    error)) {
         return FALSE;
     }

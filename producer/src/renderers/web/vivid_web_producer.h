@@ -14,43 +14,22 @@
 #pragma once
 
 #include "../../graphics/vivid_gpu_devices.h"
+#include "../../renderer_api/vivid_producer_buffer.h"
 #include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
 G_BEGIN_DECLS
 
-#define VIVID_WEB_PRODUCER_MAX_PLANES 4u
-#define VIVID_WEB_PRODUCER_MAX_BUFFERS 3u
+#define VIVID_WEB_PRODUCER_MAX_PLANES VIVID_PRODUCER_MAX_PLANES
+#define VIVID_WEB_PRODUCER_MAX_BUFFERS VIVID_PRODUCER_MAX_BUFFERS
 #define VIVID_WEB_PRODUCER_DMABUF_MAX_CAPS 64u
 
 typedef struct _VividWebProducer VividWebProducer;
 
-typedef struct
-{
-    gint    fd;
-    guint32 stride;
-    guint32 offset;
-} VividWebProducerPlane;
-
-typedef struct
-{
-    guint32 index;
-    guint64 size;
-    guint32 n_planes;
-    VividWebProducerPlane planes[VIVID_WEB_PRODUCER_MAX_PLANES];
-} VividWebProducerBuffer;
-
-typedef struct
-{
-    guint32 width;
-    guint32 height;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    guint32 n_buffers;
-    VividWebProducerBuffer buffers[VIVID_WEB_PRODUCER_MAX_BUFFERS];
-} VividWebProducerBufferSet;
+typedef VividProducerPlane VividWebProducerPlane;
+typedef VividProducerBuffer VividWebProducerBuffer;
+typedef VividProducerBufferSet VividWebProducerBufferSet;
 
 typedef enum
 {

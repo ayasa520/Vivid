@@ -317,11 +317,12 @@ vivid_renderer_worker_common_publish_pool(
     VividRendererWorkerCommon* common,
     guint64 request_id,
     const VividRendererWorkerNegotiation* negotiation,
-    const VividRendererWorkerPool* pool,
+    const VividProducerBufferSet* pool,
+    gboolean renegotiable,
     GError** error)
 {
     if (!common || !negotiation || !pool || pool->n_buffers == 0 ||
-        pool->n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS ||
+        pool->n_buffers > G_N_ELEMENTS(pool->buffers) ||
         pool->n_buffers != negotiation->pool_size ||
         pool->width != negotiation->width || pool->height != negotiation->height ||
         pool->fourcc != negotiation->fourcc || pool->modifier != negotiation->modifier) {
@@ -332,7 +333,8 @@ vivid_renderer_worker_common_publish_pool(
         return FALSE;
     }
     const guint32 plane_count = pool->buffers[0].n_planes;
-    if (plane_count == 0 || plane_count != negotiation->plane_count) {
+    if (plane_count == 0 || plane_count > G_N_ELEMENTS(pool->buffers[0].planes) ||
+        plane_count != negotiation->plane_count) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_INVALID_DATA,
@@ -355,7 +357,7 @@ vivid_renderer_worker_common_publish_pool(
     const gsize payload_length = VIVID_RENDERER_BIND_BUFFERS_FIXED_BYTES +
         flat_count * VIVID_RENDERER_BUFFER_PLANE_BYTES;
     g_autofree guint8* payload = g_malloc0(payload_length);
-    const guint64 generation = ++common->pool_generation;
+    const guint64 generation = common->pool_generation + 1;
     vivid_renderer_wire_write_u64(payload +
                                       VIVID_RENDERER_BIND_BUFFERS_POOL_GENERATION_OFFSET,
                                   generation);
@@ -376,7 +378,7 @@ vivid_renderer_worker_common_publish_pool(
                                   negotiation->memory_source);
     const guint32 flags =
         (pool->premultiplied ? VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED : 0u) |
-        (pool->renegotiable ? VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE : 0u);
+        (renegotiable ? VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE : 0u);
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET, flags);
     vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_BIND_BUFFERS_MODIFIER_OFFSET,
                                   pool->modifier);
@@ -384,7 +386,7 @@ vivid_renderer_worker_common_publish_pool(
     gint fds[VIVID_RENDERER_MAX_FDS_PER_MESSAGE];
     size_t fd_count = 0;
     for (guint32 buffer_i = 0; buffer_i < pool->n_buffers; buffer_i++) {
-        const VividRendererWorkerBuffer* buffer = &pool->buffers[buffer_i];
+        const VividProducerBuffer* buffer = &pool->buffers[buffer_i];
         if (buffer->index != buffer_i || buffer->n_planes != plane_count) {
             g_set_error(error,
                         G_IO_ERROR,
@@ -397,8 +399,8 @@ vivid_renderer_worker_common_publish_pool(
             return FALSE;
         }
         for (guint32 plane_i = 0; plane_i < plane_count; plane_i++) {
-            const VividRendererWorkerPlane* plane = &buffer->planes[plane_i];
-            if (plane->fd < 0 || plane->stride == 0 || plane->size == 0) {
+            const VividProducerPlane* plane = &buffer->planes[plane_i];
+            if (plane->fd < 0 || plane->stride == 0 || buffer->size == 0) {
                 g_set_error(error,
                             G_IO_ERROR,
                             G_IO_ERROR_INVALID_DATA,
@@ -407,7 +409,7 @@ vivid_renderer_worker_common_publish_pool(
                             plane_i,
                             plane->fd,
                             plane->stride,
-                            plane->size);
+                            buffer->size);
                 return FALSE;
             }
             guint8* record = payload + VIVID_RENDERER_BIND_BUFFERS_FIXED_BYTES +
@@ -420,7 +422,7 @@ vivid_renderer_worker_common_publish_pool(
                 plane->offset);
             vivid_renderer_wire_write_u64(
                 record + VIVID_RENDERER_BUFFER_PLANE_SIZE_OFFSET,
-                plane->size);
+                buffer->size);
             fds[fd_count++] = plane->fd;
         }
     }
@@ -435,6 +437,7 @@ vivid_renderer_worker_common_publish_pool(
         return FALSE;
     }
     g_mutex_lock(&common->release_lock);
+    common->pool_generation = generation;
     common->pool_buffer_count = pool->n_buffers;
     memset(common->buffer_release_points,
            0,
