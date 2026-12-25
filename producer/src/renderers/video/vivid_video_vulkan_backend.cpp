@@ -9,6 +9,7 @@
 #include "vivid_vulkan_dmabuf.h"
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
+#include "Video/DmaBufTransfer.hpp"
 
 #include <gst/video/video.h>
 #include <fcntl.h>
@@ -914,6 +915,8 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
         return !transfer.exports.empty();
     if (!transfer.probe(instance, "VividVideoProducer", gpu_device))
         return false;
+    if (transfer.foreign_queue)
+        transfer.extensions.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     if (transfer.sync_fd)
         transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 #ifdef WP_VIDEO_HAS_CUDA
@@ -1799,29 +1802,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .layerCount = 1,
     };
 
-    VkImageMemoryBarrier source_to_transfer {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = source.image,
-        .subresourceRange = color_range,
+    const wallpaper::video::DmaBufTransfer input {
+        source.image, transfer.queue_family,
+        transfer.foreign_queue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &source_to_transfer);
-
     VkImageMemoryBarrier acquire {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .pNext = nullptr,
@@ -1840,17 +1824,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .image = target.image,
         .subresourceRange = color_range,
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         target.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-                                            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &acquire);
+    const VkImageMemoryBarrier acquisitions[] = { input.acquire(), acquire };
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, acquisitions);
 
     if (direct_copy) {
         backend.last_downsample_steps = 0;
@@ -2042,16 +2019,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .image = target.image,
         .subresourceRange = color_range,
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &release);
+    const VkImageMemoryBarrier releases[] = { input.release(), release };
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, releases);
 
     result = vkEndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS)

@@ -144,6 +144,7 @@ bool TransferCaps::probe(VkInstance& instance, const char* app_name, const Vivid
     if (modifiers) {
         extensions.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
         extensions.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+        foreign_queue = has(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     }
     if (has(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
         const VkPhysicalDeviceExternalSemaphoreInfo info {
