@@ -7222,16 +7222,6 @@ json_node_get_sample_value(JsonNode* node)
     return 0.0;
 }
 
-static gboolean
-render_route_set_policy_paused(RenderRoute* route, gboolean paused)
-{
-    if (!route || route->policy_paused == paused)
-        return FALSE;
-
-    route->policy_paused = paused;
-    return TRUE;
-}
-
 typedef struct
 {
     Producer* producer;
@@ -7423,16 +7413,6 @@ producer_synthesize_policy_from_outputs(Producer* producer)
     const gboolean old_pause = producer->policy_paused;
     const gboolean old_stop = producer->policy_stopped;
 
-    for (guint i = 0; producer->routes && i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        if (!route)
-            continue;
-
-        route->synthesized_action = VIVID_AUTO_ACTION_NONE;
-        route_policy_changed =
-            render_route_set_policy_paused(route, FALSE) || route_policy_changed;
-    }
-
     if (producer->route_table.links) {
         for (guint link_index = 0; link_index < producer->route_table.links->len; link_index++) {
             RouteLink* link = g_ptr_array_index(producer->route_table.links, link_index);
@@ -7498,8 +7478,10 @@ producer_synthesize_policy_from_outputs(Producer* producer)
         }
 
         route->synthesized_action = route_action;
-        route_policy_changed =
-            render_route_set_policy_paused(route, route_paused) || route_policy_changed;
+        /* Compare the final decision with the previous one. Clearing each route
+         * before aggregation turns every report of an ongoing pause into a change. */
+        route_policy_changed |= route->policy_paused != route_paused;
+        route->policy_paused = route_paused;
     }
 
     producer->policy_muted = mute;
