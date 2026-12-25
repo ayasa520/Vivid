@@ -50,20 +50,9 @@ struct VividVideoVulkanExportRequest
     VividVideoVulkanExportMemory memory { VividVideoVulkanExportMemory::HostVisible };
 };
 
-/*
- * Private video upload detail, not a GPU selection policy.
- *
- * render-device resolves the physical GPU before this backend is reached. This
- * enum only describes the memory shape produced by the decoder and the matching
- * upload/import path used to fill the Vulkan DMA-BUF export ring on that exact
- * GPU.
- */
-enum class VideoFrameTransferPath
-{
-    None,
-    CudaYuv420,
-    VaMemoryBgra,
-};
+namespace wallpaper::video {
+class FrameFormat;
+}
 
 enum class VideoFillMode
 {
@@ -220,6 +209,12 @@ struct VividVideoVulkanBackend
     std::array<VkSemaphore, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_acquire_semaphores {};
     std::array<bool, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fence_in_flight {};
     VividVideoCudaSyncInterop cuda_sync;
+
+    // Allocated only for software decoding. The synchronous copy completes
+    // before the next conversion can write to the same mapping.
+    VkBuffer staging_buffer { VK_NULL_HANDLE };
+    VkDeviceMemory staging_memory { VK_NULL_HANDLE };
+    void* staging_mapped { nullptr };
     std::array<VividVideoVulkanExportImage, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> images {};
     VkFormat target_format { VK_FORMAT_R8G8B8A8_UNORM };
     guint32 target_fourcc { DRM_FORMAT_ABGR8888 };
@@ -275,7 +270,6 @@ struct VividVideoVulkanBackend
      * the scene backend for the same configuration.
      */
     bool ensure(const VividGpuDevice&        gpu_device,
-                VideoFrameTransferPath       transfer_path,
                 uint32_t width,
                 uint32_t height,
                 const VividVideoVulkanExportRequest& request);
@@ -312,8 +306,9 @@ struct VividVideoVulkanBackend
      * the copy into the export slot completes; on the synchronous fallback it
      * stays -1 (the worker publishes a pre-signaled fence as before).
      */
-    bool submit_rgba_buffer(const VividVideoCudaExternalBuffer& rgba_buffer,
-                            int* out_acquire_fd);
+    bool submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acquire_fd);
+    bool submit_software_frame(wallpaper::video::FrameFormat& format,
+                               GstBuffer* buffer, VideoFillMode mode);
 
     std::optional<VividVideoVulkanImportedImage>
     import_va_dmabuf_rgba_image(GstCaps* caps, GstBuffer* buffer);

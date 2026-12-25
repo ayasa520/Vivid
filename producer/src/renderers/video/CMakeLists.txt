@@ -5,14 +5,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+add_subdirectory(../../../third_party/wallpaper-scene-renderer/src/Video wpVideo)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GLIB REQUIRED glib-2.0)
-pkg_check_modules(GIO REQUIRED gio-2.0)
-pkg_check_modules(GSTREAMER REQUIRED gstreamer-1.0)
 pkg_check_modules(GSTREAMER_ALLOCATORS REQUIRED gstreamer-allocators-1.0)
-pkg_check_modules(GSTREAMER_APP REQUIRED gstreamer-app-1.0)
-pkg_check_modules(GSTREAMER_VIDEO REQUIRED gstreamer-video-1.0)
-pkg_check_modules(GSTREAMER_CUDA REQUIRED gstreamer-cuda-1.0)
 pkg_check_modules(GSTREAMER_VA REQUIRED gstreamer-va-1.0)
 pkg_check_modules(LIBDRM REQUIRED libdrm)
 pkg_check_modules(LIBVA REQUIRED libva libva-drm)
@@ -38,14 +33,8 @@ target_include_directories(vivid-video-renderer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../protocol
     ${CMAKE_CURRENT_SOURCE_DIR}/../../renderer_api
     ${CMAKE_CURRENT_SOURCE_DIR}/../../renderer_host
-    ${GLIB_INCLUDE_DIRS}
-    ${GIO_INCLUDE_DIRS}
     ${JSON_GLIB_INCLUDE_DIRS}
-    ${GSTREAMER_INCLUDE_DIRS}
     ${GSTREAMER_ALLOCATORS_INCLUDE_DIRS}
-    ${GSTREAMER_APP_INCLUDE_DIRS}
-    ${GSTREAMER_VIDEO_INCLUDE_DIRS}
-    ${GSTREAMER_CUDA_INCLUDE_DIRS}
     ${GSTREAMER_VA_INCLUDE_DIRS}
     ${LIBDRM_INCLUDE_DIRS}
     ${LIBVA_INCLUDE_DIRS}
@@ -53,14 +42,8 @@ target_include_directories(vivid-video-renderer PRIVATE
 )
 
 target_compile_options(vivid-video-renderer PRIVATE
-  ${GLIB_CFLAGS_OTHER}
-  ${GIO_CFLAGS_OTHER}
   ${JSON_GLIB_CFLAGS_OTHER}
-  ${GSTREAMER_CFLAGS_OTHER}
   ${GSTREAMER_ALLOCATORS_CFLAGS_OTHER}
-  ${GSTREAMER_APP_CFLAGS_OTHER}
-  ${GSTREAMER_VIDEO_CFLAGS_OTHER}
-  ${GSTREAMER_CUDA_CFLAGS_OTHER}
   ${GSTREAMER_VA_CFLAGS_OTHER}
   ${LIBDRM_CFLAGS_OTHER}
   ${LIBVA_CFLAGS_OTHER}
@@ -72,14 +55,9 @@ target_compile_definitions(vivid-video-renderer PRIVATE
 )
 
 target_link_libraries(vivid-video-renderer PRIVATE
-  ${GLIB_LIBRARIES}
-  ${GIO_LIBRARIES}
+  wpVideo
   ${JSON_GLIB_LIBRARIES}
-  ${GSTREAMER_LIBRARIES}
   ${GSTREAMER_ALLOCATORS_LIBRARIES}
-  ${GSTREAMER_APP_LIBRARIES}
-  ${GSTREAMER_VIDEO_LIBRARIES}
-  ${GSTREAMER_CUDA_LIBRARIES}
   ${GSTREAMER_VA_LIBRARIES}
   ${LIBDRM_LIBRARIES}
   ${LIBVA_LIBRARIES}

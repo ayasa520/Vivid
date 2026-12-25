@@ -6,6 +6,7 @@
  */
 
 #include "vivid_video_vulkan_backend.hpp"
+#include "Video/Decode.hpp"
 
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/va/gstvaallocator.h>
@@ -110,18 +111,6 @@ vk_result_name(VkResult result)
     case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
     default: return "VK_RESULT_UNKNOWN";
     }
-}
-
-VkFormat
-target_vk_format_for_transfer_path(VideoFrameTransferPath)
-{
-    return VK_FORMAT_R8G8B8A8_UNORM;
-}
-
-guint32
-target_drm_fourcc_for_transfer_path(VideoFrameTransferPath)
-{
-    return DRM_FORMAT_ABGR8888;
 }
 
 struct VideoBlitRegions
@@ -590,6 +579,12 @@ VividVideoVulkanBackend::reset()
     if (device != VK_NULL_HANDLE)
         (void)vkDeviceWaitIdle(device);
     cuda_sync.reset();
+    if (staging_mapped) vkUnmapMemory(device, staging_memory);
+    if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);
+    if (staging_memory) vkFreeMemory(device, staging_memory, nullptr);
+    staging_buffer = VK_NULL_HANDLE;
+    staging_memory = VK_NULL_HANDLE;
+    staging_mapped = nullptr;
     for (auto& image : images)
         image.reset();
     for (auto& stage : downsample_chain) {
@@ -924,7 +919,6 @@ device_supports_modifier_export(VkPhysicalDevice gpu,
 bool
 choose_physical_device(VividVideoVulkanBackend& backend,
                        const VividGpuDevice&    gpu_device,
-                       VideoFrameTransferPath    transfer_path,
                        const VividVideoVulkanExportRequest& request)
 {
     uint32_t count = 0;
@@ -994,16 +988,7 @@ choose_physical_device(VividVideoVulkanBackend& backend,
                   missing_extension ? missing_extension : "(unknown)");
         return false;
     }
-    if (transfer_path == VideoFrameTransferPath::VaMemoryBgra &&
-        !device_supports_va_import_extensions(extensions, &missing_extension)) {
-        g_warning("VividVideoProducer: selected Vulkan GPU %s is missing VA import "
-                  "extension %s",
-                  selected_properties.deviceName,
-                  missing_extension ? missing_extension : "(unknown)");
-        return false;
-    }
-
-    const VkFormat target_format = target_vk_format_for_transfer_path(transfer_path);
+    const VkFormat target_format = backend.target_format;
     const bool modifier_path = request.require_modifier &&
         request.modifier != DRM_FORMAT_MOD_LINEAR &&
         request.modifier != DRM_FORMAT_MOD_INVALID;
@@ -1543,22 +1528,19 @@ create_export_images(VividVideoVulkanBackend& backend,
 
 bool
 VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
-                                 VideoFrameTransferPath transfer_path,
                                  uint32_t width,
                                  uint32_t height,
                                  const VividVideoVulkanExportRequest& request)
 {
     auto& backend = *this;
     backend.reset();
-    backend.target_format = target_vk_format_for_transfer_path(transfer_path);
-    backend.target_fourcc = target_drm_fourcc_for_transfer_path(transfer_path);
     backend.target_modifier = request.require_modifier &&
         request.modifier != DRM_FORMAT_MOD_INVALID
         ? request.modifier
         : DRM_FORMAT_MOD_LINEAR;
     if (!create_vulkan_instance(backend))
         return false;
-    if (!choose_physical_device(backend, gpu_device, transfer_path, request))
+    if (!choose_physical_device(backend, gpu_device, request))
         return false;
     if (!create_vulkan_device(backend))
         return false;
@@ -2451,8 +2433,54 @@ VividVideoVulkanBackend::cuda_stream_signal_kernel_done(CUstream stream)
 }
 
 bool
-VividVideoVulkanBackend::submit_rgba_buffer(const VividVideoCudaExternalBuffer& rgba_buffer,
-                                            int* out_acquire_fd)
+VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& format,
+                                               GstBuffer* buffer, VideoFillMode mode)
+{
+    using FrameFormat = wallpaper::video::FrameFormat;
+    const auto& target = in_progress_image();
+    if (!staging_buffer) {
+        VkBufferCreateInfo info {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = static_cast<VkDeviceSize>(target.width) * target.height * 4,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        if (vkCreateBuffer(device, &info, nullptr, &staging_buffer) != VK_SUCCESS)
+            return false;
+
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(device, staging_buffer, &requirements);
+        const auto type = find_memory_type_exact(memory_properties, requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        if (!type)
+            return false;
+        VkMemoryAllocateInfo alloc {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = requirements.size,
+            .memoryTypeIndex = *type,
+        };
+        if (vkAllocateMemory(device, &alloc, nullptr, &staging_memory) != VK_SUCCESS ||
+            vkBindBufferMemory(device, staging_buffer, staging_memory, 0) != VK_SUCCESS ||
+            vkMapMemory(device, staging_memory, 0, VK_WHOLE_SIZE, 0, &staging_mapped) != VK_SUCCESS)
+            return false;
+    }
+
+    const auto& input = format.info();
+    const auto regions = compute_video_blit_regions(mode, input.width, input.height,
+                                                   target.width, target.height);
+    const auto rect = [](VkOffset3D a, VkOffset3D b) {
+        return FrameFormat::Rect { a.x, a.y, b.x - a.x, b.y - a.y };
+    };
+    const FrameFormat::Target output {
+        GST_VIDEO_FORMAT_RGBA, static_cast<int>(target.width), static_cast<int>(target.height),
+        rect(regions.src0, regions.src1), rect(regions.dst0, regions.dst1)
+    };
+    return staging_mapped && format.convert(buffer, staging_mapped, output) &&
+           submit_rgba_buffer(staging_buffer, nullptr);
+}
+
+bool
+VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acquire_fd)
 {
     auto& backend = *this;
     if (out_acquire_fd)
@@ -2472,7 +2500,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(const VividVideoCudaExternalBuffer& 
      * and the only CPU wait left is on the fence of the submission from one
      * full ring rotation ago before its command buffer is re-recorded.
      */
-    const bool async_path = backend.cuda_sync.valid &&
+    const bool async_path = rgba_buffer != staging_buffer && backend.cuda_sync.valid &&
         backend.cuda_sync.kernel_value > backend.cuda_sync.copy_value;
     const uint32_t slot = backend.in_progress_index;
     VkCommandBuffer command_buffer = async_path
@@ -2554,27 +2582,31 @@ VividVideoVulkanBackend::submit_rgba_buffer(const VividVideoCudaExternalBuffer& 
                          1,
                          &acquire);
 
-    VkBufferMemoryBarrier cuda_to_transfer {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = rgba_buffer.buffer,
-        .offset = 0,
-        .size = rgba_buffer.size,
-    };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         1,
-                         &cuda_to_transfer,
-                         0,
-                         nullptr);
+    // Coherent host writes are visible at queue submission. CUDA writes
+    // arrive through external memory and require an explicit dependency.
+    if (rgba_buffer != staging_buffer) {
+        VkBufferMemoryBarrier cuda_to_transfer {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = rgba_buffer,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        vkCmdPipelineBarrier(command_buffer,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT,
+                             0,
+                             nullptr,
+                             1,
+                             &cuda_to_transfer,
+                             0,
+                             nullptr);
+    }
 
     VkBufferImageCopy copy {
         .bufferOffset = 0,
@@ -2591,7 +2623,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(const VividVideoCudaExternalBuffer& 
         .imageExtent = VkExtent3D { target.width, target.height, 1 },
     };
     vkCmdCopyBufferToImage(command_buffer,
-                           rgba_buffer.buffer,
+                           rgba_buffer,
                            target.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1,
