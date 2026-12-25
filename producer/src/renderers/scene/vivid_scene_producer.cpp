@@ -46,7 +46,7 @@ namespace
 {
 
 constexpr const char* CACHE_DIR_NAME = "vivid_scene_producer";
-constexpr guint32     SCENE_DMABUF_FOURCC = DRM_FORMAT_ABGR8888;
+constexpr guint32     DEFAULT_SCENE_FOURCC = DRM_FORMAT_ABGR8888;
 constexpr guint32     SCENE_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr gint64      SCENE_MISSED_FRAME_LOG_INTERVAL_USEC =
     2 * G_TIME_SPAN_SECOND;
@@ -58,40 +58,13 @@ constexpr gint64      SCENE_MISSED_FRAME_LOG_INTERVAL_USEC =
 const char* bool_to_string(bool value) { return value ? "true" : "false"; }
 
 struct SceneDmaBufRequest {
-    guint32 fourcc { SCENE_DMABUF_FOURCC };
+    guint32 fourcc { DEFAULT_SCENE_FOURCC };
     guint64 modifier { DRM_FORMAT_MOD_LINEAR };
     bool require_modifier { true };
     VividSceneProducerDmaBufMemoryPreference memory_preference {
         VIVID_SCENE_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE
     };
 };
-
-bool scene_caps_contains_modifier(const VividSceneProducerDmaBufCaps* caps,
-                                  guint32                              fourcc,
-                                  guint64                              modifier)
-{
-    for (guint32 i = 0; i < caps->n_caps; i++) {
-        if (caps->caps[i].fourcc == fourcc && caps->caps[i].modifier == modifier)
-            return true;
-    }
-    return false;
-}
-
-void scene_caps_append(VividSceneProducerDmaBufCaps* caps,
-                       guint32                        fourcc,
-                       guint64                        modifier,
-                       guint32                        plane_count)
-{
-    if (!caps || caps->n_caps >= VIVID_SCENE_PRODUCER_DMABUF_MAX_CAPS ||
-        scene_caps_contains_modifier(caps, fourcc, modifier))
-        return;
-
-    caps->caps[caps->n_caps++] = {
-        .fourcc = fourcc,
-        .modifier = modifier,
-        .plane_count = plane_count,
-    };
-}
 
 } // namespace
 
@@ -205,7 +178,7 @@ SceneDmaBufRequest normalize_scene_dmabuf_request(
     if (!request)
         return normalized;
 
-    normalized.fourcc = request->fourcc ? request->fourcc : SCENE_DMABUF_FOURCC;
+    normalized.fourcc = request->fourcc ? request->fourcc : DEFAULT_SCENE_FOURCC;
     normalized.modifier = request->require_modifier
         ? request->modifier
         : DRM_FORMAT_MOD_LINEAR;
@@ -758,10 +731,14 @@ vivid_scene_producer_query_dmabuf_caps(VividSceneProducer*           self,
     }
 
     for (guint32 i = 0; i < self->resolved_gpu.scene_dmabuf_n_caps; i++) {
-        const VividGpuDmaBufFormatCap& cap = self->resolved_gpu.scene_dmabuf_caps[i];
-        scene_caps_append(out_caps, cap.fourcc, cap.modifier, cap.plane_count);
+        if (out_caps->n_caps == VIVID_SCENE_PRODUCER_DMABUF_MAX_CAPS)
+            break;
+        const auto& cap = self->resolved_gpu.scene_dmabuf_caps[i];
+        out_caps->caps[out_caps->n_caps++] = {
+            .fourcc = cap.fourcc, .modifier = cap.modifier, .plane_count = cap.plane_count
+        };
     }
-    out_caps->memory_preference = self->resolved_gpu.scene_dmabuf_n_caps > 1
+    out_caps->memory_preference = vivid_gpu_device_has_scene_modifiers(&self->resolved_gpu)
         ? VIVID_SCENE_PRODUCER_DMABUF_MEMORY_DEVICE_LOCAL
         : VIVID_SCENE_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE;
     LOG_INFO("VividSceneProducer: publishing %u GPU-filtered DMA-BUF capabilities "
@@ -800,11 +777,13 @@ vivid_scene_producer_prepare_buffers_with_request(
     height = std::clamp(height, 1u, 8192u);
     render_scale = std::max(1.0, static_cast<double>(render_scale));
     const SceneDmaBufRequest dmabuf_request = normalize_scene_dmabuf_request(request);
-    if (dmabuf_request.fourcc != SCENE_DMABUF_FOURCC) {
-        g_warning("VividSceneProducer: unsupported requested DMA-BUF fourcc=0x%08x "
-                  "scene-fourcc=0x%08x",
-                  dmabuf_request.fourcc,
-                  SCENE_DMABUF_FOURCC);
+    if (!self->resolved_gpu_valid || (request && request->plane_count > 1) ||
+        !vivid_gpu_device_supports_scene_dmabuf(&self->resolved_gpu,
+                                                dmabuf_request.fourcc,
+                                                dmabuf_request.modifier)) {
+        g_warning("VividSceneProducer: unsupported DMA-BUF fourcc=0x%08x "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x on %s",
+                  dmabuf_request.fourcc, dmabuf_request.modifier, self->render_device.c_str());
         self->last_dmabuf_prepare_status =
             VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
         return FALSE;
@@ -818,13 +797,6 @@ vivid_scene_producer_prepare_buffers_with_request(
         !scene_dmabuf_requests_equal(self->dmabuf_request, dmabuf_request);
 
     if (!self->render_ready) {
-        if (!self->resolved_gpu_valid) {
-            g_warning("VividSceneProducer: no resolved Vulkan GPU for render-device='%s'",
-                      self->render_device.c_str());
-            self->last_dmabuf_prepare_status =
-                VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
-            return FALSE;
-        }
         const VividGpuDevice& gpu_device = self->resolved_gpu;
         memcpy(self->resolved_gpu_uuid.data(),
                gpu_device.uuid,
@@ -869,7 +841,7 @@ vivid_scene_producer_prepare_buffers_with_request(
                   width,
                   height,
                   render_scale,
-                  SCENE_DMABUF_FOURCC,
+                  dmabuf_request.fourcc,
                   gpu_device.name,
                   gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node",
                   vivid_gpu_decoder_route_name(decoder_route));
@@ -1013,13 +985,12 @@ vivid_scene_producer_prepare_buffers_with_request(
     DmabufBufferSetView route_set;
     route_set.width = width;
     route_set.height = height;
-    route_set.fourcc = SCENE_DMABUF_FOURCC;
+    route_set.fourcc = dmabuf_request.fourcc;
     route_set.modifier = wallpaper::ExHandle::INVALID_DRM_MODIFIER;
     route_set.premultiplied = FALSE;
 
     for (const auto& frame : handles) {
-        if (!frame.isDmabuf() || frame.n_planes == 0 ||
-            frame.n_planes > vivid::producer::kFrameRouteMaxPlanes) {
+        if (!frame.isDmabuf() || frame.n_planes != 1 || frame.drm_fourcc != route_set.fourcc) {
             g_warning("VividSceneProducer: exported frame id=%d is not a "
                       "supported DMA-BUF frame type=%d is-dmabuf=%s size=%dx%d "
                       "fourcc=0x%x modifier=0x%016" G_GINT64_MODIFIER

@@ -20,8 +20,6 @@
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
 
-#define VIVID_GPU_SCENE_DMABUF_FOURCC DRM_FORMAT_ABGR8888
-#define VIVID_GPU_SCENE_DMABUF_VK_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 static gboolean
 render_device_value_is_auto(const gchar* value)
 {
@@ -358,65 +356,83 @@ vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
 }
 
 static void
-fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
-                                            const DeviceExtensions* extensions,
-                                            VividGpuDevice*         out_device)
+append_scene_format(VkPhysicalDevice gpu,
+                    VividGpuDevice*  device,
+                    gboolean         has_modifiers,
+                    guint32          fourcc,
+                    VkFormat         format,
+                    gboolean         needs_blit)
 {
-    if (!extensions->external_memory_fd || !extensions->dma_buf)
-        return;
-
-    /*
-     * This mirrors waywallen's pool-owned capability model: modifier facts are
-     * collected while the producer is already doing its single Vulkan GPU
-     * enumeration, then later negotiation only intersects cached tuples. The
-     * negotiation path must not create a second temporary VkInstance while
-     * wallpaper-scene-renderer's render thread is initializing Vulkan; NVIDIA's
-     * ICD/loader stack has crashed in that exact concurrent loader scan.
-     */
-    if (vivid_vulkan_dmabuf_export_supported(gpu,
-                                             VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
-                                             DRM_FORMAT_MOD_LINEAR,
+    VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatProperties properties = {0};
+    if (needs_blit) {
+        required |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        vkGetPhysicalDeviceFormatProperties(gpu, format, &properties);
+    }
+    if ((!needs_blit || (properties.linearTilingFeatures & required) == required) &&
+        vivid_vulkan_dmabuf_export_supported(gpu, format, DRM_FORMAT_MOD_LINEAR,
                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        dmabuf_caps_append(out_device->scene_dmabuf_caps,
-                           &out_device->scene_dmabuf_n_caps,
-                           VIVID_GPU_SCENE_DMABUF_FOURCC,
-                           DRM_FORMAT_MOD_LINEAR,
-                           1);
-    } else {
-        g_debug("VividGpuDevices: scene linear DMA-BUF export tuple is unavailable");
+        dmabuf_caps_append(device->scene_dmabuf_caps, &device->scene_dmabuf_n_caps,
+                           fourcc, DRM_FORMAT_MOD_LINEAR, 1);
     }
 
-    if (!extensions->modifiers)
+    if (!has_modifiers)
         return;
 
     guint32 count;
     g_autofree VkDrmFormatModifierPropertiesEXT* modifiers =
-        vivid_vulkan_format_modifiers(gpu, VIVID_GPU_SCENE_DMABUF_VK_FORMAT, &count);
+        vivid_vulkan_format_modifiers(gpu, format, &count);
     for (guint32 i = 0; i < count; i++) {
-        const VkDrmFormatModifierPropertiesEXT* modifier = &modifiers[i];
-        if (modifier->drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
-            modifier->drmFormatModifier == DRM_FORMAT_MOD_INVALID ||
-            modifier->drmFormatModifierPlaneCount != 1) {
+        const VkDrmFormatModifierPropertiesEXT* entry = &modifiers[i];
+        const guint64 modifier = entry->drmFormatModifier;
+        if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID ||
+            entry->drmFormatModifierPlaneCount != 1 ||
+            (entry->drmFormatModifierTilingFeatures & required) != required)
             continue;
+        if (vivid_vulkan_dmabuf_export_supported(gpu, format, modifier,
+                                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            dmabuf_caps_append(device->scene_dmabuf_caps, &device->scene_dmabuf_n_caps,
+                               fourcc, modifier, 1);
         }
-        if (!(modifier->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
-            continue;
-        if (!vivid_vulkan_dmabuf_export_supported(gpu,
-                                                  VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
-                                                  modifier->drmFormatModifier,
-                                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-            g_debug("VividGpuDevices: skipping scene modifier=0x%016"
-                    G_GINT64_MODIFIER "x because DMA-BUF export is unavailable",
-                    modifier->drmFormatModifier);
-            continue;
-        }
-
-        dmabuf_caps_append(out_device->scene_dmabuf_caps,
-                           &out_device->scene_dmabuf_n_caps,
-                           VIVID_GPU_SCENE_DMABUF_FOURCC,
-                           modifier->drmFormatModifier,
-                           modifier->drmFormatModifierPlaneCount);
     }
+}
+
+static void
+fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
+                                            const DeviceExtensions* extensions,
+                                            VividGpuDevice*         device)
+{
+    if (!extensions->external_memory_fd || !extensions->dma_buf)
+        return;
+
+    /* Preserve native RGBA first. BGRA requires a format-converting blit
+     * from the scene's optimal-tiled RGBA target, even at the same size. */
+    append_scene_format(gpu, device, extensions->modifiers, DRM_FORMAT_ABGR8888,
+                        VK_FORMAT_R8G8B8A8_UNORM, FALSE);
+    VkFormatProperties source;
+    vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R8G8B8A8_UNORM, &source);
+    if (source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+        append_scene_format(gpu, device, extensions->modifiers, DRM_FORMAT_ARGB8888,
+                            VK_FORMAT_B8G8R8A8_UNORM, TRUE);
+}
+
+gboolean
+vivid_gpu_device_has_scene_modifiers(const VividGpuDevice* device)
+{
+    for (guint32 i = 0; i < device->scene_dmabuf_n_caps; i++) {
+        if (device->scene_dmabuf_caps[i].modifier != DRM_FORMAT_MOD_LINEAR)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+gboolean
+vivid_gpu_device_supports_scene_dmabuf(const VividGpuDevice* device,
+                                       guint32               fourcc,
+                                       guint64               modifier)
+{
+    return dmabuf_caps_contains(device->scene_dmabuf_caps, device->scene_dmabuf_n_caps,
+                                fourcc, modifier, 1);
 }
 
 static gboolean

@@ -212,7 +212,7 @@ bool publish_scene_caps(SceneWorker* worker,
             .plane_count = gpu.scene_dmabuf_caps[i].plane_count,
         };
     }
-    const guint32 memory_hints = gpu.scene_dmabuf_n_caps > 1
+    const guint32 memory_hints = vivid_gpu_device_has_scene_modifiers(&gpu)
         ? VIVID_RENDERER_MEMORY_HINT_DEVICE_LOCAL
         : VIVID_RENDERER_MEMORY_HINT_HOST_VISIBLE;
     LOG_INFO("VividSceneRenderer: publishing %u GPU-filtered DMA-BUF capabilities "

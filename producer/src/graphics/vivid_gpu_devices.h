@@ -107,6 +107,11 @@ gboolean vivid_gpu_device_resolve(const gchar*     render_device_value,
 /* Display names do not affect the lifetime of renderer resources. */
 gboolean vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b);
 
+gboolean vivid_gpu_device_has_scene_modifiers(const VividGpuDevice* device);
+gboolean vivid_gpu_device_supports_scene_dmabuf(const VividGpuDevice* device,
+                                                guint32               fourcc,
+                                                guint64               modifier);
+
 /* Hardware preference. The stream and installed decoders decide the actual route. */
 VividGpuDecoderRoute vivid_gpu_decoder_route_for_vendor(guint32 vendor_id);
 

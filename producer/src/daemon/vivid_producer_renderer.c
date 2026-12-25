@@ -2209,7 +2209,7 @@ vivid_producer_renderer_query_dmabuf_caps(
                     renderer->resolved_gpu.scene_dmabuf_caps[i].modifier,
                     renderer->resolved_gpu.scene_dmabuf_caps[i].plane_count);
             }
-            out_caps->memory_preference = out_caps->n_caps > 1
+            out_caps->memory_preference = vivid_gpu_device_has_scene_modifiers(&renderer->resolved_gpu)
                 ? VIVID_PRODUCER_DMABUF_MEMORY_DEVICE_LOCAL
                 : VIVID_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE;
             return TRUE;
