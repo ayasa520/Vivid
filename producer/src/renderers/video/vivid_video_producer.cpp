@@ -35,7 +35,6 @@ namespace
 {
 
 constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
-constexpr GstClockTime VIDEO_PAUSED_PREROLL_WAIT_NSEC = 250 * GST_MSECOND;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
 
 #ifdef WP_VIDEO_HAS_CUDA
@@ -1004,12 +1003,9 @@ struct _VividVideoProducer
     bool pipeline_failed { false };
     bool logged_waiting_for_sample { false };
     bool logged_unexpected_caps { false };
-    bool pending_paused_preroll_request { false };
+    bool frame_requested { false };
     guint64 uploaded_samples { 0 };
     guint64 eos_count { 0 };
-    guint64 paused_preroll_request_count { 0 };
-    guint64 last_paused_preroll_log_time_usec { 0 };
-    guint32 paused_preroll_log_suppressed { 0 };
     guint64 last_playing_sample_usec { 0 };
     guint64 last_playing_sample_recovery_time_usec { 0 };
 
@@ -1057,8 +1053,6 @@ stop_pipeline(VividVideoProducer* self)
     self->pipeline_failed = false;
     self->logged_waiting_for_sample = false;
     self->logged_unexpected_caps = false;
-    self->last_paused_preroll_log_time_usec = 0;
-    self->paused_preroll_log_suppressed = 0;
     self->last_playing_sample_usec = 0;
     self->last_playing_sample_recovery_time_usec = 0;
 }
@@ -1184,72 +1178,6 @@ recover_playing_sample_starvation(VividVideoProducer* self, guint64 now_usec)
     self->last_playing_sample_recovery_time_usec = now_usec;
     self->last_playing_sample_usec = now_usec;
     return seek_ok;
-}
-
-void
-log_paused_preroll_status(VividVideoProducer*   self,
-                          const char*           phase,
-                          GstStateChangeReturn  change_result,
-                          GstState              current,
-                          GstState              pending,
-                          gboolean              got_sample)
-{
-    if (!self)
-        return;
-
-    const guint64 now = g_get_monotonic_time();
-    if (!got_sample &&
-        self->last_paused_preroll_log_time_usec != 0 &&
-        now - self->last_paused_preroll_log_time_usec < G_USEC_PER_SEC) {
-        self->paused_preroll_log_suppressed++;
-        return;
-    }
-
-    g_message("VividVideoProducer: paused preroll %s result=%s current=%s "
-              "pending=%s got-sample=%s appsink-eos=%s requests=%" G_GUINT64_FORMAT
-              " uploaded=%" G_GUINT64_FORMAT " suppressed=%u",
-              phase ? phase : "status",
-              gst_state_change_name(change_result),
-              gst_state_name(current),
-              gst_state_name(pending),
-              bool_to_string(got_sample),
-              self->appsink
-                  ? bool_to_string(gst_app_sink_is_eos(GST_APP_SINK(self->appsink)))
-                  : "missing",
-              self->paused_preroll_request_count,
-              self->uploaded_samples,
-              self->paused_preroll_log_suppressed);
-    self->last_paused_preroll_log_time_usec = now;
-    self->paused_preroll_log_suppressed = 0;
-}
-
-GstSample*
-pull_paused_preroll_sample(VividVideoProducer* self, GstClockTime timeout)
-{
-    if (!self || !self->appsink)
-        return nullptr;
-
-    /*
-     * waywallen's video renderer keeps decoding until it has submitted one
-     * frame after negotiation, then it sleeps while paused. GStreamer gives us
-     * the same liveness point through PAUSED preroll: this blocks only for the
-     * one-shot first-frame bootstrap and never transitions user-paused media to
-     * PLAYING.
-     */
-    GstState current = GST_STATE_VOID_PENDING;
-    GstState pending = GST_STATE_VOID_PENDING;
-    GstStateChangeReturn result = GST_STATE_CHANGE_FAILURE;
-    if (self->pipeline) {
-        result = gst_element_get_state(self->pipeline, &current, &pending, timeout);
-    }
-
-    GstSample* sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(self->appsink), 0);
-    // A paused resize can follow an already consumed preroll. Render the
-    // sink's retained frame into the new pool without advancing playback.
-    if (!sample && self->pending_paused_preroll_request)
-        sample = gst_base_sink_get_last_sample(GST_BASE_SINK(self->appsink));
-    log_paused_preroll_status(self, "pull", result, current, pending, sample != nullptr);
-    return sample;
 }
 
 void
@@ -1877,7 +1805,7 @@ vivid_video_producer_configure(VividVideoProducer* self,
         stop_pipeline(self);
         reset_vulkan(self);
         self->frame_route.reset();
-        self->pending_paused_preroll_request = false;
+        self->frame_requested = false;
         self->uploaded_samples = 0;
         self->eos_count = 0;
         self->gpu_device = next_gpu;
@@ -1930,8 +1858,8 @@ vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing)
 
     const bool previous_playing = self->playing;
     self->playing = !!playing;
-    if (self->playing)
-        self->pending_paused_preroll_request = false;
+    if (!self->pipeline)
+        return;
     if (self->playing && !previous_playing)
         self->last_playing_sample_usec = g_get_monotonic_time();
     const GstStateChangeReturn result = apply_playback_state(self);
@@ -1956,17 +1884,9 @@ vivid_video_producer_request_frame(VividVideoProducer* self, const gchar* reason
     if (!self)
         return;
 
-    /*
-     * Video first-frame handoff is driven by next_frame(): PLAYING pipelines
-     * yield normal appsink samples, while PAUSED pipelines can expose a preroll
-     * sample. Do not transiently switch to PLAYING here; that would advance
-     * user-paused wallpapers and could briefly unmute/animate media.
-     */
-    self->paused_preroll_request_count++;
-    if (!self->playing)
-        self->pending_paused_preroll_request = true;
-
-    (void)apply_playback_state(self);
+    // Playback may pause between requesting a fresh pool and its first frame.
+    // Keep that request independent of the current playback state.
+    self->frame_requested = true;
 }
 
 void
@@ -2119,12 +2039,14 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
                 gst_sample_unref(latest_sample);
             latest_sample = sample;
         }
-    } else {
-        // Pulling a regular sample can clear the preroll before we read it.
-        const GstClockTime preroll_wait = self->pending_paused_preroll_request
-            ? VIDEO_PAUSED_PREROLL_WAIT_NSEC
-            : 0;
-        latest_sample = pull_paused_preroll_sample(self, preroll_wait);
+    } else if (self->frame_requested) {
+        // A normal pull clears the preroll. Try it directly, without waiting
+        // for a state transition under the backend lock. A late first frame
+        // wakes the relay through new_preroll. A resize can reuse the sink's
+        // retained image even after the original preroll has been consumed.
+        latest_sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(self->appsink), 0);
+        if (!latest_sample)
+            latest_sample = gst_base_sink_get_last_sample(GST_BASE_SINK(self->appsink));
         if (latest_sample && self->uploaded_samples == 0) {
             g_message("VividVideoProducer: using paused preroll sample for first "
                       "DMA-BUF frame transfer-path=%s",
@@ -2164,7 +2086,7 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
 
     // The request belongs to the negotiated pool. A replacement decoder
     // still owes the same paused frame if the first decoder fails.
-    self->pending_paused_preroll_request = false;
+    self->frame_requested = false;
     self->frame_route.write_ready_frame(upload_slot, static_cast<gint32>(upload_slot), *out_frame);
     out_frame->acquire_sync_fd = acquire_fd;
     return TRUE;
