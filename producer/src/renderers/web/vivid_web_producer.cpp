@@ -2514,6 +2514,13 @@ VividWebClient::OnAudioStreamStarted(CefRefPtr<CefBrowser> browser,
                                       const CefAudioParameters& params,
                                       int channels)
 {
+    // Registry discovery can take longer than a frame on a cold cache.
+    // Keep it off the paint path and outside the producer callback lock.
+    g_autoptr(GError) error = nullptr;
+    if (!gst_init_check(nullptr, nullptr, &error)) {
+        g_warning("VividWebProducer: browser audio unavailable: %s", error->message);
+        return;
+    }
     with_producer([&](_VividWebProducer* producer) {
         producer->audio.start(channels, params.sample_rate);
     });
@@ -2576,7 +2583,6 @@ VividWebClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
 VividWebProducer*
 vivid_web_producer_new(void)
 {
-    gst_init(NULL, NULL);
     return new _VividWebProducer();
 }
 
