@@ -133,7 +133,8 @@ constexpr char kYuv420ToRgbaScaleCudaPtx[] = R"ptx(
     .param .s32 g_u_param,
     .param .s32 g_v_param,
     .param .s32 b_u_param,
-    .param .u32 sample_bytes_param
+    .param .u32 sample_bytes_param,
+    .param .u32 channel_order_param
 )
 {
     .reg .pred %p<16>;
@@ -458,14 +459,11 @@ STORE:
     mad.lo.u32 %r91, %r21, %r7, %r90;
     cvt.u64.u32 %rd30, %r91;
     add.u64 %rd30, %rd3, %rd30;
-    st.global.u8 [%rd30], %r84;
-    add.u64 %rd31, %rd30, 1;
-    st.global.u8 [%rd31], %r85;
-    add.u64 %rd31, %rd30, 2;
-    st.global.u8 [%rd31], %r87;
-    add.u64 %rd31, %rd30, 3;
-    mov.u32 %r92, 255;
-    st.global.u8 [%rd31], %r92;
+    ld.param.u32 %r93, [channel_order_param];
+    prmt.b32 %r90, %r84, %r85, 0x4040;
+    prmt.b32 %r91, %r87, 255, 0x4040;
+    prmt.b32 %r92, %r90, %r91, %r93;
+    st.global.u32 [%rd30], %r92;
 
 DONE:
     ret;
@@ -1820,6 +1818,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                                      self->width,
                                      self->height);
     VideoColorParameters color = compute_video_color_parameters(info);
+    // The final PTX byte permutation selects from [R,G,R,G,B,A,B,A].
+    // Pack the negotiated order into one aligned store per pixel.
+    uint32_t channel_order = self->vulkan.drm_fourcc() == DRM_FORMAT_ARGB8888
+        ? 0x5014u : 0x5410u;
     void* params[] {
         &y_ptr,
         &uv_ptr,
@@ -1853,6 +1855,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         &color.g_v,
         &color.b_u,
         &sample_bytes,
+        &channel_order,
     };
 
     bool pushed = gst_cuda_context_push(cuda_context);
@@ -2270,13 +2273,10 @@ vivid_video_producer_query_dmabuf_caps(VividVideoProducer*           self,
         return FALSE;
     }
 
-    const guint32 target_fourcc = DRM_FORMAT_ABGR8888;
     const auto caps = VividVideoVulkanBackend::query_export_caps(
         self->gpu_device,
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     for (const auto& cap : caps) {
-        if (cap.fourcc != target_fourcc)
-            continue;
         if (out_caps->n_caps >= VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS)
             break;
         out_caps->caps[out_caps->n_caps++] = {
@@ -2298,26 +2298,8 @@ vivid_video_producer_prepare_buffers_with_request(
     const VividVideoProducerDmaBufRequest* request,
     VividVideoProducerBufferSet*           out_set)
 {
-    const guint32 target_fourcc = DRM_FORMAT_ABGR8888;
-    if (request && request->fourcc != 0 && request->fourcc != target_fourcc) {
-        g_warning("VividVideoProducer: requested fourcc=0x%08x but current video "
-                  "route exports fourcc=0x%08x",
-                  request->fourcc,
-                  target_fourcc);
-        return FALSE;
-    }
-
-    const VividVideoVulkanExportRequest export_request =
-        video_export_request_from_abi(request);
-    if (!vivid_video_producer_prepare_buffers_internal(self,
-                                                       width,
-                                                       height,
-                                                       render_scale,
-                                                       export_request,
-                                                       out_set))
-        return FALSE;
-
-    return TRUE;
+    return vivid_video_producer_prepare_buffers_internal(
+        self, width, height, render_scale, video_export_request_from_abi(request), out_set);
 }
 
 gboolean

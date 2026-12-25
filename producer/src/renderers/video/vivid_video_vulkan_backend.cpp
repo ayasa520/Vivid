@@ -285,10 +285,8 @@ fourcc_to_vk_format(uint32_t fourcc)
 {
     switch (fourcc) {
     case DRM_FORMAT_ARGB8888:
-    case DRM_FORMAT_XRGB8888:
         return VK_FORMAT_B8G8R8A8_UNORM;
     case DRM_FORMAT_ABGR8888:
-    case DRM_FORMAT_XBGR8888:
         return VK_FORMAT_R8G8B8A8_UNORM;
     default:
         return VK_FORMAT_UNDEFINED;
@@ -1534,6 +1532,12 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
 {
     auto& backend = *this;
     backend.reset();
+    backend.target_fourcc = request.fourcc;
+    backend.target_format = fourcc_to_vk_format(request.fourcc);
+    if (backend.target_format == VK_FORMAT_UNDEFINED) {
+        g_warning("VividVideoProducer: unsupported video export fourcc=0x%08x", request.fourcc);
+        return false;
+    }
     backend.target_modifier = request.require_modifier &&
         request.modifier != DRM_FORMAT_MOD_INVALID
         ? request.modifier
@@ -2472,7 +2476,8 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
         return FrameFormat::Rect { a.x, a.y, b.x - a.x, b.y - a.y };
     };
     const FrameFormat::Target output {
-        GST_VIDEO_FORMAT_RGBA, static_cast<int>(target.width), static_cast<int>(target.height),
+        target_format == VK_FORMAT_B8G8R8A8_UNORM ? GST_VIDEO_FORMAT_BGRA : GST_VIDEO_FORMAT_RGBA,
+        static_cast<int>(target.width), static_cast<int>(target.height),
         rect(regions.src0, regions.src1), rect(regions.dst0, regions.dst1)
     };
     return staging_mapped && format.convert(buffer, staging_mapped, output) &&
