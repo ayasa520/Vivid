@@ -61,7 +61,7 @@ using vivid::producer::ProducerFrameRoute;
 namespace
 {
 
-constexpr guint32 WEB_RING_FOURCC = DRM_FORMAT_ABGR8888;
+constexpr guint32 WEB_DEFAULT_FOURCC = DRM_FORMAT_ABGR8888;
 constexpr guint WEB_RING_BUFFERS = VIVID_WEB_PRODUCER_MAX_BUFFERS;
 constexpr guint32 WEB_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr int DEFAULT_VIEW_WIDTH = 1280;
@@ -256,13 +256,13 @@ VividWebVulkanExportRequest
 web_export_request_from_abi(const VividWebProducerDmaBufRequest* request)
 {
     VividWebVulkanExportRequest export_request;
-    export_request.fourcc = WEB_RING_FOURCC;
+    export_request.fourcc = WEB_DEFAULT_FOURCC;
     export_request.modifier = DRM_FORMAT_MOD_LINEAR;
     export_request.plane_count = 1;
     export_request.require_modifier = true;
     export_request.memory = VividWebVulkanExportMemory::HostVisible;
     if (request) {
-        export_request.fourcc = request->fourcc != 0 ? request->fourcc : WEB_RING_FOURCC;
+        export_request.fourcc = request->fourcc != 0 ? request->fourcc : WEB_DEFAULT_FOURCC;
         export_request.modifier = request->require_modifier
             ? request->modifier
             : DRM_FORMAT_MOD_LINEAR;
@@ -1490,11 +1490,10 @@ struct WebFrameRing
 
     bool valid() const { return slots[0].vk_image && slots[0].vk_image.fd >= 0; }
 
-    void destroy()
+    void clear_images()
     {
         for (auto& slot : slots)
             slot.vk_image.reset();
-        vulkan.abandon_for_process_lifetime();
         vulkan_ready = false;
         width = 0;
         height = 0;
@@ -1505,12 +1504,18 @@ struct WebFrameRing
         dirty = false;
     }
 
+    void destroy()
+    {
+        clear_images();
+        vulkan.abandon_for_process_lifetime();
+    }
+
     bool create(const VividGpuDevice& gpu,
                 guint32 next_width,
                 guint32 next_height,
                 const VividWebVulkanExportRequest& next_request)
     {
-        destroy();
+        clear_images();
 
         if (!gpu.render_node[0]) {
             g_warning("VividWebProducer: resolved GPU has no DRM render node");
@@ -1525,7 +1530,6 @@ struct WebFrameRing
             WebRingSlot& slot = slots[i];
             auto image = vulkan.create_export_image(next_width,
                                                     next_height,
-                                                    VK_FORMAT_R8G8B8A8_UNORM,
                                                     next_request);
             if (!image.has_value()) {
                 g_warning("VividWebProducer: failed to create Vulkan export ring "
@@ -1533,7 +1537,7 @@ struct WebFrameRing
                           next_width,
                           next_height,
                           i);
-                destroy();
+                clear_images();
                 return false;
             }
             slot.vk_image = std::move(image.value());
@@ -1552,7 +1556,7 @@ struct WebFrameRing
                   "x memory=%s",
                   width,
                   height,
-                  WEB_RING_FOURCC,
+                  next_request.fourcc,
                   WEB_RING_BUFFERS,
                   gpu.render_node,
                   slots[0].vk_image.stride,
@@ -3351,7 +3355,7 @@ vivid_web_producer_prepare_buffers_internal(
     DmabufBufferSetView route_set;
     route_set.width = self->ring.width;
     route_set.height = self->ring.height;
-    route_set.fourcc = WEB_RING_FOURCC;
+    route_set.fourcc = self->ring.export_request.fourcc;
     route_set.modifier = self->ring.slots[0].vk_image.modifier;
     route_set.premultiplied = FALSE;
     route_set.n_buffers = WEB_RING_BUFFERS;
@@ -3513,10 +3517,9 @@ vivid_web_producer_query_dmabuf_caps(VividWebProducer*           self,
         return FALSE;
     }
 
-    const auto caps = VividWebVulkanRoute::query_export_caps(
-        self->resolved_gpu,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    for (const auto& cap : caps) {
+    if (!self->ring.vulkan.probe(self->resolved_gpu))
+        return FALSE;
+    for (const auto& cap : self->ring.vulkan.transfer.exports) {
         if (out_caps->n_caps >= VIVID_WEB_PRODUCER_DMABUF_MAX_CAPS)
             break;
         out_caps->caps[out_caps->n_caps++] = {
@@ -3538,13 +3541,6 @@ vivid_web_producer_prepare_buffers_with_request(
     const VividWebProducerDmaBufRequest* request,
     VividWebProducerBufferSet*           out_set)
 {
-    if (request && request->fourcc != 0 && request->fourcc != WEB_RING_FOURCC) {
-        g_warning("VividWebProducer: requested fourcc=0x%08x but web route "
-                  "currently exports fourcc=0x%08x",
-                  request->fourcc,
-                  WEB_RING_FOURCC);
-        return FALSE;
-    }
     const VividWebVulkanExportRequest export_request = web_export_request_from_abi(request);
     return vivid_web_producer_prepare_buffers_internal(self,
                                                        width,

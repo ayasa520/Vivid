@@ -18,6 +18,7 @@ pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
 add_executable(vivid-video-renderer
   ../../graphics/vivid_gpu_devices.c
   ../../graphics/vivid_vulkan_dmabuf_import.c
+  ../../graphics/vivid_vulkan_transfer.cpp
   ../../renderer_host/vivid_renderer_frame_pump.c
   ../../renderer_host/vivid_renderer_host.c
   ../../renderer_host/vivid_renderer_release_timeline.c

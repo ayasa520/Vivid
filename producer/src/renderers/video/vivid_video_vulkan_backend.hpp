@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "vivid_gpu_devices.h"
+#include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
 
 #include <drm/drm_fourcc.h>
@@ -17,7 +17,6 @@
 
 #include <array>
 #include <optional>
-#include <string>
 #include <vector>
 
 extern "C" {
@@ -62,7 +61,7 @@ enum class VideoFillMode
  */
 struct VividVideoVulkanExportImage
 {
-    static constexpr uint32_t kMaxPlanes = 4;
+    static constexpr uint32_t kMaxPlanes = vivid::vulkan::kMaxPlanes;
 
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
@@ -157,12 +156,14 @@ struct VividVideoVulkanImportedImage
     VkFormat format { VK_FORMAT_UNDEFINED };
     uint32_t width { 0 };
     uint32_t height { 0 };
-    /*
-     * True when the driver reports linear sampling for this format/modifier
-     * tuple, so the scale blit into the export ring may use bilinear filtering
-     * instead of point sampling.
-     */
-    bool linear_filter { false };
+    VkFormatFeatureFlags features { 0 };
+
+    bool supports_linear_filter() const
+    {
+        constexpr auto required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        return (features & required) == required;
+    }
 
     VividVideoVulkanImportedImage() = default;
     VividVideoVulkanImportedImage(const VividVideoVulkanImportedImage&) = delete;
@@ -178,11 +179,9 @@ struct VividVideoVulkanImportedImage
 struct VividVideoVulkanBackend
 {
     VkInstance instance { VK_NULL_HANDLE };
-    VkPhysicalDevice physical_device { VK_NULL_HANDLE };
+    vivid::vulkan::TransferCaps transfer;
     VkDevice device { VK_NULL_HANDLE };
-    VkPhysicalDeviceMemoryProperties memory_properties {};
     VkQueue graphics_queue { VK_NULL_HANDLE };
-    uint32_t graphics_queue_family { 0 };
     VkCommandPool command_pool { VK_NULL_HANDLE };
     VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
@@ -211,6 +210,7 @@ struct VividVideoVulkanBackend
     VkDeviceMemory staging_memory { VK_NULL_HANDLE };
     void* staging_mapped { nullptr };
     std::array<VividVideoVulkanExportImage, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> images {};
+    VkFormatFeatureFlags target_features { 0 };
     VkFormat target_format { VK_FORMAT_R8G8B8A8_UNORM };
     guint32 target_fourcc { DRM_FORMAT_ABGR8888 };
     uint64_t target_modifier { DRM_FORMAT_MOD_LINEAR };
@@ -218,21 +218,6 @@ struct VividVideoVulkanBackend
     uint32_t ready_index { 1 };
     uint32_t in_progress_index { 2 };
     bool dirty { false };
-    bool export_forbids_device_local_memory { false };
-    std::string device_name;
-
-    // Reuse the physical device and its exact modifier list from negotiation
-    // through allocation. The producer resets this backend when the GPU changes.
-    std::vector<const char*> enabled_extensions;
-    std::vector<VividGpuDmaBufFormatCap> export_caps;
-    struct ImportedFormatFeatures
-    {
-        VkFormat format { VK_FORMAT_UNDEFINED };
-        uint64_t modifier { 0 };
-        VkFormatFeatureFlags features { 0 };
-    };
-    std::vector<ImportedFormatFeatures> imported_format_features;
-
     /*
      * Minification chain for imported VA frames. A linear blit only reaches two
      * source texels per output pixel, so a downscale beyond 2x is split into

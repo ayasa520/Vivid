@@ -18,27 +18,18 @@
  */
 #pragma once
 
-#include "vivid_gpu_devices.h"
+#include "vivid_vulkan_transfer.hpp"
 
 #include <vulkan/vulkan.h>
 
 #include <array>
 #include <cstdint>
 #include <optional>
-#include <string>
-#include <vector>
 
 enum class VividWebVulkanExportMemory
 {
     HostVisible,
     DeviceLocal,
-};
-
-struct VividWebVulkanFormatCap
-{
-    uint32_t fourcc { 0 };
-    uint64_t modifier { 0 };
-    uint32_t plane_count { 1 };
 };
 
 struct VividWebVulkanExportRequest
@@ -52,12 +43,13 @@ struct VividWebVulkanExportRequest
 
 struct VividWebVulkanImage
 {
-    static constexpr uint32_t kMaxPlanes = 4;
+    static constexpr uint32_t kMaxPlanes = vivid::vulkan::kMaxPlanes;
 
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
     VkDeviceMemory memory { VK_NULL_HANDLE };
     VkFormat format { VK_FORMAT_UNDEFINED };
+    VkFormatFeatureFlags features { 0 };
     uint32_t width { 0 };
     uint32_t height { 0 };
     uint32_t stride { 0 };
@@ -85,25 +77,15 @@ struct VividWebVulkanImage
 struct VividWebVulkanRoute
 {
     VkInstance instance { VK_NULL_HANDLE };
-    VkPhysicalDevice physical_device { VK_NULL_HANDLE };
+    vivid::vulkan::TransferCaps transfer;
+    VkFormatFeatureFlags target_features { 0 };
     VkDevice device { VK_NULL_HANDLE };
-    VkPhysicalDeviceMemoryProperties memory_properties {};
     VkQueue graphics_queue { VK_NULL_HANDLE };
-    uint32_t graphics_queue_family { 0 };
     VkCommandPool command_pool { VK_NULL_HANDLE };
     VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
     PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };
-    struct {
-        VkFormat format { VK_FORMAT_UNDEFINED };
-        uint64_t modifier { 0 };
-        VkExtent3D limit {};
-    } import_caps;
-    bool export_requires_dedicated { false };
-    bool export_forbids_device_local_memory { false };
-    std::string device_name;
-
     VividWebVulkanRoute() = default;
     VividWebVulkanRoute(const VividWebVulkanRoute&) = delete;
     VividWebVulkanRoute& operator=(const VividWebVulkanRoute&) = delete;
@@ -111,22 +93,14 @@ struct VividWebVulkanRoute
 
     explicit operator bool() const { return device != VK_NULL_HANDLE; }
 
-    /*
-     * The physical device is matched by the resolved deviceUUID, exactly like
-     * the scene and video backends, so the export ring always lives on the
-     * card the render-device value selected.
-     */
+    bool probe(const VividGpuDevice& gpu_device);
     bool ensure(const VividGpuDevice& gpu_device,
                 const VividWebVulkanExportRequest& request);
     void reset();
     void abandon_for_process_lifetime();
-    static std::vector<VividWebVulkanFormatCap> query_export_caps(
-        const VividGpuDevice& gpu_device,
-        VkImageUsageFlags     usage);
 
     std::optional<VividWebVulkanImage> create_export_image(uint32_t width,
                                                             uint32_t height,
-                                                            VkFormat format,
                                                             const VividWebVulkanExportRequest& request);
 
     /*

@@ -7,9 +7,10 @@
 G_BEGIN_DECLS
 
 /* The caller owns the returned array and releases it with g_free(). */
-VkDrmFormatModifierPropertiesEXT* vivid_vulkan_format_modifiers(VkPhysicalDevice gpu,
-                                                               VkFormat         format,
-                                                               guint32*         count);
+VkDrmFormatModifierPropertiesEXT* vivid_vulkan_format_modifiers(VkPhysicalDevice    gpu,
+                                                               VkFormat            format,
+                                                               guint32*            count,
+                                                               VkFormatProperties* properties);
 
 /* LINEAR uses plain linear tiling. Other modifiers use explicit DRM tiling. */
 gboolean vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,

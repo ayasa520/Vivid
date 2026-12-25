@@ -1709,7 +1709,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                       fit.dst_y,
                       fit.step_x_fp / 65536.0,
                       fit.step_y_fp / 65536.0,
-                      imported->linear_filter ? "linear" : "nearest",
+                      imported->supports_linear_filter() ? "linear" : "nearest",
                       self->vulkan.last_downsample_steps,
                       decoder.factory.c_str(),
                       self->uploaded_samples);
@@ -2254,7 +2254,7 @@ vivid_video_producer_query_dmabuf_caps(VividVideoProducer*           self,
 
     if (!self->vulkan.probe(self->gpu_device))
         return FALSE;
-    for (const auto& cap : self->vulkan.export_caps) {
+    for (const auto& cap : self->vulkan.transfer.exports) {
         if (out_caps->n_caps >= VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS)
             break;
         out_caps->caps[out_caps->n_caps++] = {

@@ -265,7 +265,10 @@ dmabuf_caps_append(VividGpuDmaBufFormatCap* caps,
 }
 
 VkDrmFormatModifierPropertiesEXT*
-vivid_vulkan_format_modifiers(VkPhysicalDevice gpu, VkFormat format, guint32* count)
+vivid_vulkan_format_modifiers(VkPhysicalDevice    gpu,
+                              VkFormat            format,
+                              guint32*            count,
+                              VkFormatProperties* properties)
 {
     /* All required features fit the original DRM modifier query, which
      * also works on Vulkan 1.1/1.2 drivers without format_feature_flags2. */
@@ -277,6 +280,7 @@ vivid_vulkan_format_modifiers(VkPhysicalDevice gpu, VkFormat format, guint32* co
         .pNext = &modifier_list,
     };
     vkGetPhysicalDeviceFormatProperties2(gpu, format, &format_properties);
+    *properties = format_properties.formatProperties;
     *count = modifier_list.drmFormatModifierCount;
     if (!*count)
         return NULL;
@@ -379,10 +383,14 @@ append_scene_format(VkPhysicalDevice gpu,
 {
     VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     VkFormatProperties properties = {0};
-    if (needs_blit) {
-        required |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    guint32 count = 0;
+    g_autofree VkDrmFormatModifierPropertiesEXT* modifiers = NULL;
+    if (has_modifiers)
+        modifiers = vivid_vulkan_format_modifiers(gpu, format, &count, &properties);
+    else if (needs_blit)
         vkGetPhysicalDeviceFormatProperties(gpu, format, &properties);
-    }
+    if (needs_blit)
+        required |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
     if ((!needs_blit || (properties.linearTilingFeatures & required) == required) &&
         vivid_vulkan_dmabuf_export_supported(gpu, format, DRM_FORMAT_MOD_LINEAR,
                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
@@ -390,12 +398,6 @@ append_scene_format(VkPhysicalDevice gpu,
                            fourcc, DRM_FORMAT_MOD_LINEAR, 1);
     }
 
-    if (!has_modifiers)
-        return;
-
-    guint32 count;
-    g_autofree VkDrmFormatModifierPropertiesEXT* modifiers =
-        vivid_vulkan_format_modifiers(gpu, format, &count);
     for (guint32 i = 0; i < count; i++) {
         const VkDrmFormatModifierPropertiesEXT* entry = &modifiers[i];
         const guint64 modifier = entry->drmFormatModifier;

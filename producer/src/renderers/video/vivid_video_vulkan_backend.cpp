@@ -22,9 +22,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -61,21 +59,7 @@ CUresult CUDAAPI CuWaitExternalSemaphoresAsync(
 namespace
 {
 
-constexpr std::array kRequiredDeviceExtensions {
-    VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-};
-
-constexpr VkImageUsageFlags kExportImageUsage =
-    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-
-std::mutex&
-vulkan_instance_mutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
+using vivid::vulkan::fourcc_to_vk_format;
 
 const char*
 cuda_error_name(CUresult result)
@@ -199,114 +183,6 @@ compute_video_blit_regions(VideoFillMode mode,
             VkOffset3D { static_cast<int32_t>(src_x1), static_cast<int32_t>(src_y1), 1 };
     }
     return regions;
-}
-
-template<typename Property>
-bool
-has_extension(const std::vector<Property>& properties, const char* name)
-{
-    return std::any_of(properties.begin(), properties.end(), [name](const Property& property) {
-        return strcmp(property.extensionName, name) == 0;
-    });
-}
-
-std::vector<VkExtensionProperties>
-enumerate_device_extensions(VkPhysicalDevice gpu)
-{
-    uint32_t count = 0;
-    if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) != VK_SUCCESS)
-        return {};
-    std::vector<VkExtensionProperties> result(count);
-    if (count > 0 &&
-        vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, result.data()) != VK_SUCCESS)
-        return {};
-    return result;
-}
-
-std::optional<uint32_t>
-find_memory_type(const VkPhysicalDeviceMemoryProperties& memory_properties,
-                 uint32_t memory_type_bits,
-                 VkMemoryPropertyFlags preferred_flags)
-{
-    if (preferred_flags != 0) {
-        for (uint32_t i = 0; i < memory_properties.memoryTypeCount; i++) {
-            if ((memory_type_bits & (1u << i)) == 0)
-                continue;
-            if ((memory_properties.memoryTypes[i].propertyFlags & preferred_flags) == preferred_flags)
-                return i;
-        }
-    }
-
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; i++) {
-        if ((memory_type_bits & (1u << i)) != 0)
-            return i;
-    }
-    return std::nullopt;
-}
-
-std::optional<uint32_t>
-find_memory_type_exact(const VkPhysicalDeviceMemoryProperties& memory_properties,
-                       uint32_t memory_type_bits,
-                       VkMemoryPropertyFlags required_flags,
-                       VkMemoryPropertyFlags forbidden_flags)
-{
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; i++) {
-        if ((memory_type_bits & (1u << i)) == 0)
-            continue;
-        const VkMemoryPropertyFlags flags = memory_properties.memoryTypes[i].propertyFlags;
-        if ((flags & required_flags) == required_flags &&
-            (forbidden_flags == 0 || (flags & forbidden_flags) == 0))
-            return i;
-    }
-    return std::nullopt;
-}
-
-VkFormat
-fourcc_to_vk_format(uint32_t fourcc)
-{
-    switch (fourcc) {
-    case DRM_FORMAT_ARGB8888:
-        return VK_FORMAT_B8G8R8A8_UNORM;
-    case DRM_FORMAT_ABGR8888:
-        return VK_FORMAT_R8G8B8A8_UNORM;
-    default:
-        return VK_FORMAT_UNDEFINED;
-    }
-}
-
-std::optional<VkPhysicalDevice>
-find_physical_device_by_uuid(VkInstance instance,
-                             const VividGpuDevice& gpu_device,
-                             VkPhysicalDeviceProperties* out_properties)
-{
-    uint32_t count = 0;
-    VkResult result = vkEnumeratePhysicalDevices(instance, &count, nullptr);
-    if (result != VK_SUCCESS || count == 0)
-        return std::nullopt;
-
-    std::vector<VkPhysicalDevice> devices(count);
-    result = vkEnumeratePhysicalDevices(instance, &count, devices.data());
-    if (result != VK_SUCCESS)
-        return std::nullopt;
-
-    for (VkPhysicalDevice gpu : devices) {
-        VkPhysicalDeviceIDProperties id_properties {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-            .pNext = nullptr,
-        };
-        VkPhysicalDeviceProperties2 properties2 {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &id_properties,
-        };
-        vkGetPhysicalDeviceProperties2(gpu, &properties2);
-        if (memcmp(id_properties.deviceUUID, gpu_device.uuid, sizeof(gpu_device.uuid)) == 0 &&
-            memcmp(id_properties.driverUUID, gpu_device.driver_uuid, sizeof(gpu_device.driver_uuid)) == 0) {
-            *out_properties = properties2.properties;
-            return gpu;
-        }
-    }
-
-    return std::nullopt;
 }
 
 } // namespace
@@ -480,7 +356,7 @@ VividVideoVulkanImportedImage::operator=(VividVideoVulkanImportedImage&& other) 
     format = std::exchange(other.format, VK_FORMAT_UNDEFINED);
     width = std::exchange(other.width, 0);
     height = std::exchange(other.height, 0);
-    linear_filter = std::exchange(other.linear_filter, false);
+    features = std::exchange(other.features, 0);
     return *this;
 }
 
@@ -511,7 +387,7 @@ VividVideoVulkanImportedImage::reset()
     format = VK_FORMAT_UNDEFINED;
     width = 0;
     height = 0;
-    linear_filter = false;
+    features = 0;
 }
 
 VividVideoVulkanBackend::~VividVideoVulkanBackend()
@@ -574,14 +450,12 @@ VividVideoVulkanBackend::reset()
         vkDestroyInstance(instance, nullptr);
         instance = VK_NULL_HANDLE;
     }
-    physical_device = VK_NULL_HANDLE;
+    transfer = {};
     graphics_queue = VK_NULL_HANDLE;
-    graphics_queue_family = 0;
     get_memory_fd = nullptr;
     get_fd_properties = nullptr;
     get_semaphore_fd = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
-    memory_properties = {};
     target_format = VK_FORMAT_R8G8B8A8_UNORM;
     target_fourcc = DRM_FORMAT_ABGR8888;
     target_modifier = DRM_FORMAT_MOD_LINEAR;
@@ -589,11 +463,6 @@ VividVideoVulkanBackend::reset()
     ready_index = 1;
     in_progress_index = 2;
     dirty = false;
-    export_caps.clear();
-    enabled_extensions.clear();
-    export_forbids_device_local_memory = false;
-    device_name.clear();
-    imported_format_features.clear();
 }
 
 VividVideoVulkanExportImage&
@@ -622,56 +491,6 @@ VividVideoVulkanBackend::eat_frame()
 namespace
 {
 
-bool
-create_vulkan_instance(VividVideoVulkanBackend& backend)
-{
-    VkApplicationInfo app_info {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pNext = nullptr,
-        .pApplicationName = "Vivid direct video",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName = "VividVideoProducer",
-        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = VK_API_VERSION_1_1,
-    };
-    VkInstanceCreateInfo create_info {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .pApplicationInfo = &app_info,
-        .enabledLayerCount = 0,
-        .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = 0,
-        .ppEnabledExtensionNames = nullptr,
-    };
-
-    // Serialize loader initialization across independent output routes.
-    std::lock_guard<std::mutex> lock(vulkan_instance_mutex());
-    VkResult result = vkCreateInstance(&create_info, nullptr, &backend.instance);
-    if (result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to create Vulkan instance result=%s",
-                  vk_result_name(result));
-        return false;
-    }
-    return true;
-}
-
-std::optional<uint32_t>
-find_graphics_queue_family(VkPhysicalDevice gpu)
-{
-    uint32_t count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
-    std::vector<VkQueueFamilyProperties> queues(count);
-    if (count > 0)
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, queues.data());
-
-    for (uint32_t i = 0; i < count; i++) {
-        if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0)
-            return i;
-    }
-    return std::nullopt;
-}
-
 /*
  * The async CUDA upload needs three capabilities on top of the export ring:
  * timeline semaphores, OPAQUE_FD export of those timelines into CUDA, and
@@ -679,11 +498,9 @@ find_graphics_queue_family(VkPhysicalDevice gpu)
  * them up front; a device missing any of them keeps the synchronous path.
  */
 bool
-query_async_cuda_capability(VividVideoVulkanBackend& backend,
-                            const std::vector<VkExtensionProperties>& available_extensions)
+query_async_cuda_capability(VividVideoVulkanBackend& backend)
 {
-    if (!has_extension(available_extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) ||
-        !has_extension(available_extensions, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))
+    if (!backend.transfer.timeline_fd)
         return false;
 
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features {
@@ -696,7 +513,7 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend,
         .pNext = &timeline_features,
         .features = {},
     };
-    vkGetPhysicalDeviceFeatures2(backend.physical_device, &features);
+    vkGetPhysicalDeviceFeatures2(backend.transfer.gpu, &features);
     if (timeline_features.timelineSemaphore != VK_TRUE)
         return false;
 
@@ -718,7 +535,7 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend,
         .compatibleHandleTypes = 0,
         .externalSemaphoreFeatures = 0,
     };
-    vkGetPhysicalDeviceExternalSemaphoreProperties(backend.physical_device,
+    vkGetPhysicalDeviceExternalSemaphoreProperties(backend.transfer.gpu,
                                                    &timeline_info,
                                                    &timeline_props);
     if ((timeline_props.externalSemaphoreFeatures &
@@ -737,7 +554,7 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend,
         .compatibleHandleTypes = 0,
         .externalSemaphoreFeatures = 0,
     };
-    vkGetPhysicalDeviceExternalSemaphoreProperties(backend.physical_device,
+    vkGetPhysicalDeviceExternalSemaphoreProperties(backend.transfer.gpu,
                                                    &binary_info,
                                                    &binary_props);
     if ((binary_props.externalSemaphoreFeatures &
@@ -760,7 +577,7 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .queueFamilyIndex = backend.graphics_queue_family,
+        .queueFamilyIndex = backend.transfer.queue_family,
         .queueCount = 1,
         .pQueuePriorities = &queue_priority,
     };
@@ -772,21 +589,21 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         .pQueueCreateInfos = &queue_info,
         .enabledLayerCount = 0,
         .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = static_cast<uint32_t>(backend.enabled_extensions.size()),
-        .ppEnabledExtensionNames = backend.enabled_extensions.data(),
+        .enabledExtensionCount = static_cast<uint32_t>(backend.transfer.extensions.size()),
+        .ppEnabledExtensionNames = backend.transfer.extensions.data(),
         .pEnabledFeatures = nullptr,
     };
 
     VkResult result =
-        vkCreateDevice(backend.physical_device, &create_info, nullptr, &backend.device);
+        vkCreateDevice(backend.transfer.gpu, &create_info, nullptr, &backend.device);
     if (result != VK_SUCCESS) {
         g_warning("VividVideoProducer: failed to create Vulkan device gpu=%s result=%s",
-                  backend.device_name.c_str(),
+                  backend.transfer.name.c_str(),
                   vk_result_name(result));
         return false;
     }
 
-    vkGetDeviceQueue(backend.device, backend.graphics_queue_family, 0, &backend.graphics_queue);
+    vkGetDeviceQueue(backend.device, backend.transfer.queue_family, 0, &backend.graphics_queue);
     backend.get_memory_fd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(backend.device,
                                                                     "vkGetMemoryFdKHR"));
@@ -797,7 +614,7 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
             vkGetDeviceProcAddr(backend.device, "vkGetImageDrmFormatModifierPropertiesEXT"));
     if (!backend.graphics_queue || !backend.get_memory_fd) {
         g_warning("VividVideoProducer: Vulkan device gpu=%s missing queue/getMemoryFd",
-                  backend.device_name.c_str());
+                  backend.transfer.name.c_str());
         return false;
     }
     if (backend.async_cuda_capable) {
@@ -812,7 +629,7 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .pNext = nullptr,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = backend.graphics_queue_family,
+        .queueFamilyIndex = backend.transfer.queue_family,
     };
     result = vkCreateCommandPool(backend.device, &pool_info, nullptr, &backend.command_pool);
     if (result != VK_SUCCESS) {
@@ -881,7 +698,7 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
     if (!backend.async_cuda_capable) {
         g_message("VividVideoProducer: async CUDA submit path unavailable on gpu=%s; "
                   "keeping synchronous uploads",
-                  backend.device_name.c_str());
+                  backend.transfer.name.c_str());
     }
 
     return true;
@@ -935,7 +752,7 @@ create_export_image(VividVideoVulkanBackend& backend,
         .tiling = modifier_path
             ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             : VK_IMAGE_TILING_LINEAR,
-        .usage = kExportImageUsage,
+        .usage = vivid::vulkan::kExportImageUsage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
@@ -958,14 +775,11 @@ create_export_image(VividVideoVulkanBackend& backend,
         : static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     const VkMemoryPropertyFlags forbidden_memory_flags =
-        (!prefer_device_local && backend.export_forbids_device_local_memory)
+        (!prefer_device_local && backend.transfer.discrete)
             ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
             : 0;
     const auto memory_type =
-        find_memory_type_exact(backend.memory_properties,
-                               requirements.memoryTypeBits,
-                               required_memory_flags,
-                               forbidden_memory_flags);
+        backend.transfer.memory_type(requirements.memoryTypeBits, required_memory_flags, forbidden_memory_flags);
     if (!memory_type.has_value()) {
         g_warning("VividVideoProducer: no suitable export memory type for export "
                   "image index=%u modifier=0x%016" G_GINT64_MODIFIER "x "
@@ -975,7 +789,7 @@ create_export_image(VividVideoVulkanBackend& backend,
                   requirements.memoryTypeBits,
                   required_memory_flags,
                   forbidden_memory_flags,
-                  backend.device_name.c_str());
+                  backend.transfer.name.c_str());
         return std::nullopt;
     }
 
@@ -1137,11 +951,8 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
 
     target_modifier = request.require_modifier && request.modifier != DRM_FORMAT_MOD_INVALID
         ? request.modifier : DRM_FORMAT_MOD_LINEAR;
-    const bool supported = std::any_of(export_caps.begin(), export_caps.end(), [&](const auto& cap) {
-        return cap.fourcc == request.fourcc && cap.modifier == target_modifier &&
-               cap.plane_count == request.plane_count;
-    });
-    if (!supported) {
+    target_features = transfer.export_features(request.fourcc, target_modifier, request.plane_count);
+    if (!target_features) {
         g_warning("VividVideoProducer: unsupported DMA-BUF request fourcc=0x%08x "
                   "modifier=0x%016" G_GINT64_MODIFIER "x planes=%u",
                   request.fourcc, static_cast<guint64>(target_modifier), request.plane_count);
@@ -1158,7 +969,7 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
               height,
               target_fourcc,
               static_cast<guint64>(target_modifier),
-              device_name.c_str(),
+              transfer.name.c_str(),
               VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT);
     return true;
 }
@@ -1166,86 +977,16 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
 bool
 VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
 {
-    if (physical_device)
-        return !export_caps.empty();
-    if (!instance && !create_vulkan_instance(*this))
+    if (transfer.gpu)
+        return !transfer.exports.empty();
+    if (!transfer.probe(instance, "VividVideoProducer", gpu_device))
         return false;
-
-    VkPhysicalDeviceProperties properties {};
-    const auto selected = find_physical_device_by_uuid(instance, gpu_device, &properties);
-    if (!selected) {
-        g_warning("VividVideoProducer: Vulkan device and driver for %s not found",
-                  gpu_device.render_node);
-        return false;
-    }
-    const auto family = find_graphics_queue_family(*selected);
-    if (!family) {
-        g_warning("VividVideoProducer: no graphics queue on %s", properties.deviceName);
-        return false;
-    }
-    const auto available = enumerate_device_extensions(*selected);
-    for (const char* extension : kRequiredDeviceExtensions) {
-        if (!has_extension(available, extension)) {
-            g_warning("VividVideoProducer: %s is missing %s", properties.deviceName, extension);
-            return false;
-        }
-    }
-
-    physical_device = *selected;
-    graphics_queue_family = *family;
-    device_name = properties.deviceName;
-    export_forbids_device_local_memory =
-        properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
-
-    enabled_extensions.assign(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
-    // VK_EXT_image_drm_format_modifier requires image_format_list on Vulkan 1.1.
-    const bool has_modifiers =
-        has_extension(available, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) &&
-        has_extension(available, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
-    if (has_modifiers) {
-        enabled_extensions.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
-        enabled_extensions.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
-    }
-    async_cuda_capable = query_async_cuda_capability(*this, available);
+    async_cuda_capable = query_async_cuda_capability(*this);
     if (async_cuda_capable) {
-        enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-        enabled_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+        transfer.extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
-
-    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    for (uint32_t fourcc : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 }) {
-        const VkFormat format = fourcc_to_vk_format(fourcc);
-        if (has_modifiers) {
-            guint32 count;
-            g_autofree VkDrmFormatModifierPropertiesEXT* modifiers =
-                vivid_vulkan_format_modifiers(physical_device, format, &count);
-            for (guint32 i = 0; i < count; ++i) {
-                const auto& entry = modifiers[i];
-                const auto modifier = entry.drmFormatModifier;
-                const auto planes = entry.drmFormatModifierPlaneCount;
-                const auto features = entry.drmFormatModifierTilingFeatures;
-                // VA can import a modifier even when the same tuple cannot be exported.
-                if (planes == 1)
-                    imported_format_features.push_back({ format, modifier, features });
-                if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID ||
-                    !planes || planes > VividVideoVulkanExportImage::kMaxPlanes ||
-                    (features & required) != required)
-                    continue;
-                if (vivid_vulkan_dmabuf_export_supported(physical_device, format,
-                                                         modifier, kExportImageUsage))
-                    export_caps.push_back({ fourcc, modifier, planes });
-            }
-        }
-        if (vivid_vulkan_dmabuf_export_supported(physical_device, format, DRM_FORMAT_MOD_LINEAR,
-                                                 kExportImageUsage))
-            export_caps.push_back({ fourcc, DRM_FORMAT_MOD_LINEAR, 1 });
-    }
-
-    g_message("VividVideoProducer: probed Vulkan export caps gpu=%s node=%s caps=%zu",
-              properties.deviceName, gpu_device.render_node, export_caps.size());
-    return !export_caps.empty();
+    return true;
 }
 
 namespace
@@ -1301,25 +1042,6 @@ parse_va_rgba_dmabuf_caps(GstCaps* caps,
     return true;
 }
 
-/*
- * Format features that apply to an image created with DRM-modifier tiling come
- * from the modifier's own property entry, not from the linear/optimal tiling
- * feature masks. vkCmdBlitImage with VK_FILTER_LINEAR is only valid when that
- * entry advertises linear sampled-image filtering for the source format.
- */
-VkFormatFeatureFlags
-imported_modifier_format_features(VividVideoVulkanBackend& backend,
-                                  VkFormat vk_format,
-                                  uint64_t drm_modifier)
-{
-    for (const auto& entry : backend.imported_format_features) {
-        if (entry.format == vk_format && entry.modifier == drm_modifier)
-            return entry.features;
-    }
-
-    return 0;
-}
-
 std::optional<VividVideoVulkanImportedImage>
 import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
                                    uint32_t width,
@@ -1337,11 +1059,8 @@ import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
     if (drm_modifier == DRM_FORMAT_MOD_INVALID)
         drm_modifier = DRM_FORMAT_MOD_LINEAR;
 
-    constexpr VkFormatFeatureFlags kLinearBlitSourceFeatures =
-        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     const VkFormatFeatureFlags modifier_features =
-        imported_modifier_format_features(backend, vk_format, drm_modifier);
+        backend.transfer.import_features(vk_format, drm_modifier, width, height);
     if (!(modifier_features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
         return std::nullopt;
 
@@ -1350,8 +1069,7 @@ import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
     result.format = vk_format;
     result.width = width;
     result.height = height;
-    result.linear_filter =
-        (modifier_features & kLinearBlitSourceFeatures) == kLinearBlitSourceFeatures;
+    result.features = modifier_features;
 
     const VividVulkanDmaBuf source {
         .format = vk_format,
@@ -1430,7 +1148,7 @@ downsample_format_usable(VividVideoVulkanBackend& backend, VkFormat format)
     constexpr VkFormatFeatureFlags want = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
         VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     VkFormatProperties properties {};
-    vkGetPhysicalDeviceFormatProperties(backend.physical_device, format, &properties);
+    vkGetPhysicalDeviceFormatProperties(backend.transfer.gpu, format, &properties);
     backend.downsample_probe_format = format;
     backend.downsample_format_supported =
         (properties.optimalTilingFeatures & want) == want;
@@ -1502,11 +1220,10 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
 
         VkMemoryRequirements requirements {};
         vkGetImageMemoryRequirements(backend.device, stage.image, &requirements);
-        auto memory_type = find_memory_type(backend.memory_properties,
-                                            requirements.memoryTypeBits,
-                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!memory_type.has_value())
-            memory_type = find_memory_type(backend.memory_properties, requirements.memoryTypeBits, 0);
+        auto memory_type = backend.transfer.memory_type(requirements.memoryTypeBits,
+                                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!memory_type)
+            memory_type = backend.transfer.memory_type(requirements.memoryTypeBits, 0);
         if (!memory_type.has_value()) {
             g_warning("VividVideoProducer: no memory type for minification image; heavy "
                       "minification uses a single blit");
@@ -1597,10 +1314,10 @@ VividVideoVulkanBackend::create_cuda_external_transfer_buffer(guint64 size,
 
     VkMemoryRequirements requirements {};
     vkGetBufferMemoryRequirements(backend.device, result.buffer, &requirements);
-    const auto memory_type =
-        find_memory_type(backend.memory_properties,
-                         requirements.memoryTypeBits,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto memory_type = backend.transfer.memory_type(requirements.memoryTypeBits,
+                                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!memory_type)
+        memory_type = backend.transfer.memory_type(requirements.memoryTypeBits, 0);
     if (!memory_type.has_value()) {
         g_warning("VividVideoProducer: no memory type for CUDA/Vulkan transfer buffer");
         return std::nullopt;
@@ -1897,7 +1614,7 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
 
         VkMemoryRequirements requirements;
         vkGetBufferMemoryRequirements(device, staging_buffer, &requirements);
-        const auto type = find_memory_type_exact(memory_properties, requirements.memoryTypeBits,
+        const auto type = transfer.memory_type(requirements.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
         if (!type)
             return false;
@@ -2013,7 +1730,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
             ? VK_QUEUE_FAMILY_EXTERNAL
             : VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = target.initialized
-            ? backend.graphics_queue_family
+            ? backend.transfer.queue_family
             : VK_QUEUE_FAMILY_IGNORED,
         .image = target.image,
         .subresourceRange = color_range,
@@ -2084,7 +1801,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = backend.graphics_queue_family,
+        .srcQueueFamilyIndex = backend.transfer.queue_family,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
         .image = target.image,
         .subresourceRange = color_range,
@@ -2358,6 +2075,28 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     if (!target)
         return false;
 
+    const VideoBlitRegions regions =
+        compute_video_blit_regions(fill_mode, source.width, source.height, target.width, target.height);
+    /*
+     * When the decoded frame already matches the export slot exactly (same
+     * format, same size, no letterbox), a raw image copy produces identical
+     * pixels without the blit's per-texel sampling or the full-frame clear.
+     * Any format difference must keep the blit: vkCmdCopyImage copies raw
+     * texels and would not swizzle BGRA into the RGBA export ring.
+     */
+    const bool direct_copy = source.format == backend.target_format &&
+        source.width == target.width && source.height == target.height &&
+        regions.src0.x == 0 && regions.src0.y == 0 &&
+        regions.dst0.x == 0 && regions.dst0.y == 0 &&
+        regions.src1.x == static_cast<int32_t>(source.width) &&
+        regions.src1.y == static_cast<int32_t>(source.height) &&
+        regions.dst1.x == static_cast<int32_t>(target.width) &&
+        regions.dst1.y == static_cast<int32_t>(target.height);
+    if (!direct_copy && (!(source.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+                         !(target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)))
+        return false;
+    const bool linear_filter = source.supports_linear_filter();
+
     VkResult result = vkResetCommandBuffer(backend.command_buffer, 0);
     if (result != VK_SUCCESS)
         return false;
@@ -2416,7 +2155,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
             ? VK_QUEUE_FAMILY_EXTERNAL
             : VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = target.initialized
-            ? backend.graphics_queue_family
+            ? backend.transfer.queue_family
             : VK_QUEUE_FAMILY_IGNORED,
         .image = target.image,
         .subresourceRange = color_range,
@@ -2432,24 +2171,6 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                          nullptr,
                          1,
                          &acquire);
-
-    const VideoBlitRegions regions =
-        compute_video_blit_regions(fill_mode, source.width, source.height, target.width, target.height);
-    /*
-     * When the decoded frame already matches the export slot exactly (same
-     * format, same size, no letterbox), a raw image copy produces identical
-     * pixels without the blit's per-texel sampling or the full-frame clear.
-     * Any format difference must keep the blit: vkCmdCopyImage copies raw
-     * texels and would not swizzle BGRA into the RGBA export ring.
-     */
-    const bool direct_copy = source.format == backend.target_format &&
-        source.width == target.width && source.height == target.height &&
-        regions.src0.x == 0 && regions.src0.y == 0 &&
-        regions.dst0.x == 0 && regions.dst0.y == 0 &&
-        regions.src1.x == static_cast<int32_t>(source.width) &&
-        regions.src1.y == static_cast<int32_t>(source.height) &&
-        regions.dst1.x == static_cast<int32_t>(target.width) &&
-        regions.dst1.y == static_cast<int32_t>(target.height);
 
     if (direct_copy) {
         backend.last_downsample_steps = 0;
@@ -2509,7 +2230,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         const uint32_t draw_height =
             static_cast<uint32_t>(std::max(regions.dst1.y - regions.dst0.y, 1));
         std::vector<VkExtent2D> plan;
-        if (source.linear_filter)
+        if (linear_filter)
             plan = compute_downsample_plan(region_width, region_height, draw_width, draw_height);
         if (!plan.empty() && !ensure_downsample_chain(backend, source.format, plan))
             plan.clear();
@@ -2599,7 +2320,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
             blit_src1 = stage_end;
         }
 
-        const VkFilter blit_filter = (!plan.empty() || source.linear_filter)
+        const VkFilter blit_filter = (!plan.empty() || linear_filter)
             ? VK_FILTER_LINEAR
             : VK_FILTER_NEAREST;
         VkImageBlit blit {
@@ -2625,7 +2346,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = backend.graphics_queue_family,
+        .srcQueueFamilyIndex = backend.transfer.queue_family,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
         .image = target.image,
         .subresourceRange = color_range,
