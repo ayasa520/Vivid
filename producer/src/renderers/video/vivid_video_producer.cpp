@@ -9,9 +9,9 @@
 #include "vivid_gpu_devices.h"
 #include "vivid_producer_frame_route.hpp"
 #include "vivid_video_vulkan_backend.hpp"
+#include "Video/CudaFrame.hpp"
 #include "Video/Decode.hpp"
 
-#include <ffnvcodec/dynlink_cuda.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
@@ -36,42 +36,10 @@ namespace video = wallpaper::video;
 namespace
 {
 
-constexpr GstMapFlags kGstMapReadCuda =
-    static_cast<GstMapFlags>(GST_MAP_READ | (GST_MAP_FLAG_LAST << 1));
 constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr GstClockTime VIDEO_PAUSED_PREROLL_WAIT_NSEC = 250 * GST_MSECOND;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC = 1500ull * 1000ull;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
-
-extern "C" {
-typedef struct _GstCudaMemory GstCudaMemory;
-typedef struct _GstCudaContext GstCudaContext;
-typedef struct _GstCudaStream GstCudaStream;
-
-gboolean gst_is_cuda_memory(GstMemory* mem);
-GstCudaStream* gst_cuda_memory_get_stream(GstCudaMemory* mem);
-CUstream gst_cuda_stream_get_handle(GstCudaStream* stream);
-gboolean gst_cuda_context_push(GstCudaContext* ctx);
-gboolean gst_cuda_context_pop(CUcontext* cuda_ctx);
-
-CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
-CUresult CUDAAPI CuModuleLoadData(CUmodule* module, const void* image);
-CUresult CUDAAPI CuModuleUnload(CUmodule module);
-CUresult CUDAAPI CuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name);
-CUresult CUDAAPI CuLaunchKernel(CUfunction f,
-                                unsigned int gridDimX,
-                                unsigned int gridDimY,
-                                unsigned int gridDimZ,
-                                unsigned int blockDimX,
-                                unsigned int blockDimY,
-                                unsigned int blockDimZ,
-                                unsigned int sharedMemBytes,
-                                CUstream hStream,
-                                void** kernelParams,
-                                void** extra);
-CUresult CUDAAPI CuStreamSynchronize(CUstream hStream);
-CUresult CUDAAPI CuCtxSynchronize(void);
-}
 
 /*
  * CUDA conversion stays in the producer because it is part of the video sample
@@ -488,15 +456,6 @@ gst_state_change_name(GstStateChangeReturn result)
     return gst_element_state_change_return_get_name(result);
 }
 
-const char*
-cuda_error_name(CUresult result)
-{
-    const char* name = nullptr;
-    if (CuGetErrorName(result, &name) == CUDA_SUCCESS && name != nullptr)
-        return name;
-    return "unknown";
-}
-
 VideoFillMode
 parse_fill_mode(int value)
 {
@@ -781,21 +740,6 @@ compute_video_color_parameters(const GstVideoInfo& info)
     else
         params.chroma_site_name = "jpeg";
     return params;
-}
-
-struct GstCudaMemoryPrefix
-{
-    GstMemory mem;
-    GstCudaContext* context;
-    GstVideoInfo info;
-};
-
-GstCudaContext*
-cuda_context_from_memory(GstMemory* memory)
-{
-    if (!memory || !gst_is_cuda_memory(memory))
-        return nullptr;
-    return reinterpret_cast<GstCudaMemoryPrefix*>(memory)->context;
 }
 
 GstElement*
@@ -1113,8 +1057,7 @@ struct _VividVideoProducer
 
     VividVideoVulkanBackend vulkan;
     VividVideoVulkanExportRequest export_request {};
-    CUmodule cuda_module {};
-    CUfunction cuda_kernel {};
+    video::CudaKernel cuda_kernel { kYuv420ToRgbaScaleCudaPtx, "VividYuv420ToRgbaScale" };
     /* Acquire SYNC_FD of the most recent async upload, owned until published. */
     gint pending_acquire_fd { -1 };
 
@@ -1132,24 +1075,6 @@ struct _VividVideoProducer
 
 namespace
 {
-
-void
-free_cuda_kernel(VividVideoProducer* self)
-{
-    if (!self || !self->cuda_module)
-        return;
-
-    bool pushed = false;
-    if (self->vulkan.cuda_rgba_buffer.cuda_context)
-        pushed = gst_cuda_context_push(self->vulkan.cuda_rgba_buffer.cuda_context);
-    (void)CuModuleUnload(self->cuda_module);
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-    self->cuda_module = nullptr;
-    self->cuda_kernel = nullptr;
-}
 
 void
 stop_pipeline(VividVideoProducer* self)
@@ -1189,7 +1114,7 @@ reset_vulkan(VividVideoProducer* self)
     if (!self)
         return;
 
-    free_cuda_kernel(self);
+    self->cuda_kernel.reset();
     if (self->pending_acquire_fd >= 0) {
         close(self->pending_acquire_fd);
         self->pending_acquire_fd = -1;
@@ -1489,7 +1414,7 @@ retry_first_frame(VividVideoProducer* self)
         return;
     stop_pipeline(self);
     if (self->vulkan.cuda_rgba_buffer) {
-        free_cuda_kernel(self);
+        self->cuda_kernel.reset();
         self->vulkan.cuda_sync.reset();
         self->vulkan.cuda_rgba_buffer.reset();
     }
@@ -1616,37 +1541,6 @@ ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
 }
 
 bool
-ensure_cuda_kernel(VividVideoProducer* self, GstCudaContext* cuda_context)
-{
-    if (!self || !cuda_context)
-        return false;
-    if (self->cuda_kernel)
-        return true;
-
-    bool pushed = gst_cuda_context_push(cuda_context);
-    CUresult result = pushed
-        ? CuModuleLoadData(&self->cuda_module, kYuv420ToRgbaScaleCudaPtx)
-        : CUDA_ERROR_UNKNOWN;
-    if (result == CUDA_SUCCESS) {
-        result = CuModuleGetFunction(&self->cuda_kernel,
-                                     self->cuda_module,
-                                     "VividYuv420ToRgbaScale");
-    }
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-
-    if (result != CUDA_SUCCESS || !self->cuda_kernel) {
-        g_warning("VividVideoProducer: failed to load embedded CUDA YUV420 converter result=%s",
-                  cuda_error_name(result));
-        free_cuda_kernel(self);
-        return false;
-    }
-    return true;
-}
-
-bool
 upload_sample(VividVideoProducer* self, GstSample* sample)
 {
     if (!self || !sample || !self->vulkan_ready)
@@ -1729,13 +1623,11 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return true;
     }
 
-    if ((GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12 &&
-         GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_P010_10LE) ||
-        gst_buffer_n_memory(buffer) == 0 ||
-        !gst_is_cuda_memory(gst_buffer_peek_memory(buffer, 0))) {
+    video::CudaFrame source(info, buffer);
+    if (!source) {
         if (!self->logged_unexpected_caps) {
             gchar* caps_text = gst_caps_to_string(caps);
-            g_warning("VividVideoProducer: unexpected video sample caps=%s memories=%u; "
+            g_warning("VividVideoProducer: cannot map CUDA sample caps=%s memories=%u; "
                       "expected NV12 or P010 CUDAMemory",
                       caps_text ? caps_text : "(none)",
                       gst_buffer_n_memory(buffer));
@@ -1745,55 +1637,19 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return false;
     }
 
-    GstVideoFrame frame;
-    if (!gst_video_frame_map(&frame, &info, buffer, kGstMapReadCuda)) {
-        g_warning("VividVideoProducer: failed to map CUDA video frame");
-        return false;
-    }
-
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    auto* cuda_memory = reinterpret_cast<GstCudaMemory*>(memory);
-    GstCudaContext* cuda_context = cuda_context_from_memory(memory);
-    if (!cuda_context) {
-        gst_video_frame_unmap(&frame);
-        g_warning("VividVideoProducer: CUDA sample memory has no context");
-        return false;
-    }
-    const auto* owner = self->vulkan.cuda_rgba_buffer.cuda_context;
-    if (owner ? owner != cuda_context
-              : !video::MatchesCudaDevice(G_OBJECT(cuda_context), decoder.cuda_device)) {
-        gst_video_frame_unmap(&frame);
+    if (!source.matches(self->vulkan.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
         g_warning("VividVideoProducer: CUDA context does not match renderer");
         self->pipeline_failed = true;
         return false;
     }
-
-    if (!ensure_cuda_buffer(self, cuda_context) ||
-        !ensure_cuda_kernel(self, cuda_context)) {
-        gst_video_frame_unmap(&frame);
+    if (!ensure_cuda_buffer(self, source.context))
         return false;
-    }
 
-    GstCudaStream* gst_stream = gst_cuda_memory_get_stream(cuda_memory);
-    CUstream stream = gst_stream ? gst_cuda_stream_get_handle(gst_stream) : nullptr;
-
-    CUdeviceptr y_ptr =
-        reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
-    CUdeviceptr uv_ptr =
-        reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
-    // P010 stores each component in the high bits of a little-endian word.
-    // Sample its high byte for the existing 8-bit RGBA conversion. Row pitches
-    // already count bytes, so only horizontal offsets need the component stride.
-    unsigned int sample_bytes = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE ? 2u : 1u;
-    y_ptr += sample_bytes - 1u;
-    uv_ptr += sample_bytes - 1u;
     CUdeviceptr rgba_ptr = self->vulkan.cuda_rgba_buffer.cuda_ptr;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
     int dst_width = static_cast<int>(self->width);
     int dst_height = static_cast<int>(self->height);
-    int y_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0);
-    int uv_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1);
     int rgba_pitch = static_cast<int>(self->width) * 4;
     VideoFitParameters fit =
         compute_video_fit_parameters(self->fill_mode,
@@ -1807,15 +1663,15 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     uint32_t channel_order = self->vulkan.drm_fourcc() == DRM_FORMAT_ARGB8888
         ? 0x5014u : 0x5410u;
     void* params[] {
-        &y_ptr,
-        &uv_ptr,
+        &source.y,
+        &source.uv,
         &rgba_ptr,
         &src_width,
         &src_height,
         &dst_width,
         &dst_height,
-        &y_pitch,
-        &uv_pitch,
+        &source.y_pitch,
+        &source.uv_pitch,
         &rgba_pitch,
         &fit.dst_x,
         &fit.dst_y,
@@ -1838,11 +1694,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         &color.g_u,
         &color.g_v,
         &color.b_u,
-        &sample_bytes,
+        &source.sample_bytes,
         &channel_order,
     };
 
-    bool pushed = gst_cuda_context_push(cuda_context);
     /*
      * Async ordering (see VividVideoCudaSyncInterop): before the kernel
      * rewrites the shared transfer buffer, the stream waits for the previous
@@ -1851,36 +1706,17 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
      * CuStreamSynchronize. Any interop failure invalidates the interop and
      * this frame (and all following) take the synchronous path.
      */
-    if (pushed && self->vulkan.cuda_sync_interop_valid())
-        (void)self->vulkan.cuda_stream_wait_copy_done(stream);
-    CUresult cuda_result = pushed
-        ? CuLaunchKernel(self->cuda_kernel,
-                         (self->width + 15u) / 16u,
-                         (self->height + 15u) / 16u,
-                         1,
-                         16,
-                         16,
-                         1,
-                         0,
-                         stream,
-                         params,
-                         nullptr)
-        : CUDA_ERROR_UNKNOWN;
-    bool kernel_signaled = false;
-    if (cuda_result == CUDA_SUCCESS && pushed &&
-        self->vulkan.cuda_sync_interop_valid())
-        kernel_signaled = self->vulkan.cuda_stream_signal_kernel_done(stream);
-    if (cuda_result == CUDA_SUCCESS && !kernel_signaled)
-        cuda_result = stream ? CuStreamSynchronize(stream) : CuCtxSynchronize();
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-    gst_video_frame_unmap(&frame);
+    if (self->vulkan.cuda_sync_interop_valid())
+        (void)self->vulkan.cuda_stream_wait_copy_done(source.stream);
+    CUresult cuda_result = self->cuda_kernel.launch(source, self->width, self->height, params);
+    if (cuda_result == CUDA_SUCCESS &&
+        (!self->vulkan.cuda_sync_interop_valid() ||
+         !self->vulkan.cuda_stream_signal_kernel_done(source.stream)))
+        cuda_result = source.synchronize();
 
     if (cuda_result != CUDA_SUCCESS) {
         g_warning("VividVideoProducer: CUDA YUV420->RGBA scale launch failed result=%s",
-                  cuda_error_name(cuda_result));
+                  video::CudaErrorName(cuda_result));
         return false;
     }
 
