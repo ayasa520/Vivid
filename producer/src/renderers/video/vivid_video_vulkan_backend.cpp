@@ -118,12 +118,20 @@ compute_video_blit_regions(VideoFillMode mode,
     regions.draw_width = dst_width;
     regions.draw_height = dst_height;
 
-    const double src_aspect =
-        static_cast<double>(src_width) / static_cast<double>(src_height);
-    const double dst_aspect =
-        static_cast<double>(dst_width) / static_cast<double>(dst_height);
+    if (src_width == dst_width && src_height == dst_height)
+        return regions;
 
-    if (mode == VideoFillMode::Fill) {
+    // With a unit scale, center a whole-pixel crop just like the bars
+    // below. Rounding the two floating-point edges independently can add
+    // a column or row and turn a native-size copy into a resampling pass.
+    if (mode == VideoFillMode::Cover &&
+        ((src_height == dst_height && src_width > dst_width) ||
+         (src_width == dst_width && src_height > dst_height))) {
+        const auto x = static_cast<int32_t>((src_width - dst_width) / 2);
+        const auto y = static_cast<int32_t>((src_height - dst_height) / 2);
+        regions.src0 = { x, y, 0 };
+        regions.src1 = { x + regions.dst1.x, y + regions.dst1.y, 1 };
+    } else if (mode == VideoFillMode::Fill) {
         double scale = std::min(static_cast<double>(dst_width) / static_cast<double>(src_width),
                                 static_cast<double>(dst_height) / static_cast<double>(src_height));
         regions.draw_width =
@@ -140,6 +148,10 @@ compute_video_blit_regions(VideoFillMode mode,
                          static_cast<int32_t>(dst_y + regions.draw_height),
                          1 };
     } else if (mode == VideoFillMode::Cover) {
+        const double src_aspect =
+            static_cast<double>(src_width) / static_cast<double>(src_height);
+        const double dst_aspect =
+            static_cast<double>(dst_width) / static_cast<double>(dst_height);
         double src_x = 0.0;
         double src_y = 0.0;
         double sample_width = static_cast<double>(src_width);
@@ -1765,21 +1777,12 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
 
     const VideoBlitRegions regions =
         compute_video_blit_regions(fill_mode, source.width, source.height, target.width, target.height);
-    /*
-     * When the decoded frame already matches the export slot exactly (same
-     * format, same size, no letterbox), a raw image copy produces identical
-     * pixels without the blit's per-texel sampling or the full-frame clear.
-     * Any format difference must keep the blit: vkCmdCopyImage copies raw
-     * texels and would not swizzle BGRA into the RGBA export ring.
-     */
-    const bool direct_copy = source.format == backend.target_format &&
-        source.width == target.width && source.height == target.height &&
-        regions.src0.x == 0 && regions.src0.y == 0 &&
-        regions.dst0.x == 0 && regions.dst0.y == 0 &&
-        regions.src1.x == static_cast<int32_t>(source.width) &&
-        regions.src1.y == static_cast<int32_t>(source.height) &&
-        regions.dst1.x == static_cast<int32_t>(target.width) &&
-        regions.dst1.y == static_cast<int32_t>(target.height);
+    // Cropping and centering do not require blit support. A format change
+    // still needs a blit since a raw copy cannot swizzle the color channels.
+    const auto region_width = static_cast<uint32_t>(regions.src1.x - regions.src0.x);
+    const auto region_height = static_cast<uint32_t>(regions.src1.y - regions.src0.y);
+    const bool direct_copy = source.format == target_format &&
+        region_width == regions.draw_width && region_height == regions.draw_height;
     if (!direct_copy && (!(source.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
                          !(target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)))
         return false;
@@ -1834,58 +1837,47 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 2, acquisitions);
 
+    // Only letterboxing leaves pixels outside the draw. Keep the
+    // transfer writes ordered even where the copy or blit overlaps the clear.
+    if (regions.draw_width != target.width || regions.draw_height != target.height) {
+        VkClearColorValue black {};
+        black.float32[3] = 1.0f;
+        vkCmdClearColorImage(command_buffer, target.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color_range);
+        const VkImageMemoryBarrier cleared {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target.image,
+            .subresourceRange = color_range,
+        };
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &cleared);
+    }
+
+    const VkImageSubresourceLayers color_layer {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .mipLevel = 0,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
     if (direct_copy) {
         backend.last_downsample_steps = 0;
-        VkImageCopy copy {
-            .srcSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-            .srcOffset = VkOffset3D { 0, 0, 0 },
-            .dstSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-            .dstOffset = VkOffset3D { 0, 0, 0 },
-            .extent = VkExtent3D { target.width, target.height, 1 },
+        const VkImageCopy copy {
+            .srcSubresource = color_layer,
+            .srcOffset = regions.src0,
+            .dstSubresource = color_layer,
+            .dstOffset = regions.dst0,
+            .extent = { regions.draw_width, regions.draw_height, 1 },
         };
-        vkCmdCopyImage(command_buffer,
-                       source.image,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       target.image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1,
-                       &copy);
+        vkCmdCopyImage(command_buffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     } else {
-        // Only letterboxing leaves pixels outside the blit. Keep the
-        // transfer writes ordered even where the blit covers the clear.
-        if (regions.draw_width != target.width || regions.draw_height != target.height) {
-            VkClearColorValue black {};
-            black.float32[3] = 1.0f;
-            vkCmdClearColorImage(command_buffer, target.image,
-                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color_range);
-            const VkImageMemoryBarrier cleared {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = target.image,
-                .subresourceRange = color_range,
-            };
-            vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                                 0, nullptr, 0, nullptr, 1, &cleared);
-        }
-
         /*
          * The decoded frame rarely matches the output size (a 4K or 1080p
          * video on a 1440p output is the common case), so these blits are the
@@ -1897,10 +1889,6 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
          * chain images; each hop, including the last one into the export slot,
          * then scales by at most 2x and no source texel is skipped.
          */
-        const uint32_t region_width =
-            static_cast<uint32_t>(std::max(regions.src1.x - regions.src0.x, 1));
-        const uint32_t region_height =
-            static_cast<uint32_t>(std::max(regions.src1.y - regions.src0.y, 1));
         std::vector<VkExtent2D> plan;
         if (linear_filter)
             plan = compute_downsample_plan(region_width, region_height,
@@ -1909,12 +1897,6 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
             plan.clear();
         backend.last_downsample_steps = static_cast<uint32_t>(plan.size());
 
-        const VkImageSubresourceLayers color_layer {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-        };
         VkImage blit_source = source.image;
         VkOffset3D blit_src0 = regions.src0;
         VkOffset3D blit_src1 = regions.src1;
