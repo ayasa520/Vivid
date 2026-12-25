@@ -5890,41 +5890,37 @@ client_rebind_output(Client* client, Output* output)
         vivid_producer_renderer_is_waiting_for_unbind(output->route->renderer)) {
         RenderRoute* route = output->route;
         Producer* producer = client->producer;
+        // A clone can span multiple clients. Notify every live output in the
+        // same pass and let normal socket dispatch retire each generation.
+        // A slow display must not block control requests or another monitor.
+        gboolean pending = FALSE;
         for (guint i = 0; producer->route_table.links &&
              i < producer->route_table.links->len; i++) {
             RouteLink* link = g_ptr_array_index(producer->route_table.links, i);
-            Output* route_output = link ? link->output : NULL;
-            if (!link || link->route != route || !route_output)
+            if (!link || link->route != route || !link->output)
                 continue;
-            if (route_output->n_buffers > 0) {
-                if (!send_unbind(route_output->client,
-                                 route_output,
-                                 route_output->generation)) {
-                    g_warning("VividProducer: route=%u could not send UNBIND "
-                              "for output=%u generation=%" G_GUINT64_FORMAT,
-                              route->route_id,
-                              route_output->output_id,
-                              route_output->generation);
-                    return OUTPUT_REBIND_RESULT_FAILED;
-                }
-                if (!client_wait_unbind_ack(route_output->client,
-                                            route_output->output_id,
-                                            route_output->generation,
-                                            UNBIND_ACK_TIMEOUT_MSEC)) {
-                    g_warning("VividProducer: route=%u is still waiting for "
-                              "UNBIND_DONE output=%u generation=%"
-                              G_GUINT64_FORMAT,
-                              route->route_id,
-                              route_output->output_id,
-                              route_output->generation);
-                    return OUTPUT_REBIND_RESULT_NOT_READY;
-                }
+            Output* peer = link->output;
+            peer->needs_renderer_rebind = TRUE;
+            peer->needs_renderer_first_frame = FALSE;
+            peer->next_renderer_retry_time_usec = 0;
+            if (peer->n_buffers == 0)
+                continue;
+
+            pending = TRUE;
+            if (vivid_unbind_ack_tracker_contains(&peer->client->unbind_acks,
+                                                   peer->output_id,
+                                                   peer->generation))
+                continue;
+            if (!send_unbind(peer->client, peer, peer->generation)) {
+                g_warning("VividProducer: route=%u could not send UNBIND "
+                          "for output=%u generation=%" G_GUINT64_FORMAT,
+                          route->route_id, peer->output_id, peer->generation);
+                return OUTPUT_REBIND_RESULT_FAILED;
             }
-            output_release_buffers(route_output);
-            route_output->needs_renderer_rebind = TRUE;
-            route_output->needs_renderer_first_frame = FALSE;
-            route_output->next_renderer_retry_time_usec = 0;
         }
+        if (pending)
+            return OUTPUT_REBIND_RESULT_NOT_READY;
+
         g_autoptr(GError) stop_error = NULL;
         if (!vivid_producer_renderer_complete_unbind(route->renderer,
                                                      &stop_error)) {
@@ -6804,8 +6800,11 @@ route_ensure_frame_source(RenderRoute* route)
             !route->frame_source_is_worker_event) {
             route_stop_frame_source(route);
         }
+        // Losing one client of a clone can satisfy the final outstanding
+        // acknowledgement while the other clients remain attached.
         if (route->frame_source_id == 0 &&
-            vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer) != 0) {
+            (vivid_producer_renderer_is_waiting_for_unbind(route->renderer) ||
+             vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer) != 0)) {
             route_schedule_worker_progress(route);
         }
         return;
@@ -8915,11 +8914,6 @@ handle_unbind_done(Client* client, const guint8* body, gsize body_len)
     guint64 generation = 0;
     json_value_to_uint64(json_object_get_member(object, VIVID_JSON_UNBIND_DONE_GENERATION), &generation);
     const guint32 output_id = json_object_get_uint_default(object, VIVID_JSON_UNBIND_DONE_OUTPUT_ID, 0);
-    const gint64 ack_age_usec =
-        vivid_unbind_ack_tracker_age_usec(&client->unbind_acks,
-                                          output_id,
-                                          generation,
-                                          g_get_monotonic_time());
     const VividUnbindAckResult ack_result =
         vivid_unbind_ack_tracker_ack(&client->unbind_acks, output_id, generation);
     if (ack_result == VIVID_UNBIND_ACK_RESULT_MATCHED) {
@@ -8929,36 +8923,16 @@ handle_unbind_done(Client* client, const guint8* body, gsize body_len)
                   generation,
                   vivid_unbind_ack_tracker_count(&client->unbind_acks));
 
-        for (guint i = 0;
-             ack_age_usec >= (gint64)UNBIND_ACK_TIMEOUT_MSEC * 1000 &&
-             i < client->outputs->len;
-             i++) {
+        // A warm handoff may already have committed a different generation.
+        // Only a matching, still-bound pool can advance a quiesced worker.
+        for (guint i = 0; i < client->outputs->len; i++) {
             Output* output = g_ptr_array_index(client->outputs, i);
             if (!output || output->output_id != output_id ||
                 output->generation != generation || !output->route ||
-                !vivid_producer_renderer_is_waiting_for_unbind(
-                    output->route->renderer)) {
+                !vivid_producer_renderer_is_waiting_for_unbind(output->route->renderer))
                 continue;
-            }
 
-            /*
-             * A synchronous UNBIND barrier may time out just before the ACK is
-             * dispatched by the normal client socket source. The renderer has
-             * already entered UNBINDING at that point, so no worker edge will
-             * arrive to retry the route. Retire the acknowledged generation
-             * immediately and enqueue one route transaction. Clearing the
-             * buffers here also prevents that transaction from sending a
-             * duplicate UNBIND and registering the same barrier again.
-             */
             output_release_buffers(output);
-            output->needs_renderer_rebind = TRUE;
-            output->needs_renderer_first_frame = FALSE;
-            output->next_renderer_retry_time_usec = 0;
-            g_message("VividProducer: late UNBIND_DONE resumes route=%u "
-                      "output=%u generation=%" G_GUINT64_FORMAT,
-                      output->route->route_id,
-                      output_id,
-                      generation);
             route_schedule_worker_progress(output->route);
             break;
         }
