@@ -34,6 +34,7 @@
 
 #include <gio/gio.h>
 #include <gst/app/gstappsrc.h>
+#include <gst/audio/audio-format.h>
 #include <gst/gst.h>
 #include <json-glib/json-glib.h>
 
@@ -1194,7 +1195,6 @@ struct WebAudioPipeline
     int sample_rate { 0 };
     double volume { 1.0 };
     bool muted { false };
-    std::vector<float> interleave_scratch;
 
     WebAudioPipeline() { g_mutex_init(&lock); }
     ~WebAudioPipeline()
@@ -1232,7 +1232,7 @@ struct WebAudioPipeline
         }
 
         GstCaps* caps = gst_caps_new_simple("audio/x-raw",
-                                            "format", G_TYPE_STRING, "F32LE",
+                                            "format", G_TYPE_STRING, GST_AUDIO_NE(F32),
                                             "layout", G_TYPE_STRING, "interleaved",
                                             "rate", G_TYPE_INT, next_rate,
                                             "channels", G_TYPE_INT, next_channels,
@@ -1281,18 +1281,16 @@ struct WebAudioPipeline
             return;
         }
 
-        const gsize sample_count = (gsize)frames * (gsize)channels;
-        interleave_scratch.resize(sample_count);
-        for (int channel = 0; channel < channels; channel++) {
+        const gsize stride = channels;
+        const gsize sample_count = frames * stride;
+        auto* samples = g_new(float, sample_count);
+        for (gsize channel = 0; channel < stride; channel++) {
             const float* source = data[channel];
-            if (!source)
-                continue;
             for (int frame = 0; frame < frames; frame++)
-                interleave_scratch[(gsize)frame * channels + channel] = source[frame];
+                samples[frame * stride + channel] = source ? source[frame] : 0.0f;
         }
 
-        GstBuffer* buffer = gst_buffer_new_allocate(NULL, sample_count * sizeof(float), NULL);
-        gst_buffer_fill(buffer, 0, interleave_scratch.data(), sample_count * sizeof(float));
+        GstBuffer* buffer = gst_buffer_new_wrapped(samples, sample_count * sizeof(float));
         GST_BUFFER_DURATION(buffer) =
             gst_util_uint64_scale((guint64)frames, GST_SECOND, (guint64)sample_rate);
         const GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(appsrc), buffer);
