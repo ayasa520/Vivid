@@ -204,26 +204,41 @@ compare_gpu_devices_by_render_node(gconstpointer left, gconstpointer right)
     return g_strcmp0(lhs->render_node, rhs->render_node);
 }
 
-static gboolean
-device_has_extension(VkPhysicalDevice gpu, const char* extension_name)
+typedef struct {
+    gboolean driver_properties;
+    gboolean drm_properties;
+    gboolean external_memory_fd;
+    gboolean dma_buf;
+    gboolean modifiers;
+} DeviceExtensions;
+
+static DeviceExtensions
+query_device_extensions(VkPhysicalDevice gpu)
 {
+    DeviceExtensions support = {0};
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS ||
         count == 0)
-        return FALSE;
+        return support;
 
-    VkExtensionProperties* extensions = g_new0(VkExtensionProperties, count);
-    gboolean found = FALSE;
-    if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions) == VK_SUCCESS) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (strcmp(extensions[i].extensionName, extension_name) == 0) {
-                found = TRUE;
-                break;
-            }
-        }
+    g_autofree VkExtensionProperties* extensions = g_new(VkExtensionProperties, count);
+    if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions) != VK_SUCCESS)
+        return support;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const char* name = extensions[i].extensionName;
+        if (g_str_equal(name, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME))
+            support.driver_properties = TRUE;
+        else if (g_str_equal(name, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
+            support.drm_properties = TRUE;
+        else if (g_str_equal(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
+            support.external_memory_fd = TRUE;
+        else if (g_str_equal(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))
+            support.dma_buf = TRUE;
+        else if (g_str_equal(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))
+            support.modifiers = TRUE;
     }
-    g_free(extensions);
-    return found;
+    return support;
 }
 
 static gboolean
@@ -260,21 +275,6 @@ dmabuf_caps_append(VividGpuDmaBufFormatCap* caps,
     caps[*n_caps].modifier = modifier;
     caps[*n_caps].plane_count = plane_count;
     *n_caps += 1;
-}
-
-static gboolean
-physical_device_has_scene_dmabuf_export_extensions(VkPhysicalDevice gpu)
-{
-    return device_has_extension(gpu, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
-        device_has_extension(gpu, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
-        device_has_extension(gpu, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
-}
-
-static gboolean
-physical_device_has_scene_linear_dmabuf_export_extensions(VkPhysicalDevice gpu)
-{
-    return device_has_extension(gpu, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
-        device_has_extension(gpu, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
 }
 
 static gboolean
@@ -338,10 +338,11 @@ scene_dmabuf_export_tuple_supported(VkPhysicalDevice gpu,
 }
 
 static void
-fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice gpu,
-                                            VividGpuDevice*  out_device)
+fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
+                                            const DeviceExtensions* extensions,
+                                            VividGpuDevice*         out_device)
 {
-    if (!out_device)
+    if (!extensions->external_memory_fd || !extensions->dma_buf)
         return;
 
     /*
@@ -352,8 +353,7 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice gpu,
      * wallpaper-scene-renderer's render thread is initializing Vulkan; NVIDIA's
      * ICD/loader stack has crashed in that exact concurrent loader scan.
      */
-    if (physical_device_has_scene_linear_dmabuf_export_extensions(gpu) &&
-        scene_dmabuf_export_tuple_supported(gpu, VK_IMAGE_TILING_LINEAR, 0)) {
+    if (scene_dmabuf_export_tuple_supported(gpu, VK_IMAGE_TILING_LINEAR, 0)) {
         dmabuf_caps_append(out_device->scene_dmabuf_caps,
                            &out_device->scene_dmabuf_n_caps,
                            VIVID_GPU_SCENE_DMABUF_FOURCC,
@@ -363,7 +363,7 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice gpu,
         g_debug("VividGpuDevices: scene linear DMA-BUF export tuple is unavailable");
     }
 
-    if (!physical_device_has_scene_dmabuf_export_extensions(gpu))
+    if (!extensions->modifiers)
         return;
 
     VkDrmFormatModifierPropertiesList2EXT modifier_list = {
@@ -650,16 +650,13 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
             .pNext = &id_props,
         };
 
-        const gboolean has_driver_props =
-            device_has_extension(gpus[i], VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        const gboolean has_drm_props =
-            device_has_extension(gpus[i], "VK_EXT_physical_device_drm");
-        if (has_driver_props) {
+        const DeviceExtensions extensions = query_device_extensions(gpus[i]);
+        if (extensions.driver_properties) {
+            driver_props.pNext = id_props.pNext;
             id_props.pNext = &driver_props;
         }
-        if (has_drm_props && has_driver_props) {
-            driver_props.pNext = &drm_props;
-        } else if (has_drm_props) {
+        if (extensions.drm_properties) {
+            drm_props.pNext = id_props.pNext;
             id_props.pNext = &drm_props;
         }
 
@@ -677,15 +674,13 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
         device.vendor_id = props2.properties.vendorID;
         device.is_discrete =
             props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        device.vulkan_driver_id = has_driver_props
-            ? (guint32)driver_props.driverID
-            : 0;
+        device.vulkan_driver_id = (guint32)driver_props.driverID;
         memcpy(device.uuid, id_props.deviceUUID, VIVID_GPU_DEVICE_UUID_BYTES);
         memcpy(device.driver_uuid,
                id_props.driverUUID,
                VIVID_GPU_DEVICE_UUID_BYTES);
 
-        if (has_drm_props && drm_props.hasRender) {
+        if (drm_props.hasRender) {
             device.drm_render_major = drm_props.renderMajor;
             device.drm_render_minor = drm_props.renderMinor;
             find_render_node_for_drm_ids(drm_props.renderMajor,
@@ -715,7 +710,7 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
             continue;
         }
 
-        fill_scene_dmabuf_caps_from_physical_device(gpus[i], &device);
+        fill_scene_dmabuf_caps_from_physical_device(gpus[i], &extensions, &device);
         gpu_devices_add(out_list, &device);
     }
 
