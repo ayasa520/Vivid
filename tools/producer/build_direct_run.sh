@@ -31,7 +31,7 @@ SCENE_PRESET=release
 SCENE_TARGETS=("${VIVID_SCENE_TARGET}")
 if [[ "${VIVID_CMAKE_BUILD_TYPE}" == Debug ]]; then
   SCENE_PRESET=debug
-  SCENE_TARGETS+=(VividScene scene_identity_test lockstep_contract_test video_decode_test)
+  SCENE_TARGETS+=(VividScene scene_identity_test lockstep_contract_test video_decode_test texture_pixels_test)
 fi
 "${CMAKE_BIN}" -S "${VIVID_SCENE_SOURCE_DIR}" --preset "${SCENE_PRESET}" \
   -B "${SCENE_BUILD_DIR}" \
