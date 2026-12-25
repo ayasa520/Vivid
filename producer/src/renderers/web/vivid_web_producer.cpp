@@ -28,6 +28,9 @@
 #include "vivid_web_vulkan_route.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <gio/gio.h>
 #include <gst/app/gstappsrc.h>
@@ -49,6 +52,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -771,6 +775,35 @@ enum class CefGlobalState
 
 GMutex g_cef_lock;
 CefGlobalState g_cef_state = CefGlobalState::NotInitialized;
+int g_cef_cache_fd = -1;
+
+// CEF owns its root cache exclusively, including Chromium's process singleton.
+// Independent outputs may start concurrently, even for the same project. Lease
+// the first free directory until CefShutdown so switching wallpapers can reuse
+// the disk cache without accumulating one directory per worker.
+int
+reserve_cef_cache(std::string& directory)
+{
+    const std::string base = std::string(g_get_user_cache_dir()) + "/vivid_web_producer";
+    for (unsigned slot = 0;; ++slot) {
+        directory = slot == 0 ? base : base + "-" + std::to_string(slot);
+        if (g_mkdir_with_parents(directory.c_str(), 0700) < 0)
+            return -1;
+        const int fd = open((directory + "/vivid.lock").c_str(),
+                            O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0)
+            return -1;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+            return fd;
+
+        const int error = errno;
+        close(fd);
+        if (error != EWOULDBLOCK) {
+            errno = error;
+            return -1;
+        }
+    }
+}
 
 void
 warn_if_web_force_software_requested(void)
@@ -1137,9 +1170,14 @@ ensure_cef_initialized(guint16 remote_debugging_port)
         return false;
     }
 
-    gchar* cache_dir =
-        g_build_filename(g_get_user_cache_dir(), "vivid_web_producer", NULL);
-    g_mkdir_with_parents(cache_dir, 0700);
+    std::string cache_dir;
+    g_cef_cache_fd = reserve_cef_cache(cache_dir);
+    if (g_cef_cache_fd < 0) {
+        g_warning("VividWebProducer: cannot reserve CEF cache %s: %s",
+                  cache_dir.c_str(), g_strerror(errno));
+        g_mutex_unlock(&g_cef_lock);
+        return false;
+    }
 
     CefSettings settings;
     settings.no_sandbox = true;
@@ -1163,7 +1201,6 @@ ensure_cef_initialized(guint16 remote_debugging_port)
      * follow the producer's console stream and no runtime log file is created.
      */
     CefString(&settings.log_file).FromString("/dev/stderr");
-    g_free(cache_dir);
 
     /*
      * The producer aligns CEF helper processes with the resolved render device
@@ -1174,14 +1211,16 @@ ensure_cef_initialized(guint16 remote_debugging_port)
      */
     warn_if_web_force_software_requested();
 
-    g_message("VividWebProducer: initializing CEF dir=%s helper=%s "
+    g_message("VividWebProducer: initializing CEF dir=%s helper=%s cache=%s "
               "shared-textures=required",
               cef_dir.c_str(),
-              helper_path.c_str());
+              helper_path.c_str(),
+              cache_dir.c_str());
 
     CefMainArgs args(0, nullptr);
     CefRefPtr<VividWebApp> app = new VividWebApp();
     if (!CefInitialize(args, settings, app, nullptr)) {
+        close(g_cef_cache_fd);
         g_cef_state = CefGlobalState::Failed;
         g_mutex_unlock(&g_cef_lock);
         g_warning("VividWebProducer: CefInitialize failed; web wallpapers are disabled");
@@ -3592,5 +3631,6 @@ vivid_web_producer_global_shutdown(void)
     if (initialized) {
         g_message("VividWebProducer: shutting down CEF");
         CefShutdown();
+        close(g_cef_cache_fd);
     }
 }
