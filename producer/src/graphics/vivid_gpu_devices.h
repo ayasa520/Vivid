@@ -5,9 +5,8 @@
  *
  * The user-visible device identity is a DRM render node path such as
  * "/dev/dri/renderD128" (or "auto"). The internal identity used to pick the
- * exact Vulkan physical device is the 16-byte Vulkan deviceUUID; driverUUID is
- * carried alongside it for protocol diagnostics and future stricter matching
- * without making consumers re-query Vulkan. The decoder route (NVDEC vs VA) is
+ * exact Vulkan physical device includes the deviceUUID and driverUUID. Multiple
+ * Vulkan drivers can expose the same render node. The decoder route (NVDEC vs VA) is
  * derived from the Vulkan vendorID instead of being a separate user-facing knob.
  * The core renderer, the scene backend and the video backend all resolve
  * devices through this module so they can never pick different cards for the
@@ -100,9 +99,17 @@ gboolean vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
                                     const gchar*               render_device_value,
                                     VividGpuDevice*           out_device);
 
-/* Resolve a worker device without looking up display names or probing other nodes for export. */
-gboolean vivid_gpu_device_resolve(const gchar*     render_device_value,
-                                   VividGpuDevice* out_device);
+typedef enum {
+    VIVID_GPU_QUERY_IDENTITY = 0,
+    VIVID_GPU_QUERY_DISPLAY_NAMES = 1 << 0,
+    VIVID_GPU_QUERY_SCENE_CAPS = 1 << 1,
+} VividGpuQuery;
+
+/* NULL or "auto" includes all render nodes. Workers only need their assigned
+ * node, and only the scene backend consumes the scene export formats. */
+gboolean vivid_gpu_devices_query(VividGpuDeviceList* out_list,
+                                 const gchar*        render_node,
+                                 VividGpuQuery       query);
 
 /* Display names do not affect the lifetime of renderer resources. */
 gboolean vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b);

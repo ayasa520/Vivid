@@ -742,7 +742,7 @@ renderer_new_internal(const VividRendererRegistry* registry,
     g_mutex_init(&renderer->release_lock);
     if (gpu_devices)
         renderer->gpu_devices = *gpu_devices;
-    else if (!vivid_gpu_devices_enumerate(&renderer->gpu_devices))
+    else if (!vivid_gpu_devices_query(&renderer->gpu_devices, NULL, VIVID_GPU_QUERY_DISPLAY_NAMES))
         g_warning("VividProducerRenderer: GPU enumeration failed for route=%s",
                   route_id);
     renderer_resolve_gpu(renderer);

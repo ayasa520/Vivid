@@ -21,7 +21,11 @@ resolve_expected_gpu(const VividRendererHostInit* init,
                      GError** error)
 {
     g_autofree gchar* render_node = byte_view_dup(&init->render_node);
-    if (!vivid_gpu_device_resolve(render_node, out_gpu)) {
+    VividGpuDeviceList devices;
+    const VividGpuQuery query = init->renderer_kind == VIVID_RENDERER_KIND_SCENE
+        ? VIVID_GPU_QUERY_SCENE_CAPS : VIVID_GPU_QUERY_IDENTITY;
+    if (!vivid_gpu_devices_query(&devices, render_node, query) ||
+        !vivid_gpu_devices_resolve(&devices, render_node, out_gpu)) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_NOT_FOUND,

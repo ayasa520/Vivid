@@ -397,11 +397,19 @@ append_scene_format(VkPhysicalDevice gpu,
     }
 }
 
+typedef struct {
+    VkPhysicalDevice gpu;
+    DeviceExtensions extensions;
+} SceneCapsProbe;
+
 static void
-fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
-                                            const DeviceExtensions* extensions,
-                                            VividGpuDevice*         device)
+probe_scene_caps(SceneCapsProbe* probe, VividGpuDevice* device)
 {
+    VkPhysicalDevice gpu = probe->gpu;
+    if (!gpu)
+        return;
+    probe->gpu = VK_NULL_HANDLE;
+    const DeviceExtensions* extensions = &probe->extensions;
     if (!extensions->external_memory_fd || !extensions->dma_buf)
         return;
 
@@ -522,17 +530,6 @@ static gboolean
 gpu_device_should_replace(const VividGpuDevice* existing,
                           const VividGpuDevice* candidate)
 {
-    /*
-     * Same physical device from the same driver is a repeated report. Keep
-     * the first device identity while vivid_gpu_devices_add() unions only the
-     * capability tuples reported by that exact driver.
-     */
-    if (!uuid_is_zero(existing->uuid) &&
-        uuid_equal(existing->uuid, candidate->uuid) &&
-        uuid_equal(existing->driver_uuid, candidate->driver_uuid)) {
-        return FALSE;
-    }
-
     const int existing_rank = gpu_driver_rank(existing->vulkan_driver_id);
     const int candidate_rank = gpu_driver_rank(candidate->vulkan_driver_id);
     if (candidate_rank != existing_rank)
@@ -542,7 +539,8 @@ gpu_device_should_replace(const VividGpuDevice* existing,
 }
 
 static void
-gpu_devices_add(VividGpuDeviceList* list, const VividGpuDevice* device)
+gpu_devices_add(VividGpuDeviceList* list, SceneCapsProbe* pending,
+                VividGpuDevice* device, SceneCapsProbe probe)
 {
     g_return_if_fail(list != NULL);
     g_return_if_fail(device != NULL);
@@ -550,15 +548,14 @@ gpu_devices_add(VividGpuDeviceList* list, const VividGpuDevice* device)
     const gint existing_index = gpu_devices_find_duplicate(list, device);
     if (existing_index >= 0) {
         VividGpuDevice* existing = &list->devices[existing_index];
-        const gboolean replace = gpu_device_should_replace(existing, device);
+        /* Competing ICDs use the number of exportable formats as a tie-breaker.
+         * Resolve both now, even for an identity-only caller, so every process
+         * chooses the same driver. A duplicate has no outstanding probe. */
+        probe_scene_caps(&pending[existing_index], existing);
+        probe_scene_caps(&probe, device);
         if (gpu_devices_share_driver(existing, device)) {
-            VividGpuDevice merged = replace ? *device : *existing;
-            merged.scene_dmabuf_n_caps = 0;
-            memset(merged.scene_dmabuf_caps, 0, sizeof(merged.scene_dmabuf_caps));
-            gpu_device_merge_caps(&merged, existing);
-            gpu_device_merge_caps(&merged, device);
-            *existing = merged;
-        } else if (replace) {
+            gpu_device_merge_caps(existing, device);
+        } else if (gpu_device_should_replace(existing, device)) {
             /*
              * One DRM render node can be exposed by multiple Vulkan ICDs.
              * Capabilities belong to the selected ICD and must not be unioned:
@@ -577,6 +574,7 @@ gpu_devices_add(VividGpuDeviceList* list, const VividGpuDevice* device)
         return;
     }
 
+    pending[list->n_devices] = probe;
     list->devices[list->n_devices++] = *device;
 }
 
@@ -584,15 +582,14 @@ static void
 log_gpu_device(guint index, const VividGpuDevice* device)
 {
     g_message("VividGpuDevices: device[%u] node=%s pci=%s name=%s "
-              "vendor=%s (0x%04x) discrete=%s scene-dmabuf-caps=%u",
+              "vendor=%s (0x%04x) discrete=%s",
               index,
               device->render_node,
               device->pci_address[0] ? device->pci_address : "(unknown)",
               device->name,
               vivid_gpu_vendor_name(device->vendor_id),
               device->vendor_id,
-              device->is_discrete ? "true" : "false",
-              device->scene_dmabuf_n_caps);
+              device->is_discrete ? "true" : "false");
     for (guint32 cap_index = 0; cap_index < device->scene_dmabuf_n_caps; cap_index++) {
         const VividGpuDmaBufFormatCap* cap = &device->scene_dmabuf_caps[cap_index];
         g_debug("VividGpuDevices: device[%u] dmabuf-cap[%u] fourcc=0x%08x "
@@ -605,8 +602,10 @@ log_gpu_device(guint index, const VividGpuDevice* device)
     }
 }
 
-static gboolean
-enumerate_devices(VividGpuDeviceList* out_list, const gchar* requested_node)
+gboolean
+vivid_gpu_devices_query(VividGpuDeviceList* out_list,
+                        const gchar*        render_node,
+                        VividGpuQuery       query)
 {
     g_return_val_if_fail(out_list != NULL, FALSE);
 
@@ -652,6 +651,8 @@ enumerate_devices(VividGpuDeviceList* out_list, const gchar* requested_node)
         return FALSE;
     }
 
+    const gchar* requested_node = render_device_value_is_auto(render_node) ? NULL : render_node;
+    SceneCapsProbe pending[VIVID_GPU_DEVICES_MAX] = {0};
     for (uint32_t i = 0; i < count; i++) {
         VkPhysicalDeviceDriverProperties driver_props = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
@@ -725,10 +726,13 @@ enumerate_devices(VividGpuDeviceList* out_list, const gchar* requested_node)
         if (requested_node && !g_str_equal(device.render_node, requested_node))
             continue;
 
-        fill_scene_dmabuf_caps_from_physical_device(gpus[i], &extensions, &device);
-        gpu_devices_add(out_list, &device);
+        gpu_devices_add(out_list, pending, &device, (SceneCapsProbe){gpus[i], extensions});
     }
 
+    if (query & VIVID_GPU_QUERY_SCENE_CAPS) {
+        for (guint i = 0; i < out_list->n_devices; i++)
+            probe_scene_caps(&pending[i], &out_list->devices[i]);
+    }
     g_free(gpus);
     vkDestroyInstance(instance, NULL);
 
@@ -741,23 +745,21 @@ enumerate_devices(VividGpuDeviceList* out_list, const gchar* requested_node)
         g_warning("VividGpuDevices: Vulkan reported devices but none is usable");
         return FALSE;
     }
+    if (query & VIVID_GPU_QUERY_DISPLAY_NAMES) {
+        for (guint i = 0; i < out_list->n_devices; i++) {
+            VividGpuDevice* device = &out_list->devices[i];
+            fill_lspci_name_for_pci_address(device->pci_address, device->name, sizeof(device->name));
+            log_gpu_device(i, device);
+        }
+    }
     return TRUE;
 }
 
 gboolean
 vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
 {
-    if (!enumerate_devices(out_list, NULL))
-        return FALSE;
-
-    /* Only the device picker needs PCI display names. Enrich the final list
-     * once, after collapsing duplicate ICDs, never during worker startup. */
-    for (guint i = 0; i < out_list->n_devices; i++) {
-        VividGpuDevice* device = &out_list->devices[i];
-        fill_lspci_name_for_pci_address(device->pci_address, device->name, sizeof(device->name));
-        log_gpu_device(i, device);
-    }
-    return TRUE;
+    return vivid_gpu_devices_query(out_list, NULL,
+                                   VIVID_GPU_QUERY_DISPLAY_NAMES | VIVID_GPU_QUERY_SCENE_CAPS);
 }
 
 gboolean
@@ -794,17 +796,6 @@ vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
 
     *out_device = list->devices[0];
     return TRUE;
-}
-
-gboolean
-vivid_gpu_device_resolve(const gchar*     render_device_value,
-                          VividGpuDevice* out_device)
-{
-    VividGpuDeviceList list;
-    const gchar* node = render_device_value_is_auto(render_device_value) ? NULL : render_device_value;
-    if (!enumerate_devices(&list, node))
-        return FALSE;
-    return vivid_gpu_devices_resolve(&list, render_device_value, out_device);
 }
 
 gboolean
