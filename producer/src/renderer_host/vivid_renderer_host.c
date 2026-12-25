@@ -538,8 +538,7 @@ handle_init(VividRendererHost* host, const VividRendererPacket* packet)
     g_mutex_unlock(&host->publish_lock);
     host_transition(host, VIVID_RENDERER_HOST_BACKEND_INIT);
     g_autoptr(GError) error = NULL;
-    if (!host->backend->initialize ||
-        !host->backend->initialize(host,
+    if (!host->backend->initialize(host,
                                    &init,
                                    packet->header.request_id,
                                    host->backend_data,
@@ -621,9 +620,6 @@ handle_shutdown(VividRendererHost* host, const VividRendererPacket* packet)
     if (host->phase != VIVID_RENDERER_HOST_QUIESCED)
         return FALSE;
     host_transition(host, VIVID_RENDERER_HOST_SHUTDOWN);
-    if (host->backend->shutdown)
-        host->backend->shutdown(host, host->backend_data);
-    host_transition(host, VIVID_RENDERER_HOST_EXIT);
     host->exit_code = 0;
     return TRUE;
 }
@@ -731,7 +727,7 @@ drain_commands(VividRendererHost* host)
             return TRUE;
         }
         vivid_renderer_packet_clear(&packet);
-        if (host->phase == VIVID_RENDERER_HOST_EXIT)
+        if (host->phase == VIVID_RENDERER_HOST_SHUTDOWN)
             return TRUE;
     }
 }
@@ -786,7 +782,7 @@ finish_init_if_ready(VividRendererHost* host)
 static gint
 run_host_loop(VividRendererHost* host)
 {
-    while (host->phase != VIVID_RENDERER_HOST_EXIT) {
+    while (host->phase != VIVID_RENDERER_HOST_SHUTDOWN) {
         const gint flush_result = flush_events(host);
         if (flush_result < 0) {
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
@@ -828,7 +824,7 @@ run_host_loop(VividRendererHost* host)
         if ((poll_fds[0].revents & POLLIN) != 0 && !drain_commands(host))
             return 1;
         if ((poll_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-            return host->phase == VIVID_RENDERER_HOST_EXIT ? host->exit_code : 1;
+            return host->phase == VIVID_RENDERER_HOST_SHUTDOWN ? host->exit_code : 1;
     }
     return host->exit_code;
 }
@@ -862,7 +858,7 @@ vivid_renderer_host_run(gint argc,
                         const VividRendererHostBackend* backend,
                         gpointer backend_data)
 {
-    if (!backend || !backend->renderer_id || !*backend->renderer_id ||
+    if (!backend || !backend->initialize || !backend->renderer_id || !*backend->renderer_id ||
         backend->kind < VIVID_RENDERER_KIND_SCENE ||
         backend->kind > VIVID_RENDERER_KIND_VIDEO) {
         g_printerr("VividRendererHost: invalid compiled backend descriptor\n");
@@ -926,6 +922,18 @@ vivid_renderer_host_run(gint argc,
     g_mutex_lock(&host.publish_lock);
     host.accepting_backend_events = FALSE;
     g_mutex_unlock(&host.publish_lock);
+    /*
+     * A validated INIT records its nonzero request ID before entering the
+     * backend, including when initialization subsequently fails. On EOF a
+     * relay can still be publishing. Join it while the host, its queue and
+     * the lock used to reject late events are all alive.
+     */
+    if (host.init_request_id != 0) {
+        host_transition(&host, VIVID_RENDERER_HOST_SHUTDOWN);
+        if (backend->shutdown)
+            backend->shutdown(&host, backend_data);
+        host_transition(&host, VIVID_RENDERER_HOST_EXIT);
+    }
     host_event_free(host.pending_send);
     VividRendererHostEvent* queued = NULL;
     while ((queued = g_async_queue_try_pop(host.events)) != NULL)

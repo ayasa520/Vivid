@@ -60,6 +60,8 @@ typedef struct
     gboolean (*quiesce)(VividRendererHost* host,
                         gpointer backend_data,
                         GError** error);
+    /* Called once after entering initialize, even on failure or peer loss.
+     * Stop and join all publishing threads before returning. */
     void (*shutdown)(VividRendererHost* host, gpointer backend_data);
 } VividRendererHostBackend;
 

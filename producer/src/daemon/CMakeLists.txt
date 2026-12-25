@@ -173,4 +173,17 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_unbind_ack_tracker_test PRIVATE ${GLIB_LIBRARIES})
   add_test(NAME vivid_unbind_ack_tracker COMMAND vivid_unbind_ack_tracker_test)
 
+  add_executable(vivid_renderer_host_lifecycle_test
+    ../renderer_host/tests/vivid_renderer_host_lifecycle_test.c
+    ../renderer_host/vivid_renderer_host.c
+    ../renderer_host/vivid_renderer_transport.c
+  )
+  target_include_directories(vivid_renderer_host_lifecycle_test PRIVATE
+    ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS}
+    ${GIO_INCLUDE_DIRS}
+  )
+  target_compile_options(vivid_renderer_host_lifecycle_test PRIVATE ${GIO_CFLAGS_OTHER})
+  target_link_libraries(vivid_renderer_host_lifecycle_test PRIVATE ${GIO_LIBRARIES})
+  add_test(NAME vivid_renderer_host_lifecycle COMMAND vivid_renderer_host_lifecycle_test)
+  set_tests_properties(vivid_renderer_host_lifecycle PROPERTIES TIMEOUT 10)
 endif()

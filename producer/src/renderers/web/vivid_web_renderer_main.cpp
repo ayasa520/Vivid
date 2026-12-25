@@ -21,7 +21,6 @@ struct WebWorker {
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
     VividRendererFramePump pump;
-    bool locks_initialized { false };
     bool playing { true };
     bool muted { false };
     double volume { 1.0 };
@@ -207,7 +206,6 @@ gboolean web_initialize(VividRendererHost* host,
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
-    worker->locks_initialized = true;
     worker->muted =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_MUTED) != 0;
     worker->volume = std::clamp(static_cast<double>(init->volume), 0.0, 1.0);
@@ -512,8 +510,6 @@ void web_shutdown(VividRendererHost* host, gpointer backend_data)
 {
     (void)host;
     auto* worker = static_cast<WebWorker*>(backend_data);
-    if (!worker->locks_initialized)
-        return;
     stop_frame_thread(worker);
     if (worker->producer) {
         g_mutex_lock(&worker->backend_lock);
@@ -527,6 +523,8 @@ void web_shutdown(VividRendererHost* host, gpointer backend_data)
         vivid_renderer_worker_common_clear(&worker->common);
         worker->common_initialized = false;
     }
+    vivid_renderer_frame_pump_clear(&worker->pump);
+    g_mutex_clear(&worker->backend_lock);
 }
 
 } // namespace
@@ -543,11 +541,5 @@ int main(int argc, char** argv)
         .quiesce = web_quiesce,
         .shutdown = web_shutdown,
     };
-    const int result = vivid_renderer_host_run(argc, argv, &backend, &worker);
-    web_shutdown(nullptr, &worker);
-    if (worker.locks_initialized) {
-        vivid_renderer_frame_pump_clear(&worker.pump);
-        g_mutex_clear(&worker.backend_lock);
-    }
-    return result;
+    return vivid_renderer_host_run(argc, argv, &backend, &worker);
 }
