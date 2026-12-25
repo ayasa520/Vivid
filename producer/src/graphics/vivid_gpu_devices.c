@@ -11,8 +11,6 @@
 #include <drm/drm_fourcc.h>
 #include <vulkan/vulkan.h>
 
-#include <dirent.h>
-#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -37,34 +35,6 @@ static gboolean
 render_device_value_is_auto(const gchar* value)
 {
     return !value || !*value || g_ascii_strcasecmp(value, "auto") == 0;
-}
-
-static void
-fill_pci_address_for_render_node(const gchar* render_node,
-                                 gchar*       out_address,
-                                 gsize        out_size)
-{
-    out_address[0] = '\0';
-    if (!render_node || !*render_node)
-        return;
-
-    const gchar* basename = strrchr(render_node, '/');
-    basename = basename ? basename + 1 : render_node;
-
-    gchar sysfs_path[PATH_MAX];
-    g_snprintf(sysfs_path,
-               sizeof(sysfs_path),
-               "/sys/class/drm/%s/device",
-               basename);
-
-    gchar resolved[PATH_MAX];
-    if (!realpath(sysfs_path, resolved))
-        return;
-
-    const gchar* address = strrchr(resolved, '/');
-    address = address ? address + 1 : resolved;
-    if (*address)
-        g_strlcpy(out_address, address, out_size);
 }
 
 static gboolean
@@ -164,36 +134,61 @@ fill_lspci_name_for_pci_address(const gchar* pci_address,
 }
 
 static void
-find_render_node_for_drm_ids(gint64 render_major,
-                             gint64 render_minor,
-                             gchar* out_node,
-                             gsize  out_size)
+find_render_node(const VkPhysicalDeviceDrmPropertiesEXT*        drm,
+                 const VkPhysicalDevicePCIBusInfoPropertiesEXT* pci,
+                 VividGpuDevice*                               device)
 {
-    out_node[0] = '\0';
+    if (!drm->hasRender && !pci)
+        return;
 
-    DIR* dir = opendir("/dev/dri");
+    gchar address[VIVID_GPU_DEVICE_PCI_ADDRESS_MAX] = {0};
+    if (pci)
+        g_snprintf(address, sizeof(address), "%04x:%02x:%02x.%x",
+                   pci->pciDomain, pci->pciBus, pci->pciDevice, pci->pciFunction);
+
+    g_autoptr(GDir) dir = g_dir_open("/dev/dri", 0, NULL);
     if (!dir)
         return;
 
-    struct dirent* entry;
-    while ((entry = readdir(dir))) {
-        if (strncmp(entry->d_name, "renderD", 7) != 0)
+    const gchar* entry;
+    while ((entry = g_dir_read_name(dir))) {
+        if (!g_str_has_prefix(entry, "renderD"))
             continue;
 
         gchar path[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
-        g_snprintf(path, sizeof(path), "/dev/dri/%s", entry->d_name);
-
+        g_snprintf(path, sizeof(path), "/dev/dri/%s", entry);
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode))
             continue;
 
-        if ((gint64)major(st.st_rdev) == render_major &&
-            (gint64)minor(st.st_rdev) == render_minor) {
-            g_strlcpy(out_node, path, out_size);
-            break;
+        const guint node_major = major(st.st_rdev);
+        const guint node_minor = minor(st.st_rdev);
+        if (drm->hasRender &&
+            (node_major != drm->renderMajor || node_minor != drm->renderMinor))
+            continue;
+
+        /*
+         * A driver without DRM properties can still report its PCI function.
+         * Resolve the actual character device through sysfs and require the
+         * entire PCI address to match, including domain and function.
+         */
+        if (!drm->hasRender || !pci) {
+            g_autofree gchar* sysfs =
+                g_strdup_printf("/sys/dev/char/%u:%u/device", node_major, node_minor);
+            g_autofree gchar* link = g_file_read_link(sysfs, NULL);
+            g_autofree gchar* bus_id = link ? g_path_get_basename(link) : NULL;
+            if (!drm->hasRender && g_strcmp0(bus_id, address) != 0)
+                continue;
+            if (!pci && bus_id)
+                g_strlcpy(address, bus_id, sizeof(address));
         }
+
+        device->drm_render_major = node_major;
+        device->drm_render_minor = node_minor;
+        g_strlcpy(device->render_node, path, sizeof(device->render_node));
+        g_strlcpy(device->pci_address, address, sizeof(device->pci_address));
+        return;
     }
-    closedir(dir);
 }
 
 static gint
@@ -207,6 +202,7 @@ compare_gpu_devices_by_render_node(gconstpointer left, gconstpointer right)
 typedef struct {
     gboolean driver_properties;
     gboolean drm_properties;
+    gboolean pci_bus_info;
     gboolean external_memory_fd;
     gboolean dma_buf;
     gboolean modifiers;
@@ -231,6 +227,8 @@ query_device_extensions(VkPhysicalDevice gpu)
             support.driver_properties = TRUE;
         else if (g_str_equal(name, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
             support.drm_properties = TRUE;
+        else if (g_str_equal(name, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME))
+            support.pci_bus_info = TRUE;
         else if (g_str_equal(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
             support.external_memory_fd = TRUE;
         else if (g_str_equal(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))
@@ -642,6 +640,9 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
         VkPhysicalDeviceDrmPropertiesEXT drm_props = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
         };
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+        };
         VkPhysicalDeviceIDProperties id_props = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
         };
@@ -658,6 +659,11 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
         if (extensions.drm_properties) {
             drm_props.pNext = id_props.pNext;
             id_props.pNext = &drm_props;
+        }
+
+        if (extensions.pci_bus_info) {
+            pci.pNext = id_props.pNext;
+            id_props.pNext = &pci;
         }
 
         vkGetPhysicalDeviceProperties2(gpus[i], &props2);
@@ -680,20 +686,7 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
                id_props.driverUUID,
                VIVID_GPU_DEVICE_UUID_BYTES);
 
-        if (drm_props.hasRender) {
-            device.drm_render_major = drm_props.renderMajor;
-            device.drm_render_minor = drm_props.renderMinor;
-            find_render_node_for_drm_ids(drm_props.renderMajor,
-                                         drm_props.renderMinor,
-                                         device.render_node,
-                                         sizeof(device.render_node));
-            fill_pci_address_for_render_node(device.render_node,
-                                             device.pci_address,
-                                             sizeof(device.pci_address));
-            fill_lspci_name_for_pci_address(device.pci_address,
-                                            device.name,
-                                            sizeof(device.name));
-        }
+        find_render_node(&drm_props, extensions.pci_bus_info ? &pci : NULL, &device);
 
         /*
          * The selected GPU must be expressible as a DRM render node because the
@@ -710,6 +703,7 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
             continue;
         }
 
+        fill_lspci_name_for_pci_address(device.pci_address, device.name, sizeof(device.name));
         fill_scene_dmabuf_caps_from_physical_device(gpus[i], &extensions, &device);
         gpu_devices_add(out_list, &device);
     }

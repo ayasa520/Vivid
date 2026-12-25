@@ -56,7 +56,7 @@ typedef struct
 
 typedef struct
 {
-    /* "/dev/dri/renderD128", or "" when VK_EXT_physical_device_drm is absent. */
+    /* DRM render node verified by device numbers or an exact PCI address. */
     gchar    render_node[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
     gchar    name[VIVID_GPU_DEVICE_NAME_MAX];
     gchar    pci_address[VIVID_GPU_DEVICE_PCI_ADDRESS_MAX];
