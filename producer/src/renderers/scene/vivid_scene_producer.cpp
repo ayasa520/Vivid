@@ -90,7 +90,7 @@ struct _VividSceneProducer
     };
 
     bool scene_ready { false };
-    bool render_ready { false };
+    bool render_requested { false };
     bool playing { true };
     bool muted { false };
     double volume { 1.0 };
@@ -131,7 +131,7 @@ void reset_scene_runtime(VividSceneProducer* self) {
 
     self->scene.reset();
     self->scene_ready = false;
-    self->render_ready = false;
+    self->render_requested = false;
     self->width = 0;
     self->height = 0;
     self->render_scale = 1.0;
@@ -788,13 +788,13 @@ vivid_scene_producer_prepare_buffers_with_request(
     }
 
     const bool output_extent_changed =
-        self->render_ready &&
+        self->render_requested &&
         scene_output_extent_changed(self, width, height);
     const bool dmabuf_contract_changed =
-        self->render_ready &&
+        self->render_requested &&
         !scene_dmabuf_requests_equal(self->dmabuf_request, dmabuf_request);
 
-    if (!self->render_ready) {
+    if (!self->render_requested) {
         const VividGpuDevice& gpu_device = self->resolved_gpu;
         const VividGpuDecoderRoute decoder_route =
             vivid_gpu_decoder_route_for_vendor(gpu_device.vendor_id);
@@ -843,7 +843,7 @@ vivid_scene_producer_prepare_buffers_with_request(
         self->height = height;
         self->render_scale = render_scale;
         self->dmabuf_request = dmabuf_request;
-        self->render_ready = true;
+        self->render_requested = true;
         self->logged_waiting_for_swapchain = false;
         self->logged_swapchain_type_mismatch = false;
         self->logged_empty_swapchain_handles = false;
@@ -855,6 +855,10 @@ vivid_scene_producer_prepare_buffers_with_request(
 
     auto* base_swapchain = self->scene->exSwapchain();
     if (!base_swapchain) {
+        if (self->scene->vulkanInitFailed()) {
+            self->last_dmabuf_prepare_status = VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
+            return FALSE;
+        }
         if (!self->logged_waiting_for_swapchain) {
             /*
              * SceneWallpaper::initVulkan() posts initialization to the renderer
@@ -1127,10 +1131,10 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     memset(out_frame, 0, sizeof(*out_frame));
     out_frame->acquire_sync_fd = -1;
 
-    if (!self->render_ready || !self->scene || !self->scene->exSwapchain())
-        return FALSE;
+    auto* swapchain = self->scene ? self->scene->exSwapchain() : nullptr;
+    if (!swapchain) return FALSE;
 
-    auto* frame = self->scene->exSwapchain()->eatFrame();
+    auto* frame = swapchain->eatFrame();
     if (!frame) {
         scene_note_missing_frame(self);
         return FALSE;
@@ -1139,14 +1143,14 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     self->frame_route.write_ready_frame(static_cast<guint32>(frame->id()),
                                         frame->id(),
                                         *out_frame);
-    out_frame->render_sequence = self->scene->exSwapchain()->presentedSequence();
+    out_frame->render_sequence = swapchain->presentedSequence();
     /*
      * Pipelined offscreen rendering publishes the slot before its GPU work has
      * completed and stashes the exported acquire sync-file with the slot. When
      * the renderer fell back to synchronous fence waits this stays -1 and the
      * worker substitutes a pre-signaled fence.
      */
-    out_frame->acquire_sync_fd = self->scene->exSwapchain()->takeAcquireFd(
+    out_frame->acquire_sync_fd = swapchain->takeAcquireFd(
         static_cast<std::size_t>(frame->id()));
     return TRUE;
 }

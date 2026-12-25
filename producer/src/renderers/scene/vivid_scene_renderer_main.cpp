@@ -317,13 +317,20 @@ bool prepare_scene_pool(SceneWorker* worker,
             &worker->pool);
         const VividSceneProducerDmaBufPrepareStatus status =
             vivid_scene_producer_get_last_dmabuf_prepare_status(worker->producer);
-        if (!prepared)
-            vivid_scene_producer_request_frame(worker->producer, "worker-negotiation");
         g_mutex_unlock(&worker->backend_lock);
         if (prepared)
             return true;
-        if (status == VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED)
-            break;
+        if (status == VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED) {
+            g_set_error(error,
+                        G_IO_ERROR,
+                        G_IO_ERROR_NOT_SUPPORTED,
+                        "scene cannot create a Vulkan DMA-BUF pool for %ux%u modifier=0x%016"
+                        G_GINT64_MODIFIER "x",
+                        negotiation.width,
+                        negotiation.height,
+                        negotiation.modifier);
+            return false;
+        }
         g_usleep(static_cast<gulong>(VIVID_RENDERER_BACKEND_READY_POLL_INTERVAL_MS) *
                   1000u);
     }
