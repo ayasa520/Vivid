@@ -23,7 +23,7 @@
 #define VIVID_GPU_SCENE_DMABUF_FOURCC DRM_FORMAT_ABGR8888
 #define VIVID_GPU_SCENE_DMABUF_VK_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 #define VIVID_GPU_SCENE_REQUIRED_DMABUF_FEATURES \
-    ((VkFormatFeatureFlags2)(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | \
+    ((VkFormatFeatureFlags)(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | \
                              VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | \
                              VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
 #define VIVID_GPU_SCENE_DMABUF_USAGE \
@@ -364,8 +364,10 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
     if (!extensions->modifiers)
         return;
 
-    VkDrmFormatModifierPropertiesList2EXT modifier_list = {
-        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
+    /* All required features fit the original DRM modifier query, which
+     * also works on Vulkan 1.1/1.2 drivers without format_feature_flags2. */
+    VkDrmFormatModifierPropertiesListEXT modifier_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
     };
     VkFormatProperties2 format_properties = {
         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
@@ -377,8 +379,8 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
     if (modifier_list.drmFormatModifierCount == 0)
         return;
 
-    VkDrmFormatModifierProperties2EXT* modifiers =
-        g_new0(VkDrmFormatModifierProperties2EXT,
+    VkDrmFormatModifierPropertiesEXT* modifiers =
+        g_new0(VkDrmFormatModifierPropertiesEXT,
                modifier_list.drmFormatModifierCount);
     modifier_list.pDrmFormatModifierProperties = modifiers;
     vkGetPhysicalDeviceFormatProperties2(gpu,
@@ -386,7 +388,7 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
                                          &format_properties);
 
     for (uint32_t i = 0; i < modifier_list.drmFormatModifierCount; i++) {
-        const VkDrmFormatModifierProperties2EXT* modifier = &modifiers[i];
+        const VkDrmFormatModifierPropertiesEXT* modifier = &modifiers[i];
         if (modifier->drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
             modifier->drmFormatModifier == DRM_FORMAT_MOD_INVALID ||
             modifier->drmFormatModifierPlaneCount != 1) {
