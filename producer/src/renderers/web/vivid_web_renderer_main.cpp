@@ -273,29 +273,20 @@ bool prepare_web_pool(WebWorker* worker,
         .require_modifier = TRUE,
         .memory_preference = memory_preference(negotiation.memory_source),
     };
-    const gint64 deadline = g_get_monotonic_time() +
-        static_cast<gint64>(VIVID_RENDERER_LIFECYCLE_INIT_TIMEOUT_MS) * 1000;
-    while (g_get_monotonic_time() < deadline) {
-        g_mutex_lock(&worker->backend_lock);
-        const gboolean prepared = vivid_web_producer_prepare_buffers_with_request(
-            worker->producer,
-            negotiation.width,
-            negotiation.height,
-            worker->render_scale,
-            &request,
-            &worker->pool);
-        if (!prepared)
-            vivid_web_producer_request_frame(worker->producer, "worker-negotiation");
-        g_mutex_unlock(&worker->backend_lock);
-        if (prepared)
-            return true;
-        g_usleep(static_cast<gulong>(VIVID_RENDERER_BACKEND_READY_POLL_INTERVAL_MS) *
-                  1000u);
-    }
+    // This call allocates the export ring and waits for CEF browser
+    // creation. A later paint cannot recover a failed allocation.
+    g_mutex_lock(&worker->backend_lock);
+    const gboolean prepared = vivid_web_producer_prepare_buffers_with_request(
+        worker->producer, negotiation.width, negotiation.height, worker->render_scale,
+        &request, &worker->pool);
+    g_mutex_unlock(&worker->backend_lock);
+    if (prepared)
+        return true;
+
     g_set_error(error,
                 G_IO_ERROR,
-                G_IO_ERROR_TIMED_OUT,
-                "web DMA-BUF pool did not become ready for %ux%u modifier=0x%016"
+                G_IO_ERROR_FAILED,
+                "cannot allocate web DMA-BUF pool for %ux%u modifier=0x%016"
                 G_GINT64_MODIFIER "x",
                 negotiation.width,
                 negotiation.height,
