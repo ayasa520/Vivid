@@ -34,13 +34,6 @@ enum class VividVideoVulkanExportMemory
     DeviceLocal,
 };
 
-struct VividVideoVulkanFormatCap
-{
-    uint32_t fourcc { 0 };
-    uint64_t modifier { 0 };
-    uint32_t plane_count { 1 };
-};
-
 struct VividVideoVulkanExportRequest
 {
     uint32_t fourcc { 0 };
@@ -223,14 +216,13 @@ struct VividVideoVulkanBackend
     uint32_t ready_index { 1 };
     uint32_t in_progress_index { 2 };
     bool dirty { false };
-    bool export_requires_dedicated { false };
     bool export_forbids_device_local_memory { false };
     std::string device_name;
 
-    /*
-     * Imported VA frames are re-created every sample, so the per-tuple format
-     * feature query is cached here instead of being repeated for each frame.
-     */
+    // Reuse the physical device and its exact modifier list from negotiation
+    // through allocation. The producer resets this backend when the GPU changes.
+    std::vector<const char*> enabled_extensions;
+    std::vector<VividGpuDmaBufFormatCap> export_caps;
     struct ImportedFormatFeatures
     {
         VkFormat format { VK_FORMAT_UNDEFINED };
@@ -263,20 +255,12 @@ struct VividVideoVulkanBackend
     VividVideoVulkanBackend& operator=(const VividVideoVulkanBackend&) = delete;
     ~VividVideoVulkanBackend();
 
-    /*
-     * The device is the one resolved from the configured render-device value;
-     * choose_physical_device() matches its Vulkan deviceUUID exactly instead
-     * of scoring candidates, so video can never land on a different card than
-     * the scene backend for the same configuration.
-     */
-    bool ensure(const VividGpuDevice&        gpu_device,
+    bool probe(const VividGpuDevice& gpu_device);
+    bool ensure(const VividGpuDevice& gpu_device,
                 uint32_t width,
                 uint32_t height,
                 const VividVideoVulkanExportRequest& request);
     void reset();
-    static std::vector<VividVideoVulkanFormatCap> query_export_caps(
-        const VividGpuDevice& gpu_device,
-        VkImageUsageFlags     usage);
 
     VividVideoVulkanExportImage& in_progress_image();
     guint32 in_progress_buffer_index() const { return in_progress_index; }

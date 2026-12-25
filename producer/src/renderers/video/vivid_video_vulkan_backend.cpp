@@ -6,6 +6,7 @@
  */
 
 #include "vivid_video_vulkan_backend.hpp"
+#include "vivid_vulkan_dmabuf.h"
 #include "Video/Decode.hpp"
 
 #include <gst/allocators/gstdmabuf.h>
@@ -65,10 +66,6 @@ constexpr std::array kRequiredDeviceExtensions {
     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
 };
 
-constexpr std::array kVaImportDeviceExtensions {
-    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-};
-
 constexpr VkImageUsageFlags kExportImageUsage =
     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
@@ -77,12 +74,6 @@ vulkan_instance_mutex()
 {
     static std::mutex mutex;
     return mutex;
-}
-
-const char*
-bool_to_string(bool value)
-{
-    return value ? "true" : "false";
 }
 
 const char*
@@ -217,19 +208,6 @@ has_extension(const std::vector<Property>& properties, const char* name)
 }
 
 std::vector<VkExtensionProperties>
-enumerate_instance_extensions()
-{
-    uint32_t count = 0;
-    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) != VK_SUCCESS)
-        return {};
-    std::vector<VkExtensionProperties> result(count);
-    if (count > 0 &&
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, result.data()) != VK_SUCCESS)
-        return {};
-    return result;
-}
-
-std::vector<VkExtensionProperties>
 enumerate_device_extensions(VkPhysicalDevice gpu)
 {
     uint32_t count = 0;
@@ -318,49 +296,14 @@ find_physical_device_by_uuid(VkInstance instance,
             .pNext = &id_properties,
         };
         vkGetPhysicalDeviceProperties2(gpu, &properties2);
-        if (memcmp(id_properties.deviceUUID,
-                   gpu_device.uuid,
-                   VIVID_GPU_DEVICE_UUID_BYTES) == 0) {
-            if (out_properties)
-                *out_properties = properties2.properties;
+        if (memcmp(id_properties.deviceUUID, gpu_device.uuid, sizeof(gpu_device.uuid)) == 0 &&
+            memcmp(id_properties.driverUUID, gpu_device.driver_uuid, sizeof(gpu_device.driver_uuid)) == 0) {
+            *out_properties = properties2.properties;
             return gpu;
         }
     }
 
     return std::nullopt;
-}
-
-bool
-create_probe_instance(VkInstance& instance, const char* app_name)
-{
-    /*
-     * query_export_caps() may run while another output route is creating its
-     * real Vulkan instance. Serialize instance creation inside the video backend
-     * so independent displays do not re-enter the loader/ICD bootstrap at the
-     * same time.
-     */
-    std::lock_guard<std::mutex> lock(vulkan_instance_mutex());
-
-    VkApplicationInfo app_info {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pNext = nullptr,
-        .pApplicationName = app_name,
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName = "VividProducer",
-        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = VK_API_VERSION_1_1,
-    };
-    VkInstanceCreateInfo instance_info {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .pApplicationInfo = &app_info,
-        .enabledLayerCount = 0,
-        .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = 0,
-        .ppEnabledExtensionNames = nullptr,
-    };
-    return vkCreateInstance(&instance_info, nullptr, &instance) == VK_SUCCESS;
 }
 
 } // namespace
@@ -637,7 +580,8 @@ VividVideoVulkanBackend::reset()
     ready_index = 1;
     in_progress_index = 2;
     dirty = false;
-    export_requires_dedicated = false;
+    export_caps.clear();
+    enabled_extensions.clear();
     export_forbids_device_local_memory = false;
     device_name.clear();
     imported_format_features.clear();
@@ -672,11 +616,6 @@ namespace
 bool
 create_vulkan_instance(VividVideoVulkanBackend& backend)
 {
-    const auto instance_extensions = enumerate_instance_extensions();
-    std::vector<const char*> enabled_extensions;
-    if (has_extension(instance_extensions, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
-        enabled_extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
-
     VkApplicationInfo app_info {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
@@ -693,10 +632,11 @@ create_vulkan_instance(VividVideoVulkanBackend& backend)
         .pApplicationInfo = &app_info,
         .enabledLayerCount = 0,
         .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size()),
-        .ppEnabledExtensionNames = enabled_extensions.data(),
+        .enabledExtensionCount = 0,
+        .ppEnabledExtensionNames = nullptr,
     };
 
+    // Serialize loader initialization across independent output routes.
     std::lock_guard<std::mutex> lock(vulkan_instance_mutex());
     VkResult result = vkCreateInstance(&create_info, nullptr, &backend.instance);
     if (result != VK_SUCCESS) {
@@ -721,330 +661,6 @@ find_graphics_queue_family(VkPhysicalDevice gpu)
             return i;
     }
     return std::nullopt;
-}
-
-bool
-device_supports_required_extensions(VkPhysicalDevice gpu,
-                                    const std::vector<VkExtensionProperties>& extensions,
-                                    const char** missing_extension)
-{
-    for (const char* extension : kRequiredDeviceExtensions) {
-        if (!has_extension(extensions, extension)) {
-            if (missing_extension)
-                *missing_extension = extension;
-            return false;
-        }
-    }
-    return true;
-}
-
-bool
-device_supports_va_import_extensions(const std::vector<VkExtensionProperties>& extensions,
-                                     const char** missing_extension)
-{
-    for (const char* extension : kVaImportDeviceExtensions) {
-        if (!has_extension(extensions, extension)) {
-            if (missing_extension)
-                *missing_extension = extension;
-            return false;
-        }
-    }
-    return true;
-}
-
-bool
-device_supports_linear_export(VkPhysicalDevice gpu,
-                              VkFormat format,
-                              VkImageUsageFlags usage,
-                              bool& requires_dedicated,
-                              std::string& reason)
-{
-    VkPhysicalDeviceExternalImageFormatInfo external_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        .pNext = nullptr,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    };
-    VkPhysicalDeviceImageFormatInfo2 image_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-        .pNext = &external_info,
-        .format = format,
-        .type = VK_IMAGE_TYPE_2D,
-        .tiling = VK_IMAGE_TILING_LINEAR,
-        .usage = usage,
-        .flags = 0,
-    };
-    VkExternalImageFormatProperties external_properties {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-        .pNext = nullptr,
-    };
-    VkImageFormatProperties2 image_properties {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-        .pNext = &external_properties,
-    };
-    VkResult result =
-        vkGetPhysicalDeviceImageFormatProperties2(gpu, &image_info, &image_properties);
-    if (result != VK_SUCCESS) {
-        reason = std::string("vkGetPhysicalDeviceImageFormatProperties2=") +
-            vk_result_name(result);
-        return false;
-    }
-
-    const VkExternalMemoryFeatureFlags features =
-        external_properties.externalMemoryProperties.externalMemoryFeatures;
-    if ((features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) {
-        reason = "linear RGBA image is not DMA-BUF exportable";
-        return false;
-    }
-    if ((external_properties.externalMemoryProperties.compatibleHandleTypes &
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) == 0) {
-        reason = "linear RGBA image does not support DMA-BUF handles";
-        return false;
-    }
-
-    requires_dedicated =
-        (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
-    return true;
-}
-
-bool
-device_supports_modifier_export(VkPhysicalDevice gpu,
-                                VkFormat format,
-                                uint64_t modifier,
-                                uint32_t plane_count,
-                                VkImageUsageFlags usage,
-                                std::string& reason)
-{
-    if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID) {
-        reason = "requested modifier is not a non-linear DRM modifier";
-        return false;
-    }
-    if (plane_count == 0 || plane_count > VividVideoVulkanExportImage::kMaxPlanes) {
-        reason = "requested modifier has an invalid plane count";
-        return false;
-    }
-
-    /*
-     * The modifier property list reports the plane count that Vulkan will
-     * expose through VkImageSubresourceLayout. Negotiation carries this value
-     * across the producer/consumer boundary, so reject a mismatched tuple
-     * before creating any device-local image or exporting any fd.
-     */
-    VkDrmFormatModifierPropertiesListEXT modifier_list {
-        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-        .pNext = nullptr,
-        .drmFormatModifierCount = 0,
-        .pDrmFormatModifierProperties = nullptr,
-    };
-    VkFormatProperties2 format_properties {
-        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-        .pNext = &modifier_list,
-        .formatProperties = {},
-    };
-    vkGetPhysicalDeviceFormatProperties2(gpu, format, &format_properties);
-    std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(
-        modifier_list.drmFormatModifierCount);
-    if (!modifiers.empty()) {
-        modifier_list.pDrmFormatModifierProperties = modifiers.data();
-        vkGetPhysicalDeviceFormatProperties2(gpu, format, &format_properties);
-    }
-
-    const auto modifier_properties = std::find_if(
-        modifiers.begin(),
-        modifiers.end(),
-        [modifier](const VkDrmFormatModifierPropertiesEXT& properties) {
-            return properties.drmFormatModifier == modifier;
-        });
-    if (modifier_properties == modifiers.end()) {
-        reason = "requested DRM modifier is not advertised for the Vulkan format";
-        return false;
-    }
-    if (modifier_properties->drmFormatModifierPlaneCount != plane_count) {
-        reason = "requested DRM modifier plane count does not match Vulkan";
-        return false;
-    }
-
-    VkPhysicalDeviceExternalImageFormatInfo external_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        .pNext = nullptr,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    };
-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-        .pNext = &external_info,
-        .drmFormatModifier = modifier,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-    };
-    VkPhysicalDeviceImageFormatInfo2 image_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-        .pNext = &modifier_info,
-        .format = format,
-        .type = VK_IMAGE_TYPE_2D,
-        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-        .usage = usage,
-        .flags = 0,
-    };
-    VkExternalImageFormatProperties external_properties {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-        .pNext = nullptr,
-    };
-    VkImageFormatProperties2 image_properties {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-        .pNext = &external_properties,
-    };
-    const VkResult result =
-        vkGetPhysicalDeviceImageFormatProperties2(gpu, &image_info, &image_properties);
-    if (result != VK_SUCCESS) {
-        reason = std::string("vkGetPhysicalDeviceImageFormatProperties2=") +
-            vk_result_name(result);
-        return false;
-    }
-
-    const VkExternalMemoryProperties& external =
-        external_properties.externalMemoryProperties;
-    if ((external.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) {
-        reason = "requested DRM modifier image is not DMA-BUF exportable";
-        return false;
-    }
-    if ((external.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) == 0) {
-        reason = "requested DRM modifier image does not support DMA-BUF handles";
-        return false;
-    }
-    return true;
-}
-
-bool
-choose_physical_device(VividVideoVulkanBackend& backend,
-                       const VividGpuDevice&    gpu_device,
-                       const VividVideoVulkanExportRequest& request)
-{
-    uint32_t count = 0;
-    VkResult result = vkEnumeratePhysicalDevices(backend.instance, &count, nullptr);
-    if (result != VK_SUCCESS || count == 0) {
-        g_warning("VividVideoProducer: no Vulkan physical devices result=%s",
-                  vk_result_name(result));
-        return false;
-    }
-
-    std::vector<VkPhysicalDevice> devices(count);
-    result = vkEnumeratePhysicalDevices(backend.instance, &count, devices.data());
-    if (result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to enumerate Vulkan physical devices result=%s",
-                  vk_result_name(result));
-        return false;
-    }
-
-    /*
-     * The render-device decision was already made by the shared resolver; this
-     * function only locates that exact card by deviceUUID and validates that
-     * it can actually run the selected transfer path. Failing loudly is better than
-     * silently decoding on a different card than the one the user picked.
-     */
-    VkPhysicalDevice selected = VK_NULL_HANDLE;
-    VkPhysicalDeviceProperties selected_properties {};
-    for (VkPhysicalDevice gpu : devices) {
-        VkPhysicalDeviceIDProperties id_properties {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-            .pNext = nullptr,
-        };
-        VkPhysicalDeviceProperties2 properties2 {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &id_properties,
-        };
-        vkGetPhysicalDeviceProperties2(gpu, &properties2);
-
-        if (memcmp(id_properties.deviceUUID,
-                   gpu_device.uuid,
-                   VIVID_GPU_DEVICE_UUID_BYTES) == 0) {
-            selected = gpu;
-            selected_properties = properties2.properties;
-            break;
-        }
-    }
-
-    if (selected == VK_NULL_HANDLE) {
-        g_warning("VividVideoProducer: resolved GPU %s (%s) was not found by "
-                  "Vulkan deviceUUID",
-                  gpu_device.name,
-                  gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node");
-        return false;
-    }
-
-    const auto queue_family = find_graphics_queue_family(selected);
-    if (!queue_family.has_value()) {
-        g_warning("VividVideoProducer: selected Vulkan GPU %s has no graphics queue",
-                  selected_properties.deviceName);
-        return false;
-    }
-
-    const auto extensions = enumerate_device_extensions(selected);
-    const char* missing_extension = nullptr;
-    if (!device_supports_required_extensions(selected, extensions, &missing_extension)) {
-        g_warning("VividVideoProducer: selected Vulkan GPU %s is missing extension %s",
-                  selected_properties.deviceName,
-                  missing_extension ? missing_extension : "(unknown)");
-        return false;
-    }
-    const VkFormat target_format = backend.target_format;
-    const bool modifier_path = request.require_modifier &&
-        request.modifier != DRM_FORMAT_MOD_LINEAR &&
-        request.modifier != DRM_FORMAT_MOD_INVALID;
-    bool requires_dedicated = false;
-    std::string reason;
-    if (modifier_path) {
-        if (!device_supports_va_import_extensions(extensions, &missing_extension)) {
-            g_warning("VividVideoProducer: selected Vulkan GPU %s is missing modifier "
-                      "image extension %s",
-                      selected_properties.deviceName,
-                      missing_extension ? missing_extension : "(unknown)");
-            return false;
-        }
-        if (!device_supports_modifier_export(selected,
-                                              target_format,
-                                              request.modifier,
-                                              request.plane_count,
-                                              kExportImageUsage,
-                                              reason)) {
-            g_warning("VividVideoProducer: selected Vulkan GPU %s cannot export requested "
-                      "DRM modifier RGBA DMA-BUF images modifier=0x%016"
-                      G_GINT64_MODIFIER "x planes=%u: %s",
-                      selected_properties.deviceName,
-                      static_cast<guint64>(request.modifier),
-                      request.plane_count,
-                      reason.c_str());
-            return false;
-        }
-    } else if (!device_supports_linear_export(selected,
-                                              target_format,
-                                              kExportImageUsage,
-                                              requires_dedicated,
-                                              reason)) {
-        g_warning("VividVideoProducer: selected Vulkan GPU %s cannot export linear "
-                  "RGBA DMA-BUF images: %s",
-                  selected_properties.deviceName,
-                  reason.c_str());
-        return false;
-    }
-
-    g_message("VividVideoProducer: Vulkan GPU selected by uuid name=%s node=%s "
-              "type=%d dedicated-required=%s dedicated-used=true "
-              "forbid-device-local-export=%s",
-              selected_properties.deviceName,
-              gpu_device.render_node[0] ? gpu_device.render_node : "(unknown)",
-              static_cast<int>(selected_properties.deviceType),
-              bool_to_string(requires_dedicated),
-              bool_to_string(selected_properties.deviceType ==
-                             VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU));
-
-    backend.physical_device = selected;
-    backend.graphics_queue_family = queue_family.value();
-    backend.export_requires_dedicated = requires_dedicated;
-    backend.export_forbids_device_local_memory =
-        selected_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    backend.device_name = selected_properties.deviceName;
-    vkGetPhysicalDeviceMemoryProperties(selected, &backend.memory_properties);
-    return true;
 }
 
 /*
@@ -1125,29 +741,11 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend,
 bool
 create_vulkan_device(VividVideoVulkanBackend& backend)
 {
-    const auto available_extensions = enumerate_device_extensions(backend.physical_device);
-    std::vector<const char*> enabled_extensions(kRequiredDeviceExtensions.begin(),
-                                                kRequiredDeviceExtensions.end());
-    for (const char* extension : kVaImportDeviceExtensions) {
-        if (has_extension(available_extensions, extension))
-            enabled_extensions.push_back(extension);
-    }
-    if (has_extension(available_extensions, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
-        enabled_extensions.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
-    if (has_extension(available_extensions, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
-        enabled_extensions.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
-
-    backend.async_cuda_capable = query_async_cuda_capability(backend, available_extensions);
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
         .pNext = nullptr,
         .timelineSemaphore = VK_TRUE,
     };
-    if (backend.async_cuda_capable) {
-        enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-        enabled_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
-    }
-
     const float queue_priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1165,8 +763,8 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         .pQueueCreateInfos = &queue_info,
         .enabledLayerCount = 0,
         .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size()),
-        .ppEnabledExtensionNames = enabled_extensions.data(),
+        .enabledExtensionCount = static_cast<uint32_t>(backend.enabled_extensions.size()),
+        .ppEnabledExtensionNames = backend.enabled_extensions.data(),
         .pEnabledFeatures = nullptr,
     };
 
@@ -1326,7 +924,7 @@ create_export_image(VividVideoVulkanBackend& backend,
         .tiling = modifier_path
             ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             : VK_IMAGE_TILING_LINEAR,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .usage = kExportImageUsage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
@@ -1378,14 +976,7 @@ create_export_image(VividVideoVulkanBackend& backend,
     };
     VkExportMemoryAllocateInfo export_info {
         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-        /*
-         * Match Waywallen's Vulkan pool allocator: every exported DMA-BUF
-         * image gets a dedicated allocation.  The capability bit cached in
-         * export_requires_dedicated comes from the LINEAR image tuple, while
-         * this allocation may use DRM modifier tiling.  Reusing the LINEAR
-         * verdict here left NVIDIA modifier images non-dedicated and gave the
-         * EGL importer a different lifetime contract from Waywallen.
-         */
+        // Each exported image owns its allocation for the lifetime of the DMA-BUF.
         .pNext = &dedicated_info,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
@@ -1530,159 +1121,120 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
                                  uint32_t height,
                                  const VividVideoVulkanExportRequest& request)
 {
-    auto& backend = *this;
-    backend.reset();
-    backend.target_fourcc = request.fourcc;
-    backend.target_format = fourcc_to_vk_format(request.fourcc);
-    if (backend.target_format == VK_FORMAT_UNDEFINED) {
-        g_warning("VividVideoProducer: unsupported video export fourcc=0x%08x", request.fourcc);
+    if (!probe(gpu_device))
+        return false;
+
+    target_modifier = request.require_modifier && request.modifier != DRM_FORMAT_MOD_INVALID
+        ? request.modifier : DRM_FORMAT_MOD_LINEAR;
+    const bool supported = std::any_of(export_caps.begin(), export_caps.end(), [&](const auto& cap) {
+        return cap.fourcc == request.fourcc && cap.modifier == target_modifier &&
+               cap.plane_count == request.plane_count;
+    });
+    if (!supported) {
+        g_warning("VividVideoProducer: unsupported DMA-BUF request fourcc=0x%08x "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x planes=%u",
+                  request.fourcc, static_cast<guint64>(target_modifier), request.plane_count);
         return false;
     }
-    backend.target_modifier = request.require_modifier &&
-        request.modifier != DRM_FORMAT_MOD_INVALID
-        ? request.modifier
-        : DRM_FORMAT_MOD_LINEAR;
-    if (!create_vulkan_instance(backend))
-        return false;
-    if (!choose_physical_device(backend, gpu_device, request))
-        return false;
-    if (!create_vulkan_device(backend))
-        return false;
-    if (!create_export_images(backend, width, height, request))
+    target_fourcc = request.fourcc;
+    target_format = fourcc_to_vk_format(target_fourcc);
+    if (!create_vulkan_device(*this) || !create_export_images(*this, width, height, request))
         return false;
 
     g_message("VividVideoProducer: prepared video producer Vulkan route ring %ux%u "
               "fourcc=0x%08x modifier=0x%016" G_GINT64_MODIFIER "x gpu=%s buffers=%u",
               width,
               height,
-              backend.target_fourcc,
-              static_cast<guint64>(backend.target_modifier),
-              backend.device_name.c_str(),
+              target_fourcc,
+              static_cast<guint64>(target_modifier),
+              device_name.c_str(),
               VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT);
     return true;
 }
 
-std::vector<VividVideoVulkanFormatCap>
-VividVideoVulkanBackend::query_export_caps(const VividGpuDevice& gpu_device,
-                                           VkImageUsageFlags     usage)
+bool
+VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
 {
-    std::vector<VividVideoVulkanFormatCap> caps;
-    if (!gpu_device.render_node[0])
-        return caps;
-
-    VkInstance probe_instance = VK_NULL_HANDLE;
-    if (!create_probe_instance(probe_instance, "Vivid video producer caps"))
-        return caps;
+    if (physical_device)
+        return !export_caps.empty();
+    if (!instance && !create_vulkan_instance(*this))
+        return false;
 
     VkPhysicalDeviceProperties properties {};
-    const auto selected_device =
-        find_physical_device_by_uuid(probe_instance, gpu_device, &properties);
-    if (!selected_device.has_value()) {
-        vkDestroyInstance(probe_instance, nullptr);
-        return caps;
+    const auto selected = find_physical_device_by_uuid(instance, gpu_device, &properties);
+    if (!selected) {
+        g_warning("VividVideoProducer: Vulkan device and driver for %s not found",
+                  gpu_device.render_node);
+        return false;
+    }
+    const auto family = find_graphics_queue_family(*selected);
+    if (!family) {
+        g_warning("VividVideoProducer: no graphics queue on %s", properties.deviceName);
+        return false;
+    }
+    const auto available = enumerate_device_extensions(*selected);
+    for (const char* extension : kRequiredDeviceExtensions) {
+        if (!has_extension(available, extension)) {
+            g_warning("VividVideoProducer: %s is missing %s", properties.deviceName, extension);
+            return false;
+        }
     }
 
-    VkPhysicalDevice selected = selected_device.value();
-    const auto extensions = enumerate_device_extensions(selected);
-    const char* missing_extension = nullptr;
-    if (!device_supports_required_extensions(selected, extensions, &missing_extension)) {
-        vkDestroyInstance(probe_instance, nullptr);
-        return caps;
+    physical_device = *selected;
+    graphics_queue_family = *family;
+    device_name = properties.deviceName;
+    export_forbids_device_local_memory =
+        properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
+
+    enabled_extensions.assign(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
+    // VK_EXT_image_drm_format_modifier requires image_format_list on Vulkan 1.1.
+    const bool has_modifiers =
+        has_extension(available, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) &&
+        has_extension(available, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+    if (has_modifiers) {
+        enabled_extensions.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+        enabled_extensions.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    }
+    async_cuda_capable = query_async_cuda_capability(*this, available);
+    if (async_cuda_capable) {
+        enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        enabled_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
 
-    const bool has_modifier_export =
-        device_supports_va_import_extensions(extensions, &missing_extension);
-    const VkFormatFeatureFlags want_features =
-        VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-        VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const std::array<uint32_t, 2> fourccs {
-        DRM_FORMAT_ABGR8888,
-        DRM_FORMAT_ARGB8888,
-    };
-
-    for (uint32_t fourcc : fourccs) {
-        const VkFormat vk_format = fourcc_to_vk_format(fourcc);
-        if (has_modifier_export) {
-            VkDrmFormatModifierPropertiesListEXT modifier_list {
-                .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-                .pNext = nullptr,
-                .drmFormatModifierCount = 0,
-                .pDrmFormatModifierProperties = nullptr,
-            };
-            VkFormatProperties2 format_properties {
-                .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-                .pNext = &modifier_list,
-                .formatProperties = {},
-            };
-            vkGetPhysicalDeviceFormatProperties2(selected, vk_format, &format_properties);
-            std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(
-                modifier_list.drmFormatModifierCount);
-            if (!modifiers.empty()) {
-                modifier_list.pDrmFormatModifierProperties = modifiers.data();
-                vkGetPhysicalDeviceFormatProperties2(selected, vk_format, &format_properties);
-            }
-
-            /*
-             * Mirror waywallen's producer cap probe. The exported image metadata
-             * path below duplicates the single Vulkan dma-buf fd across each memory
-             * plane and publishes the per-plane layout, so multi-plane modifier
-             * tuples are safe to expose when the consumer advertises the same tuple.
-             */
-            for (const auto& modifier : modifiers) {
-                if (modifier.drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
-                    modifier.drmFormatModifierPlaneCount == 0 ||
-                    modifier.drmFormatModifierPlaneCount >
-                        VividVideoVulkanExportImage::kMaxPlanes ||
-                    (modifier.drmFormatModifierTilingFeatures & want_features) !=
-                        want_features) {
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    for (uint32_t fourcc : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 }) {
+        const VkFormat format = fourcc_to_vk_format(fourcc);
+        if (has_modifiers) {
+            guint32 count;
+            g_autofree VkDrmFormatModifierPropertiesEXT* modifiers =
+                vivid_vulkan_format_modifiers(physical_device, format, &count);
+            for (guint32 i = 0; i < count; ++i) {
+                const auto& entry = modifiers[i];
+                const auto modifier = entry.drmFormatModifier;
+                const auto planes = entry.drmFormatModifierPlaneCount;
+                const auto features = entry.drmFormatModifierTilingFeatures;
+                // VA can import a modifier even when the same tuple cannot be exported.
+                if (planes == 1)
+                    imported_format_features.push_back({ format, modifier, features });
+                if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID ||
+                    !planes || planes > VividVideoVulkanExportImage::kMaxPlanes ||
+                    (features & required) != required)
                     continue;
-                }
-                std::string reason;
-                if (device_supports_modifier_export(selected,
-                                                     vk_format,
-                                                     modifier.drmFormatModifier,
-                                                     modifier.drmFormatModifierPlaneCount,
-                                                     usage,
-                                                     reason)) {
-                    caps.push_back(VividVideoVulkanFormatCap {
-                        .fourcc = fourcc,
-                        .modifier = modifier.drmFormatModifier,
-                        .plane_count = modifier.drmFormatModifierPlaneCount,
-                    });
-                } else {
-                    g_debug("VividVideoProducer: skipping unsupported Vulkan modifier "
-                            "fourcc=0x%08x modifier=0x%016" G_GINT64_MODIFIER
-                            "x planes=%u: %s",
-                            fourcc,
-                            static_cast<guint64>(modifier.drmFormatModifier),
-                            modifier.drmFormatModifierPlaneCount,
-                            reason.c_str());
-                }
+                if (vivid_vulkan_dmabuf_export_supported(physical_device, format,
+                                                         modifier, kExportImageUsage))
+                    export_caps.push_back({ fourcc, modifier, planes });
             }
         }
-
-        bool requires_dedicated = false;
-        std::string reason;
-        if (device_supports_linear_export(selected,
-                                          vk_format,
-                                          usage,
-                                          requires_dedicated,
-                                          reason)) {
-            caps.push_back(VividVideoVulkanFormatCap {
-                .fourcc = fourcc,
-                .modifier = DRM_FORMAT_MOD_LINEAR,
-                .plane_count = 1,
-            });
-        }
+        if (vivid_vulkan_dmabuf_export_supported(physical_device, format, DRM_FORMAT_MOD_LINEAR,
+                                                 kExportImageUsage))
+            export_caps.push_back({ fourcc, DRM_FORMAT_MOD_LINEAR, 1 });
     }
 
     g_message("VividVideoProducer: probed Vulkan export caps gpu=%s node=%s caps=%zu",
-              properties.deviceName,
-              gpu_device.render_node,
-              caps.size());
-    vkDestroyInstance(probe_instance, nullptr);
-    return caps;
+              properties.deviceName, gpu_device.render_node, export_caps.size());
+    return !export_caps.empty();
 }
 
 namespace
@@ -1715,16 +1267,6 @@ drm_fourcc_to_string(uint32_t fourcc)
     return text;
 }
 
-std::optional<VkFormat>
-vk_format_for_rgba_drm_fourcc(uint32_t drm_format)
-{
-    if (drm_format == DRM_FORMAT_ABGR8888)
-        return VK_FORMAT_R8G8B8A8_UNORM;
-    if (drm_format == DRM_FORMAT_ARGB8888)
-        return VK_FORMAT_B8G8R8A8_UNORM;
-    return std::nullopt;
-}
-
 bool
 parse_va_rgba_dmabuf_caps(GstCaps* caps,
                           GstVideoInfoDmaDrm& drm_info,
@@ -1738,11 +1280,10 @@ parse_va_rgba_dmabuf_caps(GstCaps* caps,
     if (!gst_video_info_dma_drm_from_caps(&drm_info, caps))
         return false;
 
-    auto format = vk_format_for_rgba_drm_fourcc(drm_info.drm_fourcc);
-    if (!format.has_value())
+    vk_format = fourcc_to_vk_format(drm_info.drm_fourcc);
+    if (vk_format == VK_FORMAT_UNDEFINED)
         return false;
 
-    vk_format = format.value();
     drm_modifier = drm_info.drm_modifier == DRM_FORMAT_MOD_INVALID
         ? static_cast<uint64_t>(DRM_FORMAT_MOD_LINEAR)
         : drm_info.drm_modifier;
@@ -1765,45 +1306,7 @@ imported_modifier_format_features(VividVideoVulkanBackend& backend,
             return entry.features;
     }
 
-    VkFormatFeatureFlags features = 0;
-    if (backend.physical_device != VK_NULL_HANDLE) {
-        VkDrmFormatModifierPropertiesListEXT modifier_list {
-            .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-            .pNext = nullptr,
-            .drmFormatModifierCount = 0,
-            .pDrmFormatModifierProperties = nullptr,
-        };
-        VkFormatProperties2 format_properties {
-            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-            .pNext = &modifier_list,
-            .formatProperties = {},
-        };
-        vkGetPhysicalDeviceFormatProperties2(backend.physical_device,
-                                             vk_format,
-                                             &format_properties);
-        std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(
-            modifier_list.drmFormatModifierCount);
-        if (!modifiers.empty()) {
-            modifier_list.pDrmFormatModifierProperties = modifiers.data();
-            vkGetPhysicalDeviceFormatProperties2(backend.physical_device,
-                                                 vk_format,
-                                                 &format_properties);
-        }
-        for (const auto& modifier : modifiers) {
-            if (modifier.drmFormatModifier == drm_modifier) {
-                features = modifier.drmFormatModifierTilingFeatures;
-                break;
-            }
-        }
-    }
-
-    backend.imported_format_features.push_back(
-        VividVideoVulkanBackend::ImportedFormatFeatures {
-            .format = vk_format,
-            .modifier = drm_modifier,
-            .features = features,
-        });
-    return features;
+    return 0;
 }
 
 std::optional<VividVideoVulkanImportedImage>
@@ -1828,6 +1331,8 @@ import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     const VkFormatFeatureFlags modifier_features =
         imported_modifier_format_features(backend, vk_format, drm_modifier);
+    if (!(modifier_features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
+        return std::nullopt;
 
     VividVideoVulkanImportedImage result;
     result.device = backend.device;
@@ -2872,12 +2377,12 @@ VividVideoVulkanBackend::export_va_memory_rgba_image(GstCaps* caps, GstBuffer* b
         descriptor.layers[0].object_index[0] < descriptor.num_objects) {
         const auto& layer = descriptor.layers[0];
         const auto& object = descriptor.objects[layer.object_index[0]];
-        auto format = vk_format_for_rgba_drm_fourcc(layer.drm_format);
-        if (format.has_value()) {
+        const VkFormat format = fourcc_to_vk_format(layer.drm_format);
+        if (format != VK_FORMAT_UNDEFINED) {
             imported = import_single_plane_drm_rgba_image(backend,
                                                           descriptor.width,
                                                           descriptor.height,
-                                                          format.value(),
+                                                          format,
                                                           object.drm_format_modifier,
                                                           object.fd,
                                                           object.size,

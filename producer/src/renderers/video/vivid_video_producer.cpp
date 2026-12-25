@@ -1513,7 +1513,8 @@ ensure_vulkan(VividVideoProducer* self,
         std::abs(self->render_scale - render_scale) < 0.0001)
         return true;
 
-    reset_vulkan(self);
+    if (self->vulkan_ready)
+        reset_vulkan(self);
     if (!self->gpu_device_valid) {
         g_warning("VividVideoProducer: cannot create Vulkan route without a resolved GPU device");
         return false;
@@ -2255,10 +2256,9 @@ vivid_video_producer_query_dmabuf_caps(VividVideoProducer*           self,
         return FALSE;
     }
 
-    const auto caps = VividVideoVulkanBackend::query_export_caps(
-        self->gpu_device,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    for (const auto& cap : caps) {
+    if (!self->vulkan.probe(self->gpu_device))
+        return FALSE;
+    for (const auto& cap : self->vulkan.export_caps) {
         if (out_caps->n_caps >= VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS)
             break;
         out_caps->caps[out_caps->n_caps++] = {

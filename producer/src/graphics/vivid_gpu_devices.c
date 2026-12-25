@@ -7,9 +7,9 @@
  */
 
 #include "vivid_gpu_devices.h"
+#include "vivid_vulkan_dmabuf.h"
 
 #include <drm/drm_fourcc.h>
-#include <vulkan/vulkan.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -275,11 +275,40 @@ dmabuf_caps_append(VividGpuDmaBufFormatCap* caps,
     *n_caps += 1;
 }
 
-static gboolean
-scene_dmabuf_export_tuple_supported(VkPhysicalDevice gpu,
-                                    VkImageTiling    tiling,
-                                    guint64          modifier)
+VkDrmFormatModifierPropertiesEXT*
+vivid_vulkan_format_modifiers(VkPhysicalDevice gpu, VkFormat format, guint32* count)
 {
+    /* All required features fit the original DRM modifier query, which
+     * also works on Vulkan 1.1/1.2 drivers without format_feature_flags2. */
+    VkDrmFormatModifierPropertiesListEXT modifier_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 format_properties = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &modifier_list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(gpu, format, &format_properties);
+    *count = modifier_list.drmFormatModifierCount;
+    if (!*count)
+        return NULL;
+
+    VkDrmFormatModifierPropertiesEXT* modifiers =
+        g_new(VkDrmFormatModifierPropertiesEXT, *count);
+    modifier_list.pDrmFormatModifierProperties = modifiers;
+    vkGetPhysicalDeviceFormatProperties2(gpu, format, &format_properties);
+    *count = modifier_list.drmFormatModifierCount;
+    return modifiers;
+}
+
+gboolean
+vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
+                                     VkFormat          format,
+                                     guint64           modifier,
+                                     VkImageUsageFlags usage)
+{
+    const VkImageTiling tiling = modifier == DRM_FORMAT_MOD_LINEAR
+        ? VK_IMAGE_TILING_LINEAR
+        : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
     VkPhysicalDeviceExternalImageFormatInfo external_info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -296,10 +325,10 @@ scene_dmabuf_export_tuple_supported(VkPhysicalDevice gpu,
     VkPhysicalDeviceImageFormatInfo2 image_info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
         .pNext = image_info_pnext,
-        .format = VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
+        .format = format,
         .type = VK_IMAGE_TYPE_2D,
         .tiling = tiling,
-        .usage = VIVID_GPU_SCENE_DMABUF_USAGE,
+        .usage = usage,
     };
     VkExternalImageFormatProperties external_properties = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
@@ -311,8 +340,9 @@ scene_dmabuf_export_tuple_supported(VkPhysicalDevice gpu,
     const VkResult result =
         vkGetPhysicalDeviceImageFormatProperties2(gpu, &image_info, &image_properties);
     if (result != VK_SUCCESS) {
-        g_debug("VividGpuDevices: scene DMA-BUF export query failed tiling=%s "
+        g_debug("VividGpuDevices: DMA-BUF export query failed format=%u usage=0x%x tiling=%s "
                 "modifier=0x%016" G_GINT64_MODIFIER "x result=%d",
+                format, usage,
                 tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "modifier" : "linear",
                 modifier,
                 (int)result);
@@ -323,9 +353,10 @@ scene_dmabuf_export_tuple_supported(VkPhysicalDevice gpu,
         &external_properties.externalMemoryProperties;
     if ((external->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
         (external->compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) == 0) {
-        g_debug("VividGpuDevices: scene DMA-BUF tuple is not exportable tiling=%s "
+        g_debug("VividGpuDevices: DMA-BUF tuple is not exportable format=%u usage=0x%x tiling=%s "
                 "modifier=0x%016" G_GINT64_MODIFIER "x external-features=0x%x "
                 "compatible-handles=0x%x",
+                format, usage,
                 tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "modifier" : "linear",
                 modifier,
                 external->externalMemoryFeatures,
@@ -351,7 +382,10 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
      * wallpaper-scene-renderer's render thread is initializing Vulkan; NVIDIA's
      * ICD/loader stack has crashed in that exact concurrent loader scan.
      */
-    if (scene_dmabuf_export_tuple_supported(gpu, VK_IMAGE_TILING_LINEAR, 0)) {
+    if (vivid_vulkan_dmabuf_export_supported(gpu,
+                                             VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
+                                             DRM_FORMAT_MOD_LINEAR,
+                                             VIVID_GPU_SCENE_DMABUF_USAGE)) {
         dmabuf_caps_append(out_device->scene_dmabuf_caps,
                            &out_device->scene_dmabuf_n_caps,
                            VIVID_GPU_SCENE_DMABUF_FOURCC,
@@ -364,30 +398,10 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
     if (!extensions->modifiers)
         return;
 
-    /* All required features fit the original DRM modifier query, which
-     * also works on Vulkan 1.1/1.2 drivers without format_feature_flags2. */
-    VkDrmFormatModifierPropertiesListEXT modifier_list = {
-        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-    };
-    VkFormatProperties2 format_properties = {
-        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-        .pNext = &modifier_list,
-    };
-    vkGetPhysicalDeviceFormatProperties2(gpu,
-                                         VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
-                                         &format_properties);
-    if (modifier_list.drmFormatModifierCount == 0)
-        return;
-
-    VkDrmFormatModifierPropertiesEXT* modifiers =
-        g_new0(VkDrmFormatModifierPropertiesEXT,
-               modifier_list.drmFormatModifierCount);
-    modifier_list.pDrmFormatModifierProperties = modifiers;
-    vkGetPhysicalDeviceFormatProperties2(gpu,
-                                         VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
-                                         &format_properties);
-
-    for (uint32_t i = 0; i < modifier_list.drmFormatModifierCount; i++) {
+    guint32 count;
+    g_autofree VkDrmFormatModifierPropertiesEXT* modifiers =
+        vivid_vulkan_format_modifiers(gpu, VIVID_GPU_SCENE_DMABUF_VK_FORMAT, &count);
+    for (guint32 i = 0; i < count; i++) {
         const VkDrmFormatModifierPropertiesEXT* modifier = &modifiers[i];
         if (modifier->drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
             modifier->drmFormatModifier == DRM_FORMAT_MOD_INVALID ||
@@ -399,9 +413,10 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
             VIVID_GPU_SCENE_REQUIRED_DMABUF_FEATURES) {
             continue;
         }
-        if (!scene_dmabuf_export_tuple_supported(gpu,
-                                                 VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-                                                 modifier->drmFormatModifier)) {
+        if (!vivid_vulkan_dmabuf_export_supported(gpu,
+                                                  VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
+                                                  modifier->drmFormatModifier,
+                                                  VIVID_GPU_SCENE_DMABUF_USAGE)) {
             g_debug("VividGpuDevices: skipping scene modifier=0x%016"
                     G_GINT64_MODIFIER "x because DMA-BUF export is unavailable",
                     modifier->drmFormatModifier);
@@ -414,8 +429,6 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
                            modifier->drmFormatModifier,
                            modifier->drmFormatModifierPlaneCount);
     }
-
-    g_free(modifiers);
 }
 
 static gboolean
