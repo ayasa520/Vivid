@@ -17,6 +17,12 @@ gboolean vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
                                              guint64           modifier,
                                              VkImageUsageFlags usage);
 
+/* Transfer source imported with an explicit DRM plane layout. */
+gboolean vivid_vulkan_dmabuf_import_limits(VkPhysicalDevice gpu,
+                                          VkFormat         format,
+                                          guint64          modifier,
+                                          VkExtent3D*      max_extent);
+
 typedef struct {
     VkFormat format;
     VkImageUsageFlags usage;

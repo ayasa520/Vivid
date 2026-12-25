@@ -289,15 +289,15 @@ vivid_vulkan_format_modifiers(VkPhysicalDevice gpu, VkFormat format, guint32* co
     return modifiers;
 }
 
-gboolean
-vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
-                                     VkFormat          format,
-                                     guint64           modifier,
-                                     VkImageUsageFlags usage)
+static gboolean
+query_dmabuf_image(VkPhysicalDevice             gpu,
+                   VkFormat                     format,
+                   guint64                      modifier,
+                   VkImageTiling                tiling,
+                   VkImageUsageFlags            usage,
+                   VkExternalMemoryFeatureFlags required,
+                   VkExtent3D*                  max_extent)
 {
-    const VkImageTiling tiling = modifier == DRM_FORMAT_MOD_LINEAR
-        ? VK_IMAGE_TILING_LINEAR
-        : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
     VkPhysicalDeviceExternalImageFormatInfo external_info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -328,31 +328,45 @@ vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
     };
     const VkResult result =
         vkGetPhysicalDeviceImageFormatProperties2(gpu, &image_info, &image_properties);
-    if (result != VK_SUCCESS) {
-        g_debug("VividGpuDevices: DMA-BUF export query failed format=%u usage=0x%x tiling=%s "
-                "modifier=0x%016" G_GINT64_MODIFIER "x result=%d",
-                format, usage,
-                tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "modifier" : "linear",
-                modifier,
-                (int)result);
-        return FALSE;
-    }
-
     const VkExternalMemoryProperties* external =
         &external_properties.externalMemoryProperties;
-    if ((external->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
-        (external->compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) == 0) {
-        g_debug("VividGpuDevices: DMA-BUF tuple is not exportable format=%u usage=0x%x tiling=%s "
-                "modifier=0x%016" G_GINT64_MODIFIER "x external-features=0x%x "
-                "compatible-handles=0x%x",
-                format, usage,
-                tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "modifier" : "linear",
-                modifier,
-                external->externalMemoryFeatures,
-                external->compatibleHandleTypes);
+    if (result != VK_SUCCESS ||
+        (external->externalMemoryFeatures & required) != required ||
+        !(external->compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+        g_debug("VividGpuDevices: unsupported DMA-BUF format=%u usage=0x%x tiling=%u "
+                "modifier=0x%016" G_GINT64_MODIFIER "x result=%d features=0x%x required=0x%x",
+                format, usage, tiling, modifier, (int)result,
+                external->externalMemoryFeatures, required);
         return FALSE;
     }
+    if (max_extent)
+        *max_extent = image_properties.imageFormatProperties.maxExtent;
     return TRUE;
+}
+
+gboolean
+vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
+                                     VkFormat          format,
+                                     guint64           modifier,
+                                     VkImageUsageFlags usage)
+{
+    const VkImageTiling tiling = modifier == DRM_FORMAT_MOD_LINEAR
+        ? VK_IMAGE_TILING_LINEAR
+        : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    return query_dmabuf_image(gpu, format, modifier, tiling, usage,
+                              VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, NULL);
+}
+
+gboolean
+vivid_vulkan_dmabuf_import_limits(VkPhysicalDevice gpu,
+                                  VkFormat         format,
+                                  guint64          modifier,
+                                  VkExtent3D*      max_extent)
+{
+    /* The importer supplies explicit plane layouts even for a linear modifier. */
+    return query_dmabuf_image(gpu, format, modifier, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                              VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT, max_extent);
 }
 
 static void

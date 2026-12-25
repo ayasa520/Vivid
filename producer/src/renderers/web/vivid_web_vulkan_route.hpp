@@ -95,6 +95,11 @@ struct VividWebVulkanRoute
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
     PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };
+    struct {
+        VkFormat format { VK_FORMAT_UNDEFINED };
+        uint64_t modifier { 0 };
+        VkExtent3D limit {};
+    } import_caps;
     bool export_requires_dedicated { false };
     bool export_forbids_device_local_memory { false };
     std::string device_name;
@@ -126,8 +131,7 @@ struct VividWebVulkanRoute
 
     /*
      * Import a single-plane RGBA/BGRA dmabuf. fd is dup'ed internally; the
-     * caller keeps ownership of its descriptor. as_blit_target selects
-     * TRANSFER_DST usage versus TRANSFER_SRC usage (one CEF frame).
+     * caller keeps ownership of its descriptor for this CEF frame.
      */
     std::optional<VividWebVulkanImage> import_dmabuf_image(uint32_t width,
                                                             uint32_t height,
@@ -136,8 +140,7 @@ struct VividWebVulkanRoute
                                                             int      fd,
                                                             uint64_t object_size,
                                                             uint32_t plane_offset,
-                                                            uint32_t plane_stride,
-                                                            bool     as_blit_target);
+                                                            uint32_t plane_stride);
 
     /*
      * Blit source_rect of source into the whole target and wait for the queue

@@ -2648,8 +2648,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
         info.planes[0].fd,
         info.planes[0].size,
         (guint32)info.planes[0].offset,
-        info.planes[0].stride,
-        /* as_blit_target = */ false);
+        info.planes[0].stride);
     if (!imported.has_value() ||
         !self->ring.vulkan.blit_image(imported.value(),
                                       src_x,

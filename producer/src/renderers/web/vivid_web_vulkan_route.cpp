@@ -135,98 +135,6 @@ vk_external_memory_feature_names(VkExternalMemoryFeatureFlags features)
 }
 
 bool
-validate_dmabuf_image_capabilities(VkPhysicalDevice physical_device,
-                                   uint32_t         width,
-                                   uint32_t         height,
-                                   VkFormat         format,
-                                   uint64_t         modifier,
-                                   VkImageUsageFlags usage,
-                                   bool             as_blit_target)
-{
-    if (physical_device == VK_NULL_HANDLE) {
-        g_warning("VividWebProducer: refusing Vulkan DMA-BUF import without a "
-                  "selected physical device");
-        return false;
-    }
-
-    /*
-     * This is a strict contract check, not optional debug decoration. NVIDIA can
-     * accept VkImage creation for an imported DRM-modifier image even when the
-     * exact format/modifier/usage tuple is not a valid DMA-BUF import source for
-     * transfer operations. Continuing after that produces black or stale pixels,
-     * which hides the real shared-texture failure.
-     */
-    VkPhysicalDeviceExternalImageFormatInfo external_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        .pNext = nullptr,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    };
-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-        .pNext = &external_info,
-        .drmFormatModifier = modifier,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-    };
-    VkPhysicalDeviceImageFormatInfo2 image_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-        .pNext = &modifier_info,
-        .format = format,
-        .type = VK_IMAGE_TYPE_2D,
-        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-        .usage = usage,
-        .flags = 0,
-    };
-    VkExternalImageFormatProperties external_properties {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-        .pNext = nullptr,
-    };
-    VkImageFormatProperties2 image_properties {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-        .pNext = &external_properties,
-    };
-
-    const VkResult result = vkGetPhysicalDeviceImageFormatProperties2(
-        physical_device,
-        &image_info,
-        &image_properties);
-    if (result != VK_SUCCESS) {
-        g_warning("VividWebProducer: Vulkan dmabuf capability query failed "
-                  "%ux%u format=%u modifier=0x%016" G_GINT64_MODIFIER "x "
-                  "usage=0x%x role=%s result=%s",
-                  width,
-                  height,
-                  (uint32_t)format,
-                  (guint64)modifier,
-                  usage,
-                  as_blit_target ? "target" : "source",
-                  vk_result_name(result));
-        return false;
-    }
-
-    const VkExternalMemoryProperties& external =
-        external_properties.externalMemoryProperties;
-    if ((external.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0 ||
-        (external.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) == 0) {
-        g_warning("VividWebProducer: refusing non-importable Vulkan DMA-BUF "
-                  "%ux%u format=%u modifier=0x%016" G_GINT64_MODIFIER "x "
-                  "usage=0x%x role=%s external-features=%s compatible-handles=0x%x",
-                  width,
-                  height,
-                  (uint32_t)format,
-                  (guint64)modifier,
-                  usage,
-                  as_blit_target ? "target" : "source",
-                  vk_external_memory_feature_names(external.externalMemoryFeatures),
-                  external.compatibleHandleTypes);
-        return false;
-    }
-
-    return true;
-}
-
-bool
 validate_linear_dmabuf_export(VkPhysicalDevice physical_device,
                               VkFormat         format,
                               VkImageUsageFlags usage,
@@ -608,6 +516,7 @@ VividWebVulkanRoute::reset()
     get_memory_fd = nullptr;
     get_fd_properties = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
+    import_caps = {};
     export_requires_dedicated = false;
     export_forbids_device_local_memory = false;
     memory_properties = {};
@@ -639,6 +548,7 @@ VividWebVulkanRoute::abandon_for_process_lifetime()
     get_memory_fd = nullptr;
     get_fd_properties = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
+    import_caps = {};
     export_requires_dedicated = false;
     export_forbids_device_local_memory = false;
     memory_properties = {};
@@ -1175,8 +1085,7 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
                                           int      fd,
                                           uint64_t object_size,
                                           uint32_t plane_offset,
-                                          uint32_t plane_stride,
-                                          bool     as_blit_target)
+                                          uint32_t plane_stride)
 {
     if (device == VK_NULL_HANDLE || width == 0 || height == 0 || fd < 0 ||
         plane_stride == 0)
@@ -1190,22 +1099,23 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
     result_image.width = width;
     result_image.height = height;
 
-    const VkImageUsageFlags usage = static_cast<VkImageUsageFlags>(as_blit_target
-        ? VK_IMAGE_USAGE_TRANSFER_DST_BIT
-        : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    if (!validate_dmabuf_image_capabilities(physical_device,
-                                            width,
-                                            height,
-                                            format,
-                                            modifier,
-                                            usage,
-                                            as_blit_target)) {
-        return std::nullopt;
+    // Capabilities depend on the device and layout, while each CEF paint
+    // owns a different fd. Cache only the limits, never the borrowed buffer.
+    if (format != import_caps.format || modifier != import_caps.modifier) {
+        VkExtent3D limit {};
+        if (!vivid_vulkan_dmabuf_import_limits(physical_device, format, modifier, &limit)) {
+            g_warning("VividWebProducer: unsupported DMA-BUF source format=%u modifier=0x%016"
+                      G_GINT64_MODIFIER "x", format, static_cast<guint64>(modifier));
+            return std::nullopt;
+        }
+        import_caps = { format, modifier, limit };
     }
+    if (width > import_caps.limit.width || height > import_caps.limit.height)
+        return std::nullopt;
 
     const VividVulkanDmaBuf source {
         .format = format,
-        .usage = usage,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         .width = width,
         .height = height,
         .modifier = modifier,
