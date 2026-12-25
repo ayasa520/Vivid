@@ -32,10 +32,10 @@ typedef struct
 {
     guint16 opcode;
     guint64 request_id;
-    guint8* payload;
     size_t payload_length;
     gint fds[VIVID_RENDERER_MAX_FDS_PER_MESSAGE];
     size_t n_fds;
+    guint8 payload[];
 } VividRendererHostEvent;
 
 struct _VividRendererHost
@@ -107,7 +107,6 @@ host_event_free(VividRendererHostEvent* event)
     if (!event)
         return;
     vivid_renderer_transport_close_fds(event->fds, event->n_fds);
-    g_free(event->payload);
     g_free(event);
 }
 
@@ -187,14 +186,15 @@ create_event(VividRendererHost* host,
         return FALSE;
     }
 
-    VividRendererHostEvent* event = g_new0(VividRendererHostEvent, 1);
+    /* The generated contract bounds payload_length. Keep the queued copy
+     * with its metadata and count only the fds we have actually acquired. */
+    VividRendererHostEvent* event = g_malloc(sizeof(*event) + payload_length);
     event->opcode = opcode;
     event->request_id = request_id;
     event->payload_length = payload_length;
-    event->payload = payload_length == 0 ? NULL : g_memdup2(payload, payload_length);
-    event->n_fds = n_fds;
-    for (size_t i = 0; i < VIVID_RENDERER_MAX_FDS_PER_MESSAGE; i++)
-        event->fds[i] = -1;
+    if (payload_length)
+        memcpy(event->payload, payload, payload_length);
+    event->n_fds = 0;
     for (size_t i = 0; i < n_fds; i++) {
         event->fds[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
         if (event->fds[i] < 0) {
@@ -207,6 +207,7 @@ create_event(VividRendererHost* host,
                         g_strerror(saved_errno));
             return FALSE;
         }
+        event->n_fds++;
     }
     *out_event = event;
     return TRUE;
@@ -728,8 +729,10 @@ drain_commands(VividRendererHost* host)
 static void
 drain_wake_fd(VividRendererHost* host)
 {
+    /* A non-semaphore eventfd returns and clears the accumulated counter
+     * in one read. Later writes remain visible to the next poll. */
     guint64 value = 0;
-    while (read(host->wake_fd, &value, sizeof(value)) > 0) {
+    while (read(host->wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {
     }
 }
 
@@ -741,8 +744,6 @@ enqueue_quiesced_if_ready(VividRendererHost* host)
     VividRendererHostEvent* event = g_new0(VividRendererHostEvent, 1);
     event->opcode = VIVID_RENDERER_MSG_QUIESCED;
     event->request_id = host->quiesce_request_id;
-    for (size_t i = 0; i < VIVID_RENDERER_MAX_FDS_PER_MESSAGE; i++)
-        event->fds[i] = -1;
     if (!vivid_renderer_fd_count_valid(event->opcode, NULL, 0, 0)) {
         host_event_free(event);
         return FALSE;
