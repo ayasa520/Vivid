@@ -100,7 +100,7 @@ target_include_directories(vivid-web-renderer PRIVATE
 # -fno-rtti matches the libcef_dll_wrapper build so polymorphic CEF classes
 # never need typeinfo symbols the wrapper does not emit.
 target_compile_options(vivid-web-renderer PRIVATE
-  -fno-rtti
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
   ${GLIB_CFLAGS_OTHER}
   ${GIO_CFLAGS_OTHER}
   ${JSON_GLIB_CFLAGS_OTHER}
