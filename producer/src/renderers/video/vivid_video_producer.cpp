@@ -1558,7 +1558,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
     const auto& decoder = self->plan.current();
 
     if (decoder.transfer == video::Transfer::System) {
-        if (!self->vulkan.submit_software_frame(self->format, buffer, self->fill_mode))
+        if (!self->vulkan.submit_software_frame(self->format, buffer, self->fill_mode, acquire_fd))
             return false;
         if (!self->logged_first_upload) {
             g_message("VividVideoProducer: first software video frame uploaded src=%dx%d "
@@ -1725,7 +1725,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         return false;
     }
 
-    if (!self->vulkan.submit_rgba_buffer(self->vulkan.cuda_rgba_buffer.buffer, &acquire_fd)) {
+    if (!self->vulkan.submit_rgba_buffer(self->vulkan.cuda_rgba_buffer.buffer, acquire_fd)) {
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }

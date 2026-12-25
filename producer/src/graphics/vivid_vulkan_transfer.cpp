@@ -145,8 +145,18 @@ bool TransferCaps::probe(VkInstance& instance, const char* app_name, const Vivid
         extensions.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
         extensions.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
     }
-    timeline_fd = has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) &&
-        has(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    if (has(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+        const VkPhysicalDeviceExternalSemaphoreInfo info {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        VkExternalSemaphoreProperties properties {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+        };
+        vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &info, &properties);
+        sync_fd = properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+        timeline_fd = sync_fd && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    }
 
     constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     for (uint32_t fourcc : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 }) {

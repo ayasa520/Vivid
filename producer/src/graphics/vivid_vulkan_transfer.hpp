@@ -28,6 +28,7 @@ struct TransferCaps
     VkPhysicalDeviceMemoryProperties memory {};
     bool discrete { false };
     bool modifiers { false };
+    bool sync_fd { false };
     bool timeline_fd { false };
     std::vector<const char*> extensions;
     struct ExportFormat

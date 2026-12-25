@@ -183,31 +183,32 @@ struct VividVideoVulkanBackend
     VkDevice device { VK_NULL_HANDLE };
     VkQueue graphics_queue { VK_NULL_HANDLE };
     VkCommandPool command_pool { VK_NULL_HANDLE };
-    VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
     PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr
     };
-    /*
-     * Async CUDA upload path: one command buffer + fence per export slot so the
-     * CPU only ever waits on the submission from a full ring rotation ago, and
-     * one exportable binary semaphore per slot whose SYNC_FD becomes the frame's
-     * explicit acquire fence for the display transport.
-     */
+    // The CPU converter reuses one mapped buffer, so it also reuses one
+    // submission. CUDA can order successive writes on the GPU and records
+    // a separate submission per export slot.
+    struct Upload
+    {
+        VkCommandBuffer command { VK_NULL_HANDLE };
+        VkFence fence { VK_NULL_HANDLE };
+        VkSemaphore acquire { VK_NULL_HANDLE };
+        bool pending { false };
+
+        bool wait(VkDevice device);
+    };
+    std::array<Upload, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> uploads {};
     bool async_cuda_capable { false };
-    std::array<VkCommandBuffer, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_command_buffers {};
-    std::array<VkFence, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fences {};
-    std::array<VkSemaphore, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_acquire_semaphores {};
-    std::array<bool, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fence_in_flight {};
 #ifdef WP_VIDEO_HAS_CUDA
     VividVideoCudaSyncInterop cuda_sync;
     VividVideoCudaExternalBuffer cuda_rgba_buffer;
 #endif
 
-    // Allocated only for software decoding. The synchronous copy completes
-    // before the next conversion can write to the same mapping.
+    // Allocated only for software decoding, shared across export slots.
     VkBuffer staging_buffer { VK_NULL_HANDLE };
     VkDeviceMemory staging_memory { VK_NULL_HANDLE };
     void* staging_mapped { nullptr };
@@ -273,14 +274,12 @@ struct VividVideoVulkanBackend
     bool cuda_stream_signal_kernel_done(CUstream stream);
 #endif
 
-    /*
-     * On the async path *out_acquire_fd receives a SYNC_FD that signals when
-     * the copy into the export slot completes; on the synchronous fallback it
-     * stays -1 (the worker publishes a pre-signaled fence as before).
-     */
-    bool submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acquire_fd);
+    // Success transfers ownership of the acquire SYNC_FD to the caller.
+    // Synchronous uploads leave it at -1 for the worker's signaled fence.
+    bool submit_upload(Upload& upload, bool from_cuda, int& acquire_fd);
+    bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
     bool submit_software_frame(wallpaper::video::FrameFormat& format,
-                               GstBuffer* buffer, VideoFillMode mode);
+                               GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);
 
     std::optional<VividVideoVulkanImportedImage>
     import_video_frame(const wallpaper::video::FrameFormat& format, GstBuffer* buffer);

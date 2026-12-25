@@ -429,23 +429,15 @@ VividVideoVulkanBackend::reset()
 #endif
     downsample_probe_format = VK_FORMAT_UNDEFINED;
     downsample_format_supported = false;
-    for (auto& fence : slot_fences) {
-        if (fence != VK_NULL_HANDLE && device != VK_NULL_HANDLE)
-            vkDestroyFence(device, fence, nullptr);
-        fence = VK_NULL_HANDLE;
+    for (auto& upload : uploads) {
+        if (upload.fence) vkDestroyFence(device, upload.fence, nullptr);
+        if (upload.acquire) vkDestroySemaphore(device, upload.acquire, nullptr);
+        upload = {};
     }
-    for (auto& semaphore : slot_acquire_semaphores) {
-        if (semaphore != VK_NULL_HANDLE && device != VK_NULL_HANDLE)
-            vkDestroySemaphore(device, semaphore, nullptr);
-        semaphore = VK_NULL_HANDLE;
-    }
-    slot_command_buffers = {};
-    slot_fence_in_flight = {};
     async_cuda_capable = false;
     if (command_pool != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
         vkDestroyCommandPool(device, command_pool, nullptr);
         command_pool = VK_NULL_HANDLE;
-        command_buffer = VK_NULL_HANDLE;
     }
     if (device != VK_NULL_HANDLE) {
         vkDestroyDevice(device, nullptr);
@@ -487,12 +479,8 @@ namespace
 {
 
 #ifdef WP_VIDEO_HAS_CUDA
-/*
- * The async CUDA upload needs three capabilities on top of the export ring:
- * timeline semaphores, OPAQUE_FD export of those timelines into CUDA, and
- * SYNC_FD export of a binary semaphore as the per-frame acquire fence. Probe
- * them up front; a device missing any of them keeps the synchronous path.
- */
+// The display only needs a binary SYNC_FD. CUDA additionally needs
+// exportable timelines for ordering reads and writes to its shared buffer.
 bool
 query_async_cuda_capability(VividVideoVulkanBackend& backend)
 {
@@ -534,30 +522,7 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend)
     vkGetPhysicalDeviceExternalSemaphoreProperties(backend.transfer.gpu,
                                                    &timeline_info,
                                                    &timeline_props);
-    if ((timeline_props.externalSemaphoreFeatures &
-         VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) == 0)
-        return false;
-
-    VkPhysicalDeviceExternalSemaphoreInfo binary_info {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
-        .pNext = nullptr,
-        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-    };
-    VkExternalSemaphoreProperties binary_props {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
-        .pNext = nullptr,
-        .exportFromImportedHandleTypes = 0,
-        .compatibleHandleTypes = 0,
-        .externalSemaphoreFeatures = 0,
-    };
-    vkGetPhysicalDeviceExternalSemaphoreProperties(backend.transfer.gpu,
-                                                   &binary_info,
-                                                   &binary_props);
-    if ((binary_props.externalSemaphoreFeatures &
-         VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) == 0)
-        return false;
-
-    return true;
+    return timeline_props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
 }
 #endif
 
@@ -614,13 +579,9 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
                   backend.transfer.name.c_str());
         return false;
     }
-    if (backend.async_cuda_capable) {
-        backend.get_semaphore_fd =
-            reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
-                vkGetDeviceProcAddr(backend.device, "vkGetSemaphoreFdKHR"));
-        if (!backend.get_semaphore_fd)
-            backend.async_cuda_capable = false;
-    }
+    if (backend.transfer.sync_fd)
+        backend.get_semaphore_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
+            vkGetDeviceProcAddr(backend.device, "vkGetSemaphoreFdKHR"));
 
     VkCommandPoolCreateInfo pool_info {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -635,68 +596,41 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         return false;
     }
 
-    VkCommandBufferAllocateInfo command_info {
+    const uint32_t count = backend.async_cuda_capable ? VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT : 1;
+    std::array<VkCommandBuffer, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> commands {};
+    const VkCommandBufferAllocateInfo command_info {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .pNext = nullptr,
         .commandPool = backend.command_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
+        .commandBufferCount = count,
     };
-    result = vkAllocateCommandBuffers(backend.device, &command_info, &backend.command_buffer);
+    result = vkAllocateCommandBuffers(backend.device, &command_info, commands.data());
     if (result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to allocate Vulkan command buffer result=%s",
+        g_warning("VividVideoProducer: failed to allocate Vulkan command buffers result=%s",
                   vk_result_name(result));
         return false;
     }
 
-    if (backend.async_cuda_capable) {
-        VkCommandBufferAllocateInfo slot_command_info {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .pNext = nullptr,
-            .commandPool = backend.command_pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT,
-        };
-        result = vkAllocateCommandBuffers(backend.device,
-                                          &slot_command_info,
-                                          backend.slot_command_buffers.data());
-        if (result != VK_SUCCESS)
-            backend.async_cuda_capable = false;
+    const VkFenceCreateInfo fence_info { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const VkExportSemaphoreCreateInfo export_info {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    const VkSemaphoreCreateInfo semaphore_info {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &export_info,
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& upload = backend.uploads[i];
+        upload.command = commands[i];
+        if (backend.get_semaphore_fd &&
+            (vkCreateFence(backend.device, &fence_info, nullptr, &upload.fence) != VK_SUCCESS ||
+             vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &upload.acquire) != VK_SUCCESS))
+            backend.get_semaphore_fd = nullptr;
     }
-    if (backend.async_cuda_capable) {
-        for (uint32_t i = 0; i < VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT; i++) {
-            VkFenceCreateInfo fence_info {
-                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-                .pNext = nullptr,
-                .flags = 0,
-            };
-            VkExportSemaphoreCreateInfo export_semaphore {
-                .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-                .pNext = nullptr,
-                .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-            };
-            VkSemaphoreCreateInfo semaphore_info {
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-                .pNext = &export_semaphore,
-                .flags = 0,
-            };
-            if (vkCreateFence(backend.device, &fence_info, nullptr, &backend.slot_fences[i]) !=
-                    VK_SUCCESS ||
-                vkCreateSemaphore(backend.device,
-                                  &semaphore_info,
-                                  nullptr,
-                                  &backend.slot_acquire_semaphores[i]) != VK_SUCCESS) {
-                backend.async_cuda_capable = false;
-                break;
-            }
-            backend.slot_fence_in_flight[i] = false;
-        }
-    }
-    if (!backend.async_cuda_capable) {
-        g_message("VividVideoProducer: async CUDA submit path unavailable on gpu=%s; "
-                  "keeping synchronous uploads",
+    if (!backend.get_semaphore_fd)
+        g_message("VividVideoProducer: SYNC_FD export unavailable on gpu=%s, using synchronous uploads",
                   backend.transfer.name.c_str());
-    }
 
     return true;
 }
@@ -980,12 +914,12 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
         return !transfer.exports.empty();
     if (!transfer.probe(instance, "VividVideoProducer", gpu_device))
         return false;
+    if (transfer.sync_fd)
+        transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 #ifdef WP_VIDEO_HAS_CUDA
     async_cuda_capable = query_async_cuda_capability(*this);
-    if (async_cuda_capable) {
+    if (async_cuda_capable)
         transfer.extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-        transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
-    }
 #endif
     return true;
 }
@@ -1425,14 +1359,6 @@ video_backend_invalidate_cuda_sync(VividVideoVulkanBackend& backend)
 {
     if (backend.graphics_queue != VK_NULL_HANDLE)
         (void)vkQueueWaitIdle(backend.graphics_queue);
-    if (backend.device != VK_NULL_HANDLE) {
-        for (uint32_t i = 0; i < VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT; i++) {
-            if (backend.slot_fence_in_flight[i] &&
-                backend.slot_fences[i] != VK_NULL_HANDLE)
-                (void)vkResetFences(backend.device, 1, &backend.slot_fences[i]);
-            backend.slot_fence_in_flight[i] = false;
-        }
-    }
     backend.cuda_sync.reset();
     g_warning("VividVideoProducer: CUDA/Vulkan async sync failed; "
               "reverting to synchronous uploads");
@@ -1476,7 +1402,7 @@ VividVideoVulkanBackend::cuda_stream_signal_kernel_done(CUstream stream)
 
 bool
 VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& format,
-                                               GstBuffer* buffer, VideoFillMode mode)
+                                               GstBuffer* buffer, VideoFillMode mode, int& acquire_fd)
 {
     using FrameFormat = wallpaper::video::FrameFormat;
     const auto& target = in_progress_image();
@@ -1518,56 +1444,117 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
         static_cast<int>(target.width), static_cast<int>(target.height),
         rect(regions.src0, regions.src1), rect(regions.dst0, regions.dst1)
     };
-    return staging_mapped && format.convert(buffer, staging_mapped, output) &&
-           submit_rgba_buffer(staging_buffer, nullptr);
+    // Keep a single staging allocation even at 4K. The previous copy
+    // normally finishes during decode, well before the next write.
+    return uploads.front().wait(device) && staging_mapped &&
+           format.convert(buffer, staging_mapped, output) &&
+           submit_rgba_buffer(staging_buffer, acquire_fd);
 }
 
 bool
-VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acquire_fd)
+VividVideoVulkanBackend::Upload::wait(VkDevice device)
 {
-    auto& backend = *this;
-    if (out_acquire_fd)
-        *out_acquire_fd = -1;
-    if (backend.device == VK_NULL_HANDLE || backend.command_buffer == VK_NULL_HANDLE ||
-        !rgba_buffer)
+    if (!pending)
+        return true;
+    const VkResult result = vkWaitForFences(device, 1, &fence, VK_TRUE, GST_SECOND);
+    if (result != VK_SUCCESS) {
+        g_warning("VividVideoProducer: upload fence wait failed result=%s", vk_result_name(result));
         return false;
-
-    VividVideoVulkanExportImage& target = backend.in_progress_image();
-    if (!target)
+    }
+    if (vkResetFences(device, 1, &fence) != VK_SUCCESS)
         return false;
+    pending = false;
+    return true;
+}
 
-    VkCommandBuffer command_buffer = backend.command_buffer;
+bool
+VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acquire_fd)
+{
+    acquire_fd = -1;
+    VkSemaphore signals[] = { upload.acquire, VK_NULL_HANDLE };
+    VkSubmitInfo submit {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &upload.command,
+        .signalSemaphoreCount = get_semaphore_fd && !from_cuda ? 1u : 0u,
+        .pSignalSemaphores = signals,
+    };
+
 #ifdef WP_VIDEO_HAS_CUDA
-    /*
-     * Async path: the CUDA kernel result is consumed through the kernel_done
-     * timeline wait, the copy completion is published through copy_done (for
-     * the CUDA stream) and the slot's acquire semaphore (for the consumer),
-     * and the only CPU wait left is on the fence of the submission from one
-     * full ring rotation ago before its command buffer is re-recorded.
-     */
-    const bool async_path = rgba_buffer != staging_buffer && backend.cuda_sync.valid &&
-        backend.cuda_sync.kernel_value > backend.cuda_sync.copy_value;
-    const uint32_t slot = backend.in_progress_index;
-    if (async_path)
-        command_buffer = backend.slot_command_buffers[slot];
-
-    if (async_path && backend.slot_fence_in_flight[slot]) {
-        VkResult wait_result = vkWaitForFences(backend.device,
-                                               1,
-                                               &backend.slot_fences[slot],
-                                               VK_TRUE,
-                                               1000ull * 1000ull * 1000ull);
-        if (wait_result != VK_SUCCESS) {
-            g_warning("VividVideoProducer: slot fence wait failed slot=%u result=%s",
-                      slot,
-                      vk_result_name(wait_result));
-            video_backend_invalidate_cuda_sync(backend);
-            return false;
-        }
-        (void)vkResetFences(backend.device, 1, &backend.slot_fences[slot]);
-        backend.slot_fence_in_flight[slot] = false;
+    // The CUDA stream must not overwrite the buffer until Vulkan finishes
+    // reading it. A SYNC_FD alone orders only the display's read.
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const uint64_t signal_values[] = { 0, cuda_sync.copy_value + 1 };
+    const VkTimelineSemaphoreSubmitInfo timeline {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &cuda_sync.kernel_value,
+        .signalSemaphoreValueCount = 2,
+        .pSignalSemaphoreValues = signal_values,
+    };
+    if (from_cuda && cuda_sync.valid) {
+        signals[1] = cuda_sync.copy_done;
+        submit.pNext = &timeline;
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &cuda_sync.kernel_done;
+        submit.pWaitDstStageMask = &wait_stage;
+        submit.signalSemaphoreCount = 2;
     }
 #endif
+
+    const bool async = submit.signalSemaphoreCount != 0;
+    VkResult result = vkQueueSubmit(graphics_queue, 1, &submit, async ? upload.fence : VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) {
+        g_warning("VividVideoProducer: upload submit failed result=%s", vk_result_name(result));
+#ifdef WP_VIDEO_HAS_CUDA
+        if (from_cuda && cuda_sync.valid)
+            video_backend_invalidate_cuda_sync(*this);
+#endif
+        return false;
+    }
+    if (!async)
+        return vkQueueWaitIdle(graphics_queue) == VK_SUCCESS;
+
+    upload.pending = true;
+#ifdef WP_VIDEO_HAS_CUDA
+    if (from_cuda)
+        ++cuda_sync.copy_value;
+#endif
+    // Export consumes the binary semaphore signal. Its fence protects
+    // command-buffer reuse independently of the consumer's release gate.
+    const VkSemaphoreGetFdInfoKHR info {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        .semaphore = upload.acquire,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    result = get_semaphore_fd(device, &info, &acquire_fd);
+    if (result == VK_SUCCESS && acquire_fd >= 0)
+        return true;
+
+    // An unsuccessful export can leave a signaled semaphore behind.
+    // Finish this frame and never signal that semaphore again.
+    g_warning("VividVideoProducer: SYNC_FD export failed result=%s, using synchronous uploads",
+              vk_result_name(result));
+    acquire_fd = -1;
+    get_semaphore_fd = nullptr;
+    if (vkQueueWaitIdle(graphics_queue) != VK_SUCCESS)
+        return false;
+#ifdef WP_VIDEO_HAS_CUDA
+    cuda_sync.reset();
+#endif
+    return true;
+}
+
+bool
+VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd)
+{
+    auto& backend = *this;
+    auto& target = in_progress_image();
+    const bool from_cuda = rgba_buffer != staging_buffer;
+    auto& upload = uploads[from_cuda && async_cuda_capable ? in_progress_index : 0];
+    const VkCommandBuffer command_buffer = upload.command;
+    if (!command_buffer || !rgba_buffer || !target || (from_cuda && !upload.wait(device)))
+        return false;
 
     VkResult result = vkResetCommandBuffer(command_buffer, 0);
     if (result != VK_SUCCESS)
@@ -1701,99 +1688,8 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
     if (result != VK_SUCCESS)
         return false;
 
-#ifdef WP_VIDEO_HAS_CUDA
-    if (async_path) {
-        const uint64_t kernel_wait_value = backend.cuda_sync.kernel_value;
-        const uint64_t copy_signal_value = backend.cuda_sync.copy_value + 1;
-        const std::array<VkSemaphore, 1> wait_semaphores { backend.cuda_sync.kernel_done };
-        const std::array<uint64_t, 1> wait_values { kernel_wait_value };
-        const std::array<VkPipelineStageFlags, 1> wait_stages {
-            VK_PIPELINE_STAGE_TRANSFER_BIT
-        };
-        const std::array<VkSemaphore, 2> signal_semaphores {
-            backend.cuda_sync.copy_done,
-            backend.slot_acquire_semaphores[slot],
-        };
-        /* Binary semaphore entries ignore their timeline value. */
-        const std::array<uint64_t, 2> signal_values { copy_signal_value, 0 };
-        VkTimelineSemaphoreSubmitInfo timeline_info {
-            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .waitSemaphoreValueCount = static_cast<uint32_t>(wait_values.size()),
-            .pWaitSemaphoreValues = wait_values.data(),
-            .signalSemaphoreValueCount = static_cast<uint32_t>(signal_values.size()),
-            .pSignalSemaphoreValues = signal_values.data(),
-        };
-        VkSubmitInfo submit_info {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .pNext = &timeline_info,
-            .waitSemaphoreCount = static_cast<uint32_t>(wait_semaphores.size()),
-            .pWaitSemaphores = wait_semaphores.data(),
-            .pWaitDstStageMask = wait_stages.data(),
-            .commandBufferCount = 1,
-            .pCommandBuffers = &command_buffer,
-            .signalSemaphoreCount = static_cast<uint32_t>(signal_semaphores.size()),
-            .pSignalSemaphores = signal_semaphores.data(),
-        };
-        result = vkQueueSubmit(backend.graphics_queue,
-                               1,
-                               &submit_info,
-                               backend.slot_fences[slot]);
-        if (result != VK_SUCCESS) {
-            g_warning("VividVideoProducer: async upload submit failed result=%s",
-                      vk_result_name(result));
-            video_backend_invalidate_cuda_sync(backend);
-            return false;
-        }
-        backend.slot_fence_in_flight[slot] = true;
-        backend.cuda_sync.copy_value = copy_signal_value;
-
-        /*
-         * SYNC_FD export of a binary semaphore has copy transference with wait
-         * side effects, so the semaphore is unsignaled again and reusable the
-         * next time this slot rotates around.
-         */
-        VkSemaphoreGetFdInfoKHR acquire_fd_info {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-            .pNext = nullptr,
-            .semaphore = backend.slot_acquire_semaphores[slot],
-            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-        };
-        int acquire_fd = -1;
-        result = backend.get_semaphore_fd(backend.device, &acquire_fd_info, &acquire_fd);
-        if (result != VK_SUCCESS || acquire_fd < 0) {
-            g_warning("VividVideoProducer: acquire SYNC_FD export failed result=%s; "
-                      "waiting for upload on the CPU",
-                      vk_result_name(result));
-            video_backend_invalidate_cuda_sync(backend);
-            acquire_fd = -1;
-        }
-        if (out_acquire_fd)
-            *out_acquire_fd = acquire_fd;
-        else if (acquire_fd >= 0)
-            close(acquire_fd);
-    } else
-#endif
-    {
-        VkSubmitInfo submit_info {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .waitSemaphoreCount = 0,
-            .pWaitSemaphores = nullptr,
-            .pWaitDstStageMask = nullptr,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &command_buffer,
-            .signalSemaphoreCount = 0,
-            .pSignalSemaphores = nullptr,
-        };
-        result = vkQueueSubmit(backend.graphics_queue, 1, &submit_info, VK_NULL_HANDLE);
-        if (result != VK_SUCCESS)
-            return false;
-        result = vkQueueWaitIdle(backend.graphics_queue);
-        if (result != VK_SUCCESS)
-            return false;
-    }
-
+    if (!submit_upload(upload, from_cuda, acquire_fd))
+        return false;
     backend.mark_frame_ready();
     return true;
 }
@@ -1850,7 +1746,8 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                                                    VideoFillMode fill_mode)
 {
     auto& backend = *this;
-    if (backend.device == VK_NULL_HANDLE || backend.command_buffer == VK_NULL_HANDLE ||
+    const VkCommandBuffer command_buffer = uploads.front().command;
+    if (backend.device == VK_NULL_HANDLE || command_buffer == VK_NULL_HANDLE ||
         !source)
         return false;
 
@@ -1880,7 +1777,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         return false;
     const bool linear_filter = source.supports_linear_filter();
 
-    VkResult result = vkResetCommandBuffer(backend.command_buffer, 0);
+    VkResult result = vkResetCommandBuffer(command_buffer, 0);
     if (result != VK_SUCCESS)
         return false;
 
@@ -1890,7 +1787,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr,
     };
-    result = vkBeginCommandBuffer(backend.command_buffer, &begin_info);
+    result = vkBeginCommandBuffer(command_buffer, &begin_info);
     if (result != VK_SUCCESS)
         return false;
 
@@ -1914,7 +1811,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .image = source.image,
         .subresourceRange = color_range,
     };
-    vkCmdPipelineBarrier(backend.command_buffer,
+    vkCmdPipelineBarrier(command_buffer,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_DEPENDENCY_BY_REGION_BIT,
@@ -1943,7 +1840,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .image = target.image,
         .subresourceRange = color_range,
     };
-    vkCmdPipelineBarrier(backend.command_buffer,
+    vkCmdPipelineBarrier(command_buffer,
                          target.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
                                             : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1976,7 +1873,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
             .dstOffset = VkOffset3D { 0, 0, 0 },
             .extent = VkExtent3D { target.width, target.height, 1 },
         };
-        vkCmdCopyImage(backend.command_buffer,
+        vkCmdCopyImage(command_buffer,
                        source.image,
                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        target.image,
@@ -1986,7 +1883,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     } else {
         VkClearColorValue clear_color {};
         clear_color.float32[3] = 1.0f;
-        vkCmdClearColorImage(backend.command_buffer,
+        vkCmdClearColorImage(command_buffer,
                              target.image,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                              &clear_color,
@@ -2049,7 +1946,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                 .image = stage.image,
                 .subresourceRange = color_range,
             };
-            vkCmdPipelineBarrier(backend.command_buffer,
+            vkCmdPipelineBarrier(command_buffer,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0,
@@ -2066,7 +1963,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                 .dstSubresource = color_layer,
                 .dstOffsets = { VkOffset3D { 0, 0, 0 }, stage_end },
             };
-            vkCmdBlitImage(backend.command_buffer,
+            vkCmdBlitImage(command_buffer,
                            blit_source,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            stage.image,
@@ -2087,7 +1984,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                 .image = stage.image,
                 .subresourceRange = color_range,
             };
-            vkCmdPipelineBarrier(backend.command_buffer,
+            vkCmdPipelineBarrier(command_buffer,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0,
@@ -2112,7 +2009,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
             .dstSubresource = color_layer,
             .dstOffsets = { regions.dst0, regions.dst1 },
         };
-        vkCmdBlitImage(backend.command_buffer,
+        vkCmdBlitImage(command_buffer,
                        blit_source,
                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        target.image,
@@ -2134,7 +2031,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .image = target.image,
         .subresourceRange = color_range,
     };
-    vkCmdPipelineBarrier(backend.command_buffer,
+    vkCmdPipelineBarrier(command_buffer,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                          VK_DEPENDENCY_BY_REGION_BIT,
@@ -2145,7 +2042,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                          1,
                          &release);
 
-    result = vkEndCommandBuffer(backend.command_buffer);
+    result = vkEndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS)
         return false;
 
@@ -2156,7 +2053,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         .pWaitSemaphores = nullptr,
         .pWaitDstStageMask = nullptr,
         .commandBufferCount = 1,
-        .pCommandBuffers = &backend.command_buffer,
+        .pCommandBuffers = &command_buffer,
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
