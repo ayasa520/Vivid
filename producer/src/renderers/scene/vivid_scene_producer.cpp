@@ -76,12 +76,10 @@ struct _VividSceneProducer
     std::string user_properties_json;
     std::string media_state_json;
     std::string render_device { "auto" };
-    /*
-     * Member storage on purpose: RenderInitInfo.uuid is a std::span and
-     * SceneWallpaper::initVulkan() posts a copy of the init info to the
-     * renderer thread, so the bytes it points at must outlive this call.
-     */
+    // The render thread receives a copy of RenderInitInfo with non-owning
+    // spans. Keep both IDs alive and stable until that renderer shuts down.
     std::array<guint8, VIVID_GPU_DEVICE_UUID_BYTES> resolved_gpu_uuid {};
+    std::array<guint8, VIVID_GPU_DEVICE_UUID_BYTES> resolved_driver_uuid {};
     VividGpuDevice resolved_gpu {};
     bool resolved_gpu_valid { false };
     std::shared_ptr<wallpaper::WPSceneScriptMediaState> media_state {
@@ -798,23 +796,18 @@ vivid_scene_producer_prepare_buffers_with_request(
 
     if (!self->render_ready) {
         const VividGpuDevice& gpu_device = self->resolved_gpu;
-        memcpy(self->resolved_gpu_uuid.data(),
-               gpu_device.uuid,
-               VIVID_GPU_DEVICE_UUID_BYTES);
         const VividGpuDecoderRoute decoder_route =
             vivid_gpu_decoder_route_for_vendor(gpu_device.vendor_id);
 
         wallpaper::RenderInitInfo info {};
         info.offscreen = true;
         info.export_mode = wallpaper::ExternalFrameExportMode::DMA_BUF;
-        /*
-         * The deviceUUID pins the exact physical device; the submodule's
-         * preference heuristic never runs when a uuid is provided. The decoder
-         * route only steers videotexture decoding inside the scene.
-         */
-        info.uuid = std::span<const std::uint8_t>(self->resolved_gpu_uuid.data(),
-                                                  self->resolved_gpu_uuid.size());
-        info.device_preference = wallpaper::VulkanDevicePreference::Default;
+        // Multiple Vulkan drivers can expose the same physical device. Keep
+        // the scene on the driver that negotiated the DMA-BUF formats.
+        self->resolved_gpu_uuid = std::to_array(gpu_device.uuid);
+        self->resolved_driver_uuid = std::to_array(gpu_device.driver_uuid);
+        info.uuid = self->resolved_gpu_uuid;
+        info.driver_uuid = self->resolved_driver_uuid;
         info.video_texture_decoder_route =
             decoder_route == VIVID_GPU_DECODER_ROUTE_NVIDIA
                 ? wallpaper::VideoTextureDecoderRoute::Nvidia
