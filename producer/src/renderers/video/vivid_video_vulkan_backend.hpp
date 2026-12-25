@@ -216,10 +216,7 @@ struct VividVideoVulkanBackend
     VkFormat target_format { VK_FORMAT_R8G8B8A8_UNORM };
     guint32 target_fourcc { DRM_FORMAT_ABGR8888 };
     uint64_t target_modifier { DRM_FORMAT_MOD_LINEAR };
-    uint32_t presented_index { 0 };
-    uint32_t ready_index { 1 };
-    uint32_t in_progress_index { 2 };
-    bool dirty { false };
+    uint32_t in_progress_index { VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT - 1 };
     /*
      * Minification chain for imported VA frames. A linear blit only reaches two
      * source texels per output pixel, so a downscale beyond 2x is split into
@@ -255,7 +252,6 @@ struct VividVideoVulkanBackend
     VividVideoVulkanExportImage& in_progress_image();
     guint32 in_progress_buffer_index() const { return in_progress_index; }
     void mark_frame_ready();
-    VividVideoVulkanExportImage* eat_frame();
 
     const auto& export_images() const { return images; }
     guint32 drm_fourcc() const { return target_fourcc; }

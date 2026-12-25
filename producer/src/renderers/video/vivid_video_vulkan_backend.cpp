@@ -464,10 +464,7 @@ VividVideoVulkanBackend::reset()
     target_format = VK_FORMAT_R8G8B8A8_UNORM;
     target_fourcc = DRM_FORMAT_ABGR8888;
     target_modifier = DRM_FORMAT_MOD_LINEAR;
-    presented_index = 0;
-    ready_index = 1;
-    in_progress_index = 2;
-    dirty = false;
+    in_progress_index = VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT - 1;
 }
 
 VividVideoVulkanExportImage&
@@ -479,18 +476,11 @@ VividVideoVulkanBackend::in_progress_image()
 void
 VividVideoVulkanBackend::mark_frame_ready()
 {
-    std::swap(in_progress_index, ready_index);
-    dirty = true;
-}
-
-VividVideoVulkanExportImage*
-VividVideoVulkanBackend::eat_frame()
-{
-    if (!dirty)
-        return nullptr;
-    std::swap(presented_index, ready_index);
-    dirty = false;
-    return &images[presented_index];
+    // The producer publishes each successful upload immediately. A failed
+    // upload leaves the slot unchanged so the retry uses the same release gate.
+    in_progress_image().initialized = true;
+    in_progress_index = in_progress_index ? in_progress_index - 1
+                                          : VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT - 1;
 }
 
 namespace
@@ -937,10 +927,7 @@ create_export_images(VividVideoVulkanBackend& backend,
         backend.images[i] = std::move(image.value());
     }
 
-    backend.presented_index = 0;
-    backend.ready_index = 1;
-    backend.in_progress_index = 2;
-    backend.dirty = false;
+    backend.in_progress_index = VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT - 1;
     return true;
 }
 
@@ -1807,7 +1794,6 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
             return false;
     }
 
-    target.initialized = true;
     backend.mark_frame_ready();
     return true;
 }
@@ -2181,7 +2167,6 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     if (result != VK_SUCCESS)
         return false;
 
-    target.initialized = true;
     backend.mark_frame_ready();
     return true;
 }

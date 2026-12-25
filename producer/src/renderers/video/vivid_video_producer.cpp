@@ -14,7 +14,6 @@
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1063,8 +1062,6 @@ struct _VividVideoProducer
 #ifdef WP_VIDEO_HAS_CUDA
     video::CudaKernel cuda_kernel { kYuv420ToRgbaScaleCudaPtx, "VividYuv420ToRgbaScale" };
 #endif
-    /* Acquire SYNC_FD of the most recent async upload, owned until published. */
-    gint pending_acquire_fd { -1 };
 
     guint32 width { 0 };
     guint32 height { 0 };
@@ -1122,10 +1119,6 @@ reset_vulkan(VividVideoProducer* self)
 #ifdef WP_VIDEO_HAS_CUDA
     self->cuda_kernel.reset();
 #endif
-    if (self->pending_acquire_fd >= 0) {
-        close(self->pending_acquire_fd);
-        self->pending_acquire_fd = -1;
-    }
     self->vulkan.reset();
     self->export_request = {};
     self->vulkan_ready = false;
@@ -1552,7 +1545,7 @@ ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
 #endif
 
 bool
-upload_sample(VividVideoProducer* self, GstSample* sample)
+upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
 {
     if (!self || !sample || !self->vulkan_ready)
         return false;
@@ -1732,14 +1725,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return false;
     }
 
-    int acquire_fd = -1;
     if (!self->vulkan.submit_rgba_buffer(self->vulkan.cuda_rgba_buffer.buffer, &acquire_fd)) {
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }
-    if (self->pending_acquire_fd >= 0)
-        close(self->pending_acquire_fd);
-    self->pending_acquire_fd = acquire_fd;
 
     self->uploaded_samples++;
     if (!self->logged_first_upload) {
@@ -2229,26 +2218,16 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
         return FALSE;
     }
 
-    const bool uploaded = upload_sample(self, latest_sample);
+    int acquire_fd = -1;
+    const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
     gst_sample_unref(latest_sample);
     if (!uploaded) {
         retry_first_frame(self);
         return FALSE;
     }
 
-    VividVideoVulkanExportImage* frame = self->vulkan.eat_frame();
-    if (!frame)
-        return FALSE;
-
-    self->frame_route.write_ready_frame(frame->index,
-                                        static_cast<gint32>(frame->index),
-                                        *out_frame);
-    /*
-     * Async CUDA uploads publish a real acquire fence; the synchronous paths
-     * leave -1 and the worker substitutes a pre-signaled fence as before.
-     */
-    out_frame->acquire_sync_fd = self->pending_acquire_fd;
-    self->pending_acquire_fd = -1;
+    self->frame_route.write_ready_frame(upload_slot, static_cast<gint32>(upload_slot), *out_frame);
+    out_frame->acquire_sync_fd = acquire_fd;
     return TRUE;
 }
 
