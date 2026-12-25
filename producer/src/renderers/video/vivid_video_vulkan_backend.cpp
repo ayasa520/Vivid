@@ -83,6 +83,8 @@ namespace
 {
 
 using vivid::vulkan::fourcc_to_vk_format;
+using vivid::vulkan::kColorLayer;
+using vivid::vulkan::kColorRange;
 
 const char*
 vk_result_name(VkResult result)
@@ -1429,6 +1431,9 @@ bool
 VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acquire_fd)
 {
     acquire_fd = -1;
+    if (vkEndCommandBuffer(upload.command) != VK_SUCCESS)
+        return false;
+
     VkSemaphore signals[] = { upload.acquire, VK_NULL_HANDLE };
     VkSubmitInfo submit {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1506,7 +1511,6 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
 bool
 VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd)
 {
-    auto& backend = *this;
     auto& target = in_progress_image();
     const bool from_cuda = rgba_buffer != staging_buffer;
     auto& upload = uploads[from_cuda && async_cuda_capable ? in_progress_index : 0];
@@ -1514,141 +1518,43 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_f
     if (!command_buffer || !rgba_buffer || !target || (from_cuda && !upload.wait(device)))
         return false;
 
-    VkResult result = vkResetCommandBuffer(command_buffer, 0);
-    if (result != VK_SUCCESS)
+    if (vivid::vulkan::begin_transfer(command_buffer) != VK_SUCCESS)
         return false;
 
-    VkCommandBufferBeginInfo begin_info {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = nullptr,
+    const vivid::vulkan::ExportTransfer output {
+        target.image, transfer.queue_family, target.initialized
     };
-    result = vkBeginCommandBuffer(command_buffer, &begin_info);
-    if (result != VK_SUCCESS)
-        return false;
-
-    const VkImageSubresourceRange color_range {
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = 1,
+    const auto acquire = output.acquire();
+    // Queue submission makes coherent host writes visible. CUDA writes
+    // need a buffer dependency alongside the slot ownership transfer.
+    const VkBufferMemoryBarrier cuda_to_transfer {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = rgba_buffer,
+        .size = VK_WHOLE_SIZE,
     };
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                         from_cuda ? 1u : 0u, &cuda_to_transfer, 1, &acquire);
 
-    /*
-     * Ownership mirrors scene's final export model without sharing scene code:
-     * each frame acquires the in-progress image from EXTERNAL if it has ever
-     * been published, writes it on this Vulkan queue, and releases it back to
-     * EXTERNAL before FRAME_READY exposes the buffer index to the renderer.
-     */
-    VkImageMemoryBarrier acquire {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = target.initialized
-            ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT)
-            : static_cast<VkAccessFlags>(0),
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout = target.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = target.initialized
-            ? VK_QUEUE_FAMILY_EXTERNAL
-            : VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = target.initialized
-            ? backend.transfer.queue_family
-            : VK_QUEUE_FAMILY_IGNORED,
-        .image = target.image,
-        .subresourceRange = color_range,
+    const VkBufferImageCopy copy {
+        .imageSubresource = kColorLayer,
+        .imageExtent = { target.width, target.height, 1 },
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         target.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-                                            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &acquire);
+    vkCmdCopyBufferToImage(command_buffer, rgba_buffer, target.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
-    // Coherent host writes are visible at queue submission. CUDA writes
-    // arrive through external memory and require an explicit dependency.
-    if (rgba_buffer != staging_buffer) {
-        VkBufferMemoryBarrier cuda_to_transfer {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = rgba_buffer,
-            .offset = 0,
-            .size = VK_WHOLE_SIZE,
-        };
-        vkCmdPipelineBarrier(command_buffer,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_DEPENDENCY_BY_REGION_BIT,
-                             0,
-                             nullptr,
-                             1,
-                             &cuda_to_transfer,
-                             0,
-                             nullptr);
-    }
-
-    VkBufferImageCopy copy {
-        .bufferOffset = 0,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource =
-            VkImageSubresourceLayers {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel = 0,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        .imageOffset = VkOffset3D { 0, 0, 0 },
-        .imageExtent = VkExtent3D { target.width, target.height, 1 },
-    };
-    vkCmdCopyBufferToImage(command_buffer,
-                           rgba_buffer,
-                           target.image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1,
-                           &copy);
-
-    VkImageMemoryBarrier release {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = backend.transfer.queue_family,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-        .image = target.image,
-        .subresourceRange = color_range,
-    };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &release);
-
-    result = vkEndCommandBuffer(command_buffer);
-    if (result != VK_SUCCESS)
-        return false;
+    const auto release = output.release();
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &release);
 
     if (!submit_upload(upload, from_cuda, acquire_fd))
         return false;
-    backend.mark_frame_ready();
+    mark_frame_ready();
     return true;
 }
 
@@ -1704,14 +1610,13 @@ bool
 VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& source,
                                                 VideoFillMode fill_mode, int& acquire_fd)
 {
-    auto& backend = *this;
     auto& upload = uploads.front();
     const VkCommandBuffer command_buffer = upload.command;
     if (!command_buffer || !source || !upload.wait(device))
         return false;
     pending_import.reset();
 
-    VividVideoVulkanExportImage& target = backend.in_progress_image();
+    VividVideoVulkanExportImage& target = in_progress_image();
     if (!target)
         return false;
 
@@ -1728,51 +1633,17 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
         return false;
     const bool linear_filter = source.supports_linear_filter();
 
-    VkResult result = vkResetCommandBuffer(command_buffer, 0);
-    if (result != VK_SUCCESS)
+    if (vivid::vulkan::begin_transfer(command_buffer) != VK_SUCCESS)
         return false;
 
-    VkCommandBufferBeginInfo begin_info {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = nullptr,
+    const vivid::vulkan::ExportTransfer output {
+        target.image, transfer.queue_family, target.initialized
     };
-    result = vkBeginCommandBuffer(command_buffer, &begin_info);
-    if (result != VK_SUCCESS)
-        return false;
-
-    const VkImageSubresourceRange color_range {
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = 1,
-    };
-
     const wallpaper::video::DmaBufTransfer input {
         source.image, transfer.queue_family,
         transfer.foreign_queue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
     };
-    VkImageMemoryBarrier acquire {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = target.initialized
-            ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT)
-            : static_cast<VkAccessFlags>(0),
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout = target.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = target.initialized
-            ? VK_QUEUE_FAMILY_EXTERNAL
-            : VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = target.initialized
-            ? backend.transfer.queue_family
-            : VK_QUEUE_FAMILY_IGNORED,
-        .image = target.image,
-        .subresourceRange = color_range,
-    };
-    const VkImageMemoryBarrier acquisitions[] = { input.acquire(), acquire };
+    const VkImageMemoryBarrier acquisitions[] = { input.acquire(), output.acquire() };
     vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 2, acquisitions);
@@ -1783,7 +1654,7 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
         VkClearColorValue black {};
         black.float32[3] = 1.0f;
         vkCmdClearColorImage(command_buffer, target.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color_range);
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &kColorRange);
         const VkImageMemoryBarrier cleared {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1793,25 +1664,19 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = target.image,
-            .subresourceRange = color_range,
+            .subresourceRange = kColorRange,
         };
         vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                              0, nullptr, 0, nullptr, 1, &cleared);
     }
 
-    const VkImageSubresourceLayers color_layer {
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .mipLevel = 0,
-        .baseArrayLayer = 0,
-        .layerCount = 1,
-    };
     if (direct_copy) {
-        backend.last_downsample_steps = 0;
+        last_downsample_steps = 0;
         const VkImageCopy copy {
-            .srcSubresource = color_layer,
+            .srcSubresource = kColorLayer,
             .srcOffset = regions.src0,
-            .dstSubresource = color_layer,
+            .dstSubresource = kColorLayer,
             .dstOffset = regions.dst0,
             .extent = { regions.draw_width, regions.draw_height, 1 },
         };
@@ -1820,7 +1685,7 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
     } else {
         std::span<const DownsampleImage> stages;
         if (linear_filter)
-            stages = downsample_stages(backend, source.format, region_width, region_height,
+            stages = downsample_stages(*this, source.format, region_width, region_height,
                                        regions.draw_width, regions.draw_height);
         last_downsample_steps = static_cast<uint32_t>(stages.size());
 
@@ -1845,7 +1710,7 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = stage.image,
-                .subresourceRange = color_range,
+                .subresourceRange = kColorRange,
             };
             vkCmdPipelineBarrier(command_buffer,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1859,9 +1724,9 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
                                  &to_write);
 
             VkImageBlit step {
-                .srcSubresource = color_layer,
+                .srcSubresource = kColorLayer,
                 .srcOffsets = { blit_src0, blit_src1 },
-                .dstSubresource = color_layer,
+                .dstSubresource = kColorLayer,
                 .dstOffsets = { VkOffset3D { 0, 0, 0 }, stage_end },
             };
             vkCmdBlitImage(command_buffer,
@@ -1883,7 +1748,7 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = stage.image,
-                .subresourceRange = color_range,
+                .subresourceRange = kColorRange,
             };
             vkCmdPipelineBarrier(command_buffer,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1905,9 +1770,9 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
             ? VK_FILTER_LINEAR
             : VK_FILTER_NEAREST;
         VkImageBlit blit {
-            .srcSubresource = color_layer,
+            .srcSubresource = kColorLayer,
             .srcOffsets = { blit_src0, blit_src1 },
-            .dstSubresource = color_layer,
+            .dstSubresource = kColorLayer,
             .dstOffsets = { regions.dst0, regions.dst1 },
         };
         vkCmdBlitImage(command_buffer,
@@ -1920,31 +1785,15 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
                        blit_filter);
     }
 
-    VkImageMemoryBarrier release {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = backend.transfer.queue_family,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-        .image = target.image,
-        .subresourceRange = color_range,
-    };
-    const VkImageMemoryBarrier releases[] = { input.release(), release };
+    const VkImageMemoryBarrier releases[] = { input.release(), output.release() };
     vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
                          0, nullptr, 0, nullptr, 2, releases);
-
-    result = vkEndCommandBuffer(command_buffer);
-    if (result != VK_SUCCESS)
-        return false;
 
     if (!submit_upload(upload, false, acquire_fd))
         return false;
     if (upload.pending)
         pending_import = std::move(source);
-    backend.mark_frame_ready();
+    mark_frame_ready();
     return true;
 }

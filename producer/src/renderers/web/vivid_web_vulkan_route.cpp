@@ -589,100 +589,32 @@ VividWebVulkanRoute::blit_image(const VividWebVulkanImage& source,
                                       !(target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)))
         return false;
 
-    VkResult result = vkResetCommandBuffer(command_buffer, 0);
-    if (result != VK_SUCCESS) {
-        g_warning("VividWebProducer: Vulkan command buffer reset failed result=%s",
-                  vk_result_name(result));
-        return false;
-    }
-
-    VkCommandBufferBeginInfo begin_info {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = nullptr,
-    };
-    result = vkBeginCommandBuffer(command_buffer, &begin_info);
+    VkResult result = vivid::vulkan::begin_transfer(command_buffer);
     if (result != VK_SUCCESS) {
         g_warning("VividWebProducer: Vulkan command buffer begin failed result=%s",
                   vk_result_name(result));
         return false;
     }
 
-    const VkImageSubresourceRange color_range {
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = 1,
+    const vivid::vulkan::ExportTransfer output {
+        target.image, transfer.queue_family, target.initialized
     };
-
-    VkImageMemoryBarrier source_to_transfer {
+    // CEF has already rendered into the DMA-BUF outside this device. Its
+    // fresh Vulkan wrapper must preserve those pixels when taking ownership.
+    const VkImageMemoryBarrier source_acquire {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        /*
-         * The source image is a fresh Vulkan wrapper around a DMA-BUF that CEF
-         * has already rendered into outside this VkDevice. Treating it as
-         * UNDEFINED lets the driver discard those external contents during the
-         * layout transition, which can produce a perfectly successful black
-         * blit. Acquire ownership from EXTERNAL and preserve the external
-         * GENERAL layout so the browser pixels survive into TRANSFER_SRC.
-         */
         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
         .dstQueueFamilyIndex = transfer.queue_family,
         .image = source.image,
-        .subresourceRange = color_range,
+        .subresourceRange = vivid::vulkan::kColorRange,
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &source_to_transfer);
-
-    /*
-     * Ring slots are read by the display consumer between writes; ownership
-     * mirrors the video backend: acquire from EXTERNAL once the slot has been
-     * published before, write, then release back to EXTERNAL before the
-     * FRAME_READY index leaves the backend.
-     */
-    VkImageMemoryBarrier acquire {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = target.initialized
-            ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT)
-            : static_cast<VkAccessFlags>(0),
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout = target.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = target.initialized
-            ? VK_QUEUE_FAMILY_EXTERNAL
-            : VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = target.initialized
-            ? transfer.queue_family
-            : VK_QUEUE_FAMILY_IGNORED,
-        .image = target.image,
-        .subresourceRange = color_range,
-    };
-    vkCmdPipelineBarrier(command_buffer,
-                         target.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-                                            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &acquire);
+    const VkImageMemoryBarrier acquisitions[] = { source_acquire, output.acquire() };
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, acquisitions);
 
     if (can_copy_without_scaling) {
         /*
@@ -693,21 +625,9 @@ VividWebVulkanRoute::blit_image(const VividWebVulkanImage& source,
          * accept the command stream but leave an all-zero target.
          */
         VkImageCopy copy {
-            .srcSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
+            .srcSubresource = vivid::vulkan::kColorLayer,
             .srcOffset = VkOffset3D { src_x, src_y, 0 },
-            .dstSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
+            .dstSubresource = vivid::vulkan::kColorLayer,
             .dstOffset = VkOffset3D { 0, 0, 0 },
             .extent = VkExtent3D { target.width, target.height, 1 },
         };
@@ -720,26 +640,14 @@ VividWebVulkanRoute::blit_image(const VividWebVulkanImage& source,
                        &copy);
     } else {
         VkImageBlit blit {
-            .srcSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
+            .srcSubresource = vivid::vulkan::kColorLayer,
             .srcOffsets = {
                 VkOffset3D { src_x, src_y, 0 },
                 VkOffset3D { src_x + static_cast<int32_t>(src_width),
                              src_y + static_cast<int32_t>(src_height),
                              1 },
             },
-            .dstSubresource =
-                VkImageSubresourceLayers {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
+            .dstSubresource = vivid::vulkan::kColorLayer,
             .dstOffsets = {
                 VkOffset3D { 0, 0, 0 },
                 VkOffset3D { static_cast<int32_t>(target.width),
@@ -757,51 +665,20 @@ VividWebVulkanRoute::blit_image(const VividWebVulkanImage& source,
                        VK_FILTER_NEAREST);
     }
 
-    VkImageMemoryBarrier release_source {
+    const VkImageMemoryBarrier source_release {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
         .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = transfer.queue_family,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
         .image = source.image,
-        .subresourceRange = color_range,
+        .subresourceRange = vivid::vulkan::kColorRange,
     };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &release_source);
-
-    VkImageMemoryBarrier release {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = transfer.queue_family,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-        .image = target.image,
-        .subresourceRange = color_range,
-    };
-    vkCmdPipelineBarrier(command_buffer,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         VK_DEPENDENCY_BY_REGION_BIT,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &release);
+    const VkImageMemoryBarrier releases[] = { source_release, output.release() };
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, releases);
 
     result = vkEndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS) {

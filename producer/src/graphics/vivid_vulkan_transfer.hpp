@@ -16,7 +16,23 @@ namespace vivid::vulkan
 constexpr uint32_t kMaxPlanes = 4;
 constexpr VkImageUsageFlags kExportImageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+constexpr VkImageSubresourceRange kColorRange { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+constexpr VkImageSubresourceLayers kColorLayer { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+
 VkFormat fourcc_to_vk_format(uint32_t fourcc);
+VkResult begin_transfer(VkCommandBuffer command);
+
+// Once published, the display owns the slot between frames. A fresh slot
+// starts in UNDEFINED and has no external ownership to acquire.
+struct ExportTransfer
+{
+    VkImage image;
+    uint32_t queue_family;
+    bool initialized;
+
+    VkImageMemoryBarrier acquire() const;
+    VkImageMemoryBarrier release() const;
+};
 
 // Video and web both transfer single-plane sources into an exported image
 // ring. Each backend owns its instance and resets this snapshot on GPU change.

@@ -81,6 +81,45 @@ std::optional<uint32_t> graphics_queue_family(VkPhysicalDevice gpu)
 
 } // namespace
 
+VkResult begin_transfer(VkCommandBuffer command)
+{
+    // Video and web both use RESET_COMMAND_BUFFER pools and finish the
+    // previous submission before reuse. Begin implicitly resets the buffer.
+    const VkCommandBufferBeginInfo begin {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    return vkBeginCommandBuffer(command, &begin);
+}
+
+VkImageMemoryBarrier ExportTransfer::acquire() const
+{
+    return {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = initialized ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = initialized ? queue_family : VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = kColorRange,
+    };
+}
+
+VkImageMemoryBarrier ExportTransfer::release() const
+{
+    return {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = queue_family,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+        .image = image,
+        .subresourceRange = kColorRange,
+    };
+}
+
 VkFormat fourcc_to_vk_format(uint32_t fourcc)
 {
     switch (fourcc) {
