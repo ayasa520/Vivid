@@ -1057,7 +1057,6 @@ stop_pipeline(VividVideoProducer* self)
     self->pipeline_failed = false;
     self->logged_waiting_for_sample = false;
     self->logged_unexpected_caps = false;
-    self->pending_paused_preroll_request = false;
     self->last_paused_preroll_log_time_usec = 0;
     self->paused_preroll_log_suppressed = 0;
     self->last_playing_sample_usec = 0;
@@ -1878,6 +1877,7 @@ vivid_video_producer_configure(VividVideoProducer* self,
         stop_pipeline(self);
         reset_vulkan(self);
         self->frame_route.reset();
+        self->pending_paused_preroll_request = false;
         self->uploaded_samples = 0;
         self->eos_count = 0;
         self->gpu_device = next_gpu;
@@ -2112,20 +2112,15 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
     }
 
     GstSample* latest_sample = nullptr;
-    while (GstSample* sample =
-               gst_app_sink_try_pull_sample(GST_APP_SINK(self->appsink), 0)) {
-        if (latest_sample)
-            gst_sample_unref(latest_sample);
-        latest_sample = sample;
-    }
-
-    if (!latest_sample && !self->playing) {
-        /*
-         * A PAUSED GStreamer pipeline does not have to produce regular appsink
-         * samples, but it should preroll one decoded frame. That preroll frame
-         * is exactly what the DMA-BUF rebind path needs: a real image for the
-         * newly exported ring without resuming user playback.
-         */
+    if (self->playing) {
+        while (GstSample* sample =
+                   gst_app_sink_try_pull_sample(GST_APP_SINK(self->appsink), 0)) {
+            if (latest_sample)
+                gst_sample_unref(latest_sample);
+            latest_sample = sample;
+        }
+    } else {
+        // Pulling a regular sample can clear the preroll before we read it.
         const GstClockTime preroll_wait = self->pending_paused_preroll_request
             ? VIDEO_PAUSED_PREROLL_WAIT_NSEC
             : 0;
@@ -2135,8 +2130,6 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
                       "DMA-BUF frame transfer-path=%s",
                       self->plan.current().name());
         }
-        if (latest_sample)
-            self->pending_paused_preroll_request = false;
     }
 
     if (!latest_sample) {
@@ -2169,6 +2162,9 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
         return FALSE;
     }
 
+    // The request belongs to the negotiated pool. A replacement decoder
+    // still owes the same paused frame if the first decoder fails.
+    self->pending_paused_preroll_request = false;
     self->frame_route.write_ready_frame(upload_slot, static_cast<gint32>(upload_slot), *out_frame);
     out_frame->acquire_sync_fd = acquire_fd;
     return TRUE;
