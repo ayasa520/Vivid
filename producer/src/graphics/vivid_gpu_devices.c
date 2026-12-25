@@ -201,6 +201,7 @@ static DeviceExtensions
 query_device_extensions(VkPhysicalDevice gpu)
 {
     DeviceExtensions support = {0};
+    gboolean image_format_list = FALSE;
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS ||
         count == 0)
@@ -222,9 +223,12 @@ query_device_extensions(VkPhysicalDevice gpu)
             support.external_memory_fd = TRUE;
         else if (g_str_equal(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))
             support.dma_buf = TRUE;
+        else if (g_str_equal(name, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
+            image_format_list = TRUE;
         else if (g_str_equal(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))
             support.modifiers = TRUE;
     }
+    support.modifiers = support.modifiers && image_format_list;
     return support;
 }
 
