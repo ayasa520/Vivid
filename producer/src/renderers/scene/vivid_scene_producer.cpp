@@ -864,50 +864,6 @@ vivid_scene_producer_prepare_buffers_with_request(
         info.width = static_cast<uint16_t>(width);
         info.height = static_cast<uint16_t>(height);
         info.render_scale = render_scale;
-        info.ex_swapchain_factory =
-            [width,
-             height,
-             tiling = info.offscreen_tiling,
-             export_mode = info.export_mode,
-             fourcc = info.export_drm_fourcc,
-             modifiers = info.export_drm_modifiers,
-             memory_preference = info.export_memory_preference](const wallpaper::RenderInitInfo::ExSwapchainHandles& handles)
-                -> std::unique_ptr<wallpaper::vulkan::VulkanExSwapchain> {
-            if (!handles.renderer_device) {
-                g_warning("VividSceneProducer: common route factory got no renderer device");
-                return nullptr;
-            }
-
-            /*
-             * This is the Vivid equivalent of waywallen's ex_swapchain_factory
-             * hook. The scene renderer and the direct-video decoder are peers:
-             * both publish into a producer route, while the route owns the
-             * exported slots seen by the display protocol. Today the local route
-             * still creates renderer-compatible DMA-BUF images through the
-             * renderer Device. The raw Vulkan handles remain in the factory
-             * contract so a bridge/pool implementation can replace this local
-             * allocator without changing scene producer ownership.
-             */
-            auto swapchain = wallpaper::vulkan::CreateExSwapchain(
-                *handles.renderer_device,
-                width,
-                height,
-                tiling == wallpaper::TexTiling::OPTIMAL
-                    ? VK_IMAGE_TILING_OPTIMAL
-                    : VK_IMAGE_TILING_LINEAR,
-                export_mode,
-                fourcc,
-                modifiers,
-                memory_preference);
-            return swapchain;
-        };
-        info.redraw_callback = []() {
-            /*
-             * The display protocol has its own frame tick. The callback only
-             * tells toolkit paintables to invalidate; producer mode polls the
-             * offscreen swapchain directly, so no GLib source is needed here.
-             */
-        };
 
         LOG_INFO("VividSceneProducer: initVulkan offscreen DMA-BUF %ux%u render-scale=%.3f fourcc=0x%x device=%s (%s) decoder-route=%s",
                   width,
