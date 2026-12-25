@@ -3,8 +3,8 @@
  *
  * CEF-based "web" wallpaper backend.
  *
- * One Vulkan-created export ring (3 ABGR8888 DMA-BUF images on the
- * resolved GPU) is the only DMA-BUF contract this backend publishes. Frames
+ * The Vulkan export ring uses the negotiated DMA-BUF layout on the selected
+ * GPU for the lifetime of each output generation. Frames
  * arrive through OnAcceleratedPaint: CEF exports a dmabuf, we import it with
  * Vulkan and copy into the exported ring slot on the GPU. Shared-texture
  * failures are reported as errors and must not be silently converted into
@@ -45,7 +45,6 @@
 #include <include/cef_browser.h>
 #include <include/cef_client.h>
 #include <include/cef_request_context.h>
-#include <include/cef_task_manager.h>
 #include <include/wrapper/cef_closure_task.h>
 #include <include/wrapper/cef_helpers.h>
 
@@ -80,10 +79,6 @@ constexpr const char* ENV_GBM_SHIM_REWRITE = "VIVID_GBM_SHIM_REWRITE";
 constexpr const char* ENV_GBM_SHIM_FORCE_RENDER_NODE = "VIVID_GBM_SHIM_FORCE_RENDER_NODE";
 constexpr const char* CEF_SWITCH_PROCESS_TYPE = "type";
 constexpr const char* CEF_SWITCH_NO_ZYGOTE = "no-zygote";
-constexpr const char* CEF_SWITCH_DISABLE_GPU_PROCESS_CRASH_LIMIT =
-    "disable-gpu-process-crash-limit";
-constexpr const char* CEF_SWITCH_DISABLE_DOMAIN_BLOCKING_FOR_3D_APIS =
-    "disable-domain-blocking-for-3d-apis";
 constexpr const char* CEF_SWITCH_RENDER_NODE_OVERRIDE = "render-node-override";
 constexpr const char* CEF_SWITCH_VIVID_RENDER_NODE = "vivid-render-node";
 constexpr const char* CEF_SWITCH_VIVID_DRI_PRIME = "vivid-dri-prime";
@@ -118,23 +113,7 @@ struct CefGpuProcessPolicy
     std::string dri_prime;
     std::string egl_vendor_library_filename;
     bool use_nvidia_prime { false };
-    bool use_gbm_shim_rewrite { false };
-    bool valid { false };
-    guint64 serial { 0 };
 };
-
-GMutex g_gpu_policy_lock;
-guint64 g_gpu_policy_serial = 0;
-CefGpuProcessPolicy g_gpu_policy;
-
-CefGpuProcessPolicy
-gpu_process_policy_snapshot()
-{
-    g_mutex_lock(&g_gpu_policy_lock);
-    const CefGpuProcessPolicy policy = g_gpu_policy;
-    g_mutex_unlock(&g_gpu_policy_lock);
-    return policy;
-}
 
 double
 zoom_level_for_page_zoom(double page_zoom)
@@ -311,17 +290,15 @@ set_process_environment_value(const char* name, const char* value)
 }
 
 void
-apply_gpu_process_policy_to_environment_unlocked(const CefGpuProcessPolicy& policy)
+apply_gpu_process_environment(const CefGpuProcessPolicy& policy)
 {
-    g_return_if_fail(policy.valid);
-
     set_process_environment_value(ENV_DRI_PRIME, policy.dri_prime.c_str());
     set_process_environment_value(ENV_NV_PRIME_RENDER_OFFLOAD,
                                   policy.use_nvidia_prime ? "1" : nullptr);
     set_process_environment_value(ENV_EGL_VENDOR_LIBRARY_FILENAMES,
                                   policy.egl_vendor_library_filename.c_str());
 
-    if (policy.use_gbm_shim_rewrite) {
+    if (policy.use_nvidia_prime) {
         set_process_environment_value(ENV_GBM_SHIM_FORCE_RENDER_NODE,
                                       policy.gpu.render_node);
         set_process_environment_value(ENV_GBM_SHIM_REWRITE, "1");
@@ -662,11 +639,9 @@ log_gpu_process_policy(const char* reason,
                        const CefGpuProcessPolicy& policy,
                        const char* chromium_process_type)
 {
-    g_message("VividWebProducer: %s serial=%" G_GUINT64_FORMAT
-              " child-type=%s gpu=%s vendor=%s render-node=%s pci=%s "
+    g_message("VividWebProducer: %s child-type=%s gpu=%s vendor=%s render-node=%s pci=%s "
               "policy %s=%s %s=%s %s=%s %s=%s %s=%s",
               reason,
-              policy.serial,
               chromium_process_type && *chromium_process_type
                   ? chromium_process_type
                   : "(browser)",
@@ -683,9 +658,9 @@ log_gpu_process_policy(const char* reason,
                   ? "(unset)"
                   : policy.egl_vendor_library_filename.c_str(),
               ENV_GBM_SHIM_FORCE_RENDER_NODE,
-              policy.use_gbm_shim_rewrite ? policy.gpu.render_node : "(unset)",
+              policy.use_nvidia_prime ? policy.gpu.render_node : "(unset)",
               ENV_GBM_SHIM_REWRITE,
-              policy.use_gbm_shim_rewrite ? "1" : "(unset)");
+              policy.use_nvidia_prime ? "1" : "(unset)");
 }
 
 void
@@ -695,72 +670,25 @@ append_child_gpu_policy_switches(CefRefPtr<CefCommandLine> command_line,
     if (!command_line)
         return;
 
-    /*
-     * CEF reuses and extends command lines across helper restarts. After a
-     * runtime GPU switch the incoming child command line can still contain the
-     * previous Chromium --render-node-override before Vivid appends the new
-     * policy. The helper's CefCommandLine view reports only one value, but the
-     * real argv still contains both switches and Chromium may honor the first
-     * one. Always clear the policy surface before writing the current device so
-     * the exec argv has a single authoritative render node.
-     */
+    // The helper must see a single render-node override even when Chromium
+    // has already copied a switch from the browser command line.
     command_line->RemoveSwitch(CEF_SWITCH_RENDER_NODE_OVERRIDE);
     command_line->RemoveSwitch(CEF_SWITCH_VIVID_RENDER_NODE);
     command_line->RemoveSwitch(CEF_SWITCH_VIVID_DRI_PRIME);
     command_line->RemoveSwitch(CEF_SWITCH_VIVID_EGL_VENDOR);
 
     if (policy.gpu.render_node[0]) {
-        /*
-         * Chromium's own Linux GPU selection code recognizes this switch and
-         * logs "Forcibly using value of --render-node-override" when it wins.
-         * Keep it alongside the PRIME/GLVND environment so helper selection is
-         * explicit even when Chromium ignores or caches part of the inherited
-         * environment across a runtime GPU-process restart.
-         */
         command_line->AppendSwitchWithValue(CEF_SWITCH_RENDER_NODE_OVERRIDE,
                                             policy.gpu.render_node);
-    }
-    /*
-     * These switches are intentionally Vivid-private diagnostics. Chromium
-     * ignores them, while vivid-web-helper logs the inherited environment.
-     * Keeping the requested render node on the child command line makes it
-     * obvious in logs whether a helper was launched for the current GPU policy
-     * or is a leftover process from the previous browser generation.
-     */
-    if (policy.gpu.render_node[0])
         command_line->AppendSwitchWithValue(CEF_SWITCH_VIVID_RENDER_NODE,
                                             policy.gpu.render_node);
+    }
     if (!policy.dri_prime.empty())
         command_line->AppendSwitchWithValue(CEF_SWITCH_VIVID_DRI_PRIME,
                                             policy.dri_prime);
     if (!policy.egl_vendor_library_filename.empty())
         command_line->AppendSwitchWithValue(CEF_SWITCH_VIVID_EGL_VENDOR,
                                             policy.egl_vendor_library_filename);
-}
-
-void
-apply_gpu_process_policy_for_child_launch(CefRefPtr<CefCommandLine> command_line)
-{
-    g_mutex_lock(&g_gpu_policy_lock);
-    const CefGpuProcessPolicy policy = g_gpu_policy;
-    if (policy.valid)
-        apply_gpu_process_policy_to_environment_unlocked(policy);
-    g_mutex_unlock(&g_gpu_policy_lock);
-
-    if (!policy.valid) {
-        g_warning("VividWebProducer: launching CEF child without a resolved "
-                  "GPU policy; helper environment was not changed");
-        return;
-    }
-
-    append_child_gpu_policy_switches(command_line, policy);
-    const std::string process_type =
-        command_line && command_line->HasSwitch(CEF_SWITCH_PROCESS_TYPE)
-            ? command_line->GetSwitchValue(CEF_SWITCH_PROCESS_TYPE).ToString()
-            : std::string();
-    log_gpu_process_policy("applied CEF child GPU policy",
-                           policy,
-                           process_type.c_str());
 }
 
 /* ---------------------------------------------------------------- CEF glue */
@@ -816,32 +744,6 @@ warn_if_web_force_software_requested(void)
                   "web output requires CEF DMA-BUF shared textures and will "
                   "not use CPU-copy fallback",
                   env);
-    }
-}
-
-const char*
-cef_task_type_name(cef_task_type_t type)
-{
-    switch (type) {
-    case CEF_TASK_TYPE_BROWSER: return "browser";
-    case CEF_TASK_TYPE_GPU: return "gpu";
-    case CEF_TASK_TYPE_ZYGOTE: return "zygote";
-    case CEF_TASK_TYPE_UTILITY: return "utility";
-    case CEF_TASK_TYPE_RENDERER: return "renderer";
-    case CEF_TASK_TYPE_EXTENSION: return "extension";
-    case CEF_TASK_TYPE_GUEST: return "guest";
-#if CEF_API_ADDED(14000)
-    case CEF_TASK_TYPE_PLUGIN_DEPRECATED: return "plugin";
-#else
-    case CEF_TASK_TYPE_PLUGIN: return "plugin";
-#endif
-    case CEF_TASK_TYPE_SANDBOX_HELPER: return "sandbox-helper";
-    case CEF_TASK_TYPE_DEDICATED_WORKER: return "dedicated-worker";
-    case CEF_TASK_TYPE_SHARED_WORKER: return "shared-worker";
-    case CEF_TASK_TYPE_SERVICE_WORKER: return "service-worker";
-    case CEF_TASK_TYPE_UNKNOWN:
-    default:
-        return "unknown";
     }
 }
 
@@ -914,7 +816,7 @@ void
 apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
                                          const char*               reason,
                                          const char*               chromium_process_type,
-                                         bool                      browser_process)
+                                         bool                      disable_chromium_vulkan)
 {
     if (!command_line)
         return;
@@ -931,23 +833,11 @@ apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
     force_cef_switch_with_value(command_line, "use-angle", "gl-egl");
     force_cef_switch_with_value(command_line, "ozone-platform", "wayland");
 
-    const CefGpuProcessPolicy policy = gpu_process_policy_snapshot();
-    const bool disable_chromium_vulkan =
-        !browser_process &&
-        policy.valid &&
-        policy.gpu.vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA;
-
     if (disable_chromium_vulkan) {
         force_cef_switch_with_value(command_line, "use-vulkan", "disabled");
         force_cef_switch(command_line, "disable-vulkan-surface");
     } else {
-        /*
-         * The Vulkan compositor/shared-image workaround is NVIDIA-specific.
-         * The browser process is long-lived across runtime GPU switches, and
-         * Intel/Mesa children need Chromium's adapter discovery left available.
-         * Remove only the Vulkan switches/features that Vivid
-         * owns here; the child GPU environment still selects the render node.
-         */
+        // Keep adapter discovery available to the browser and Mesa helpers.
         command_line->RemoveSwitch("use-vulkan");
         command_line->RemoveSwitch("disable-vulkan-surface");
     }
@@ -1004,7 +894,7 @@ apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
 class VividWebApp : public CefApp, public CefBrowserProcessHandler
 {
 public:
-    VividWebApp() = default;
+    explicit VividWebApp(const CefGpuProcessPolicy& policy) : policy_(policy) {}
 
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
@@ -1031,34 +921,8 @@ public:
         command_line->AppendSwitchWithValue("enable-logging", "stderr");
         /* https://github.com/GoogleChrome/puppeteer/issues/1834 */
         command_line->AppendSwitch("disable-dev-shm-usage");
-        /*
-         * GPU switching is a runtime operation in Vivid. Chromium's Linux
-         * zygote is intentionally long-lived and would keep the environment it
-         * inherited from the first web browser generation, so direct child
-         * launches are the simpler invariant here: every renderer/GPU helper is
-         * born from the browser process after OnBeforeChildProcessLaunch applies
-         * the current resolved render-node policy.
-         */
         if (!command_line->HasSwitch(CEF_SWITCH_NO_ZYGOTE))
             command_line->AppendSwitch(CEF_SWITCH_NO_ZYGOTE);
-        /*
-         * A runtime render-device switch deliberately terminates Chromium's GPU
-         * task so the replacement child starts with the new PRIME/GLVND/render
-         * node policy. Chromium otherwise counts those controlled exits as GPU
-         * crashes and can disable GPU-backed page APIs after several switches,
-         * which makes wallpapers report that WebGL/WebGPU is unavailable.
-         */
-        if (!command_line->HasSwitch(CEF_SWITCH_DISABLE_GPU_PROCESS_CRASH_LIMIT))
-            command_line->AppendSwitch(CEF_SWITCH_DISABLE_GPU_PROCESS_CRASH_LIMIT);
-        /*
-         * The GPU reset also belongs to the wallpaper's file:// origin from
-         * Chromium's point of view. Without this switch repeated runtime GPU
-         * changes can trip Chromium's per-domain 3D API protection and leave the
-         * next page generation with WebGL/WebGPU blocked even though the new GPU
-         * process and Vivid's accelerated OSR path are healthy.
-         */
-        if (!command_line->HasSwitch(CEF_SWITCH_DISABLE_DOMAIN_BLOCKING_FOR_3D_APIS))
-            command_line->AppendSwitch(CEF_SWITCH_DISABLE_DOMAIN_BLOCKING_FOR_3D_APIS);
 
         const gchar* extra_flags = g_getenv("VIVID_WEB_CEF_EXTRA_FLAGS");
         if (extra_flags && *extra_flags) {
@@ -1117,29 +981,32 @@ public:
         apply_cef_shared_texture_graphics_policy(command_line,
                                                  "CEF browser command line",
                                                  chromium_process_type.c_str(),
-                                                 true);
+                                                 false);
     }
 
     void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override
     {
-        apply_gpu_process_policy_for_child_launch(command_line);
+        append_child_gpu_policy_switches(command_line, policy_);
         const std::string process_type =
             command_line && command_line->HasSwitch(CEF_SWITCH_PROCESS_TYPE)
                 ? command_line->GetSwitchValue(CEF_SWITCH_PROCESS_TYPE).ToString()
                 : std::string();
+        log_gpu_process_policy("applied CEF child GPU policy", policy_, process_type.c_str());
         apply_cef_shared_texture_graphics_policy(command_line,
                                                  "CEF child command line",
                                                  process_type.c_str(),
-                                                 false);
+                                                 policy_.use_nvidia_prime);
     }
 
 private:
+    const CefGpuProcessPolicy policy_;
+
     IMPLEMENT_REFCOUNTING(VividWebApp);
     DISALLOW_COPY_AND_ASSIGN(VividWebApp);
 };
 
 bool
-ensure_cef_initialized(guint16 remote_debugging_port)
+ensure_cef_initialized(guint16 remote_debugging_port, const VividGpuDevice& gpu)
 {
     g_mutex_lock(&g_cef_lock);
     if (g_cef_state == CefGlobalState::Initialized) {
@@ -1202,13 +1069,21 @@ ensure_cef_initialized(guint16 remote_debugging_port)
      */
     CefString(&settings.log_file).FromString("/dev/stderr");
 
-    /*
-     * The producer aligns CEF helper processes with the resolved render device
-     * through the GPU policy updated by apply_gpu_process_environment(). That
-     * policy is also re-applied from OnBeforeChildProcessLaunch so runtime GPU
-     * switches affect the next browser/helper generation without reinitializing
-     * process-global CEF.
-     */
+    // The daemon replaces the worker when its GPU or driver changes. Set
+    // PRIME and GLVND once, before Chromium creates any helper threads.
+    CefGpuProcessPolicy policy;
+    policy.gpu = gpu;
+    policy.use_nvidia_prime = gpu.vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA;
+    policy.dri_prime = dri_prime_value_for_pci_address(gpu.pci_address);
+    policy.egl_vendor_library_filename =
+        egl_vendor_library_filename_for_gpu(policy.use_nvidia_prime);
+    if (policy.egl_vendor_library_filename.empty()) {
+        g_warning("VividWebProducer: no %s EGL vendor JSON found; leaving %s unset",
+                  policy.use_nvidia_prime ? "NVIDIA" : "Mesa",
+                  ENV_EGL_VENDOR_LIBRARY_FILENAMES);
+    }
+    apply_gpu_process_environment(policy);
+    log_gpu_process_environment("applied CEF GPU process environment", gpu);
     warn_if_web_force_software_requested();
 
     g_message("VividWebProducer: initializing CEF dir=%s helper=%s cache=%s "
@@ -1218,7 +1093,7 @@ ensure_cef_initialized(guint16 remote_debugging_port)
               cache_dir.c_str());
 
     CefMainArgs args(0, nullptr);
-    CefRefPtr<VividWebApp> app = new VividWebApp();
+    CefRefPtr<VividWebApp> app = new VividWebApp(policy);
     if (!CefInitialize(args, settings, app, nullptr)) {
         close(g_cef_cache_fd);
         g_cef_state = CefGlobalState::Failed;
@@ -1231,51 +1106,6 @@ ensure_cef_initialized(guint16 remote_debugging_port)
     g_mutex_unlock(&g_cef_lock);
     g_message("VividWebProducer: CEF initialized");
     return true;
-}
-
-/*
- * Best-effort hint so Chromium's GPU process picks the same card the ring
- * lives on. CEF itself is process-global, but its helper processes are launched
- * later through OnBeforeChildProcessLaunch; keep this policy current so a web
- * browser rebuild after a render-device change starts children with the new
- * render-node environment.
- */
-void
-apply_gpu_process_environment(const VividGpuDevice& gpu)
-{
-    const bool use_nvidia_prime = gpu.vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA;
-    const std::string dri_prime = dri_prime_value_for_pci_address(gpu.pci_address);
-    const std::string egl_vendor_library_filename =
-        egl_vendor_library_filename_for_gpu(use_nvidia_prime);
-
-    CefGpuProcessPolicy policy;
-    policy.gpu = gpu;
-    policy.dri_prime = dri_prime;
-    policy.egl_vendor_library_filename = egl_vendor_library_filename;
-    policy.use_nvidia_prime = use_nvidia_prime;
-    policy.use_gbm_shim_rewrite = use_nvidia_prime;
-    policy.valid = true;
-
-    if (egl_vendor_library_filename.empty()) {
-        g_warning("VividWebProducer: no %s EGL vendor JSON found; leaving %s unset",
-                  use_nvidia_prime ? "NVIDIA" : "Mesa",
-                  ENV_EGL_VENDOR_LIBRARY_FILENAMES);
-    }
-
-    /*
-     * CEF forks/execs vivid-web-helper for GPU/renderer children. The process
-     * environment is still the only PRIME/GLVND contract those children inherit,
-     * so overwrite inherited launcher values every time the resolved GPU
-     * changes. OnBeforeChildProcessLaunch repeats the same application at the
-     * exact child-launch boundary.
-     */
-    g_mutex_lock(&g_gpu_policy_lock);
-    policy.serial = ++g_gpu_policy_serial;
-    g_gpu_policy = policy;
-    apply_gpu_process_policy_to_environment_unlocked(policy);
-    g_mutex_unlock(&g_gpu_policy_lock);
-
-    log_gpu_process_environment("applied CEF GPU process environment", gpu);
 }
 
 /* ----------------------------------------------------------- project entry */
@@ -1716,125 +1546,7 @@ public:
         g_mutex_unlock(&state_lock_);
     }
 
-    bool kill_gpu_process_for_device_switch(const char* reason)
-    {
-        g_mutex_lock(&state_lock_);
-        const guint64 serial = ++gpu_kill_request_serial_;
-        g_mutex_unlock(&state_lock_);
-
-        CefRefPtr<VividWebClient> self_ref = this;
-        CefPostTask(TID_UI,
-                    base::BindOnce(&VividWebClient::DoKillGpuProcess,
-                                   self_ref,
-                                   std::string(reason ? reason : "unknown"),
-                                   serial));
-
-        g_mutex_lock(&state_lock_);
-        const gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-        while (gpu_kill_completed_serial_ < serial) {
-            if (!g_cond_wait_until(&state_cond_, &state_lock_, deadline)) {
-                g_warning("VividWebProducer: timed out waiting for CEF GPU "
-                          "process kill request serial=%" G_GUINT64_FORMAT,
-                          serial);
-                g_mutex_unlock(&state_lock_);
-                return false;
-            }
-        }
-        const bool ok = gpu_kill_last_result_;
-        g_mutex_unlock(&state_lock_);
-        return ok;
-    }
-
     /* ---- UI-thread operations (invoked via CefPostTask) ---- */
-    void DoKillGpuProcess(std::string reason, guint64 serial)
-    {
-        CEF_REQUIRE_UI_THREAD();
-
-        bool killed_gpu_task = false;
-        bool saw_gpu_task = false;
-
-        CefRefPtr<CefTaskManager> manager = CefTaskManager::GetTaskManager();
-        if (!manager) {
-            g_warning("VividWebProducer: CEF task manager is unavailable while "
-                      "killing GPU process for %s",
-                      reason.c_str());
-            complete_gpu_kill_request(serial, false);
-            return;
-        }
-
-        CefTaskManager::TaskIdList task_ids;
-        if (!manager->GetTaskIdsList(task_ids)) {
-            g_warning("VividWebProducer: failed to list CEF tasks while killing "
-                      "GPU process for %s",
-                      reason.c_str());
-            complete_gpu_kill_request(serial, false);
-            return;
-        }
-
-        /*
-         * Chromium keeps the GPU process global to the CEF runtime, so closing
-         * the wallpaper browser is not enough for a runtime GPU switch. Kill the
-         * GPU tasks visible in this single TaskManager snapshot after updating
-         * Vivid's child-launch policy; Chromium will create the replacement GPU
-         * helper with the new render-node environment the next time compositing
-         * needs it.
-         *
-         * Do not poll TaskManager and kill every GPU task that appears after
-         * this point. TaskManager exposes only the generic CEF_TASK_TYPE_GPU
-         * process type, not the render-node policy used by that process. During
-         * a valid switch Chromium can respawn the new GPU helper immediately,
-         * so "a GPU task still exists" is not evidence that the old task
-         * survived. Re-killing those replacement tasks makes Chromium mark the
-         * GPU process unusable and abort the browser process.
-         */
-        for (const int64_t task_id : task_ids) {
-            CefTaskInfo info;
-            if (!manager->GetTaskInfo(task_id, info)) {
-                g_warning("VividWebProducer: failed to read CEF task info id=%" G_GINT64_FORMAT,
-                          (gint64)task_id);
-                continue;
-            }
-
-            const std::string title = CefString(&info.title).ToString();
-            g_message("VividWebProducer: CEF task id=%" G_GINT64_FORMAT
-                      " type=%s killable=%s title=%s",
-                      (gint64)task_id,
-                      cef_task_type_name(info.type),
-                      bool_to_string(info.is_killable != 0),
-                      title.empty() ? "(empty)" : title.c_str());
-
-            if (info.type != CEF_TASK_TYPE_GPU)
-                continue;
-
-            saw_gpu_task = true;
-            if (!info.is_killable) {
-                g_warning("VividWebProducer: CEF GPU task id=%" G_GINT64_FORMAT
-                          " is not killable for %s",
-                          (gint64)task_id,
-                          reason.c_str());
-                continue;
-            }
-
-            const bool ok = manager->KillTask(task_id);
-            killed_gpu_task = killed_gpu_task || ok;
-            g_message("VividWebProducer: requested CEF GPU task kill id=%"
-                      G_GINT64_FORMAT " reason=%s ok=%s",
-                      (gint64)task_id,
-                      reason.c_str(),
-                      bool_to_string(ok));
-        }
-
-        if (!saw_gpu_task) {
-            g_message("VividWebProducer: no live CEF GPU task found while "
-                      "switching GPU for %s",
-                      reason.c_str());
-            complete_gpu_kill_request(serial, true);
-            return;
-        }
-
-        complete_gpu_kill_request(serial, killed_gpu_task);
-    }
-
     void DoCreateBrowser(std::string url, int fps, bool shared_textures)
     {
         CEF_REQUIRE_UI_THREAD();
@@ -1918,16 +1630,6 @@ public:
                       bool_to_string(viewport.configured));
         } else {
             g_warning("VividWebProducer: CreateBrowserSync failed for %s", url.c_str());
-        }
-    }
-
-    void DoLoadUrl(std::string url)
-    {
-        CEF_REQUIRE_UI_THREAD();
-        CefRefPtr<CefBrowser> browser = current_browser();
-        if (browser && browser->GetMainFrame()) {
-            ApplyViewportToBrowser(browser, false, "load-url");
-            browser->GetMainFrame()->LoadURL(url);
         }
     }
 
@@ -2237,17 +1939,6 @@ private:
         g_message("VividWebProducer: restored suspended browser after one-shot paint");
     }
 
-    void complete_gpu_kill_request(guint64 serial, bool ok)
-    {
-        g_mutex_lock(&state_lock_);
-        if (serial > gpu_kill_completed_serial_) {
-            gpu_kill_completed_serial_ = serial;
-            gpu_kill_last_result_ = ok;
-        }
-        g_cond_broadcast(&state_cond_);
-        g_mutex_unlock(&state_lock_);
-    }
-
     static guint32 button_mask_bit(guint32 button)
     {
         return button >= 1 && button <= 3 ? (1u << (button - 1)) : 0u;
@@ -2346,9 +2037,6 @@ private:
     int viewport_height_px_ { 0 };
     double viewport_scale_ { 1.0 };
     bool shared_textures_ { false };
-    guint64 gpu_kill_request_serial_ { 0 };
-    guint64 gpu_kill_completed_serial_ { 0 };
-    bool gpu_kill_last_result_ { true };
     bool one_shot_restore_suspended_ { false };
 
     IMPLEMENT_REFCOUNTING(VividWebClient);
@@ -2368,8 +2056,6 @@ struct _VividWebProducer
     std::string user_properties_json { "{}" };
     std::string media_state_json;
     std::string render_device { "auto" };
-    bool muted { false };
-    double volume { 1.0 };
     int fps { 30 };
     bool playing { true };
 
@@ -2429,17 +2115,6 @@ reset_frame_diagnostics(_VividWebProducer* self)
 }
 
 void
-reset_render_contract_locked(_VividWebProducer* self)
-{
-    self->ring.destroy();
-    self->frame_route.reset();
-    self->width = 0;
-    self->height = 0;
-    self->render_scale = 1.0;
-    reset_frame_diagnostics(self);
-}
-
-void
 post_client_task(const CefRefPtr<VividWebClient>& client, base::OnceClosure task)
 {
     if (client)
@@ -2452,12 +2127,8 @@ close_client_browser(const CefRefPtr<VividWebClient>& client, const char* reason
     if (!client)
         return;
 
-    /*
-     * Detach first so CEF callbacks cannot write into the producer while the
-     * GPU switch tears down the old browser-bound GBM/Vulkan contract. Waiting
-     * for OnBeforeClose keeps the next browser generation from racing with a
-     * still-live renderer/GPU helper that inherited the previous environment.
-     */
+    // Detach before releasing the export ring. Waiting for OnBeforeClose
+    // also keeps the next viewport from racing a previous page's callbacks.
     g_message("VividWebProducer: closing CEF browser for %s", reason);
     client->detach_producer();
     post_client_task(client,
@@ -2672,7 +2343,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
         g_mutex_lock(&self->lock);
         /*
          * The release wait can take up to 600ms. Re-check the ring contract
-         * after reacquiring the producer mutex so a resize/device switch that
+         * after reacquiring the producer mutex so a viewport change that
          * happened during the wait cannot make us import into a stale slot.
          */
         if (!self->ring.valid() || !self->ring.vulkan_ready ||
@@ -2949,139 +2620,52 @@ vivid_web_producer_configure(VividWebProducer* self,
     g_return_val_if_fail(self != NULL, FALSE);
     (void)fill_mode; /* web pages always fill their own viewport */
 
-    const std::string url = resolve_web_project_url(project_dir);
-    if (url.empty()) {
-        g_warning("VividWebProducer: rejected web project because no entry page "
-                  "was found: %s",
-                  project_dir ? project_dir : "(null)");
-        return FALSE;
-    }
-
-    const std::string next_render_device =
-        render_device && *render_device ? render_device : "auto";
-    const bool gpu_valid = resolved_gpu != nullptr;
-    const VividGpuDevice gpu = gpu_valid ? *resolved_gpu : VividGpuDevice {};
-    if (gpu_valid)
-        apply_gpu_process_environment(gpu);
-
-    if (!ensure_cef_initialized(self->remote_debugging_port))
+    if (!project_dir || !resolved_gpu)
         return FALSE;
 
-    g_mutex_lock(&self->lock);
-    const bool url_changed = self->entry_url != url;
-    const bool user_properties_changed =
-        self->user_properties_json != (user_properties_json ? user_properties_json : "{}");
-    const bool fps_changed = self->fps != CLAMP(fps, 5, 240);
-    const bool render_device_changed =
-        self->render_device != next_render_device ||
-        self->resolved_gpu_valid != gpu_valid ||
-        (self->resolved_gpu_valid && !vivid_gpu_device_runtime_equal(&self->resolved_gpu, &gpu));
-
-    self->project_path = project_dir ? project_dir : "";
-    self->entry_url = url;
-    self->user_properties_json =
-        user_properties_json && *user_properties_json ? user_properties_json : "{}";
-    self->muted = !!muted;
-    self->volume = CLAMP(volume, 0.0, 1.0);
-    self->fps = CLAMP(fps, 5, 240);
-    self->render_device = next_render_device;
-    if (gpu_valid) {
-        self->resolved_gpu = gpu;
-        self->resolved_gpu_valid = true;
-    } else {
-        self->resolved_gpu_valid = false;
-    }
-
-    CefRefPtr<VividWebClient> client_to_close;
-    if (render_device_changed) {
-        /*
-         * A render-device change moves both sides of the web DMA-BUF contract:
-         * Vivid's exported Vulkan ring and Chromium's source shared texture.
-         * CEF cannot hot-migrate an existing browser/GPU process to a different
-         * DRM render node, so the old browser is detached and closed outside
-         * this mutex. prepare_buffers() will then publish a fresh ring and
-         * create a new browser whose helper processes inherit the current GPU
-         * policy through OnBeforeChildProcessLaunch.
-         */
-        client_to_close = self->client;
-        self->client = nullptr;
-        self->shared_textures = false;
-    }
-
-    const std::string user_props_json_copy = self->user_properties_json;
-    const int next_fps = self->fps;
-    const double next_volume_for_log = self->volume;
-    const bool next_muted_for_audio = self->muted;
-    g_mutex_unlock(&self->lock);
-
-    if (client_to_close) {
-        close_client_browser(client_to_close, "render-device change");
-        self->audio.stop();
-        const bool gpu_killed =
-            client_to_close->kill_gpu_process_for_device_switch("render-device change");
-        if (!gpu_killed) {
-            g_warning("VividWebProducer: CEF GPU process kill did not report "
-                      "success during render-device change; continuing so logs "
-                      "show whether Chromium relaunches it on the new GPU");
+    if (!self->client) {
+        const std::string url = resolve_web_project_url(project_dir);
+        if (url.empty()) {
+            g_warning("VividWebProducer: web project has no entry page: %s", project_dir);
+            return FALSE;
         }
+        if (!ensure_cef_initialized(self->remote_debugging_port, *resolved_gpu))
+            return FALSE;
+
+        // The first negotiated viewport determines the physical size and zoom.
+        // Defer browser creation until the export ring is ready.
+        self->project_path = project_dir;
+        self->entry_url = url;
+        self->render_device = render_device ? render_device : "auto";
+        self->resolved_gpu = *resolved_gpu;
+        self->resolved_gpu_valid = true;
+        self->shared_textures = true;
+        self->client = new VividWebClient(self);
+        g_message("VividWebProducer: configured project=%s render-device=%s gpu=%s",
+                  project_dir, self->render_device.c_str(), resolved_gpu->name);
+    } else if (self->project_path != project_dir ||
+               !vivid_gpu_device_runtime_equal(&self->resolved_gpu, resolved_gpu)) {
+        g_warning("VividWebProducer: a different project or GPU requires a new worker");
+        return FALSE;
     }
 
-    if (render_device_changed) {
-        g_mutex_lock(&self->lock);
-        reset_render_contract_locked(self);
-        g_mutex_unlock(&self->lock);
-        g_message("VividWebProducer: render-device changed to %s; closed old "
-                  "CEF browser and reset web DMA-BUF contract",
-                  next_render_device.c_str());
-    }
-
+    const char* properties = user_properties_json ? user_properties_json : "{}";
+    const int next_fps = CLAMP(fps, 5, 240);
     g_mutex_lock(&self->lock);
-    const bool have_client = self->client != nullptr;
+    const bool properties_changed = self->user_properties_json != properties;
+    const bool fps_changed = self->fps != next_fps;
+    if (properties_changed)
+        self->user_properties_json = properties;
+    self->fps = next_fps;
     CefRefPtr<VividWebClient> client = self->client;
     g_mutex_unlock(&self->lock);
 
-    g_message("VividWebProducer: configure project=%s url=%s url-changed=%s "
-              "user-properties-changed=%s render-device-changed=%s muted=%s "
-              "volume=%.3f fps=%d render-device=%s gpu=%s",
-              project_dir ? project_dir : "(null)",
-              url.c_str(),
-              bool_to_string(url_changed),
-              bool_to_string(user_properties_changed),
-              bool_to_string(render_device_changed),
-              bool_to_string(!!muted),
-              next_volume_for_log,
-              next_fps,
-              next_render_device.c_str(),
-              gpu_valid ? gpu.name : "(unresolved)");
-
-    if (!have_client) {
-        client = new VividWebClient(self);
-        g_mutex_lock(&self->lock);
-        self->client = client;
-        self->shared_textures = true;
-        g_mutex_unlock(&self->lock);
-
-        /*
-         * Do not create the browser here. The first configure() call happens
-         * before any consumer output has registered its physical size and
-         * scale, so creating a browser now makes CEF render one default
-         * 1280x720 frame and then resize. prepare_buffers() owns the actual
-         * DMA-BUF contract and is therefore the first point where a correct
-         * initial viewport can be guaranteed.
-         */
-        g_message("VividWebProducer: deferred CEF browser creation until "
-                  "the first output viewport is known");
-    }
-
-    if (client && client->has_browser_created()) {
-        if (url_changed) {
-            post_client_task(client,
-                             base::BindOnce(&VividWebClient::DoLoadUrl, client, url));
-        } else if (user_properties_changed) {
+    if ((properties_changed || fps_changed) && client->has_browser_created()) {
+        if (properties_changed) {
             post_client_task(client,
                              base::BindOnce(&VividWebClient::DoExecuteJs,
                                             client,
-                                            build_user_properties_script(user_props_json_copy)));
+                                            build_user_properties_script(properties)));
         }
         if (fps_changed) {
             post_client_task(client,
@@ -3090,8 +2674,7 @@ vivid_web_producer_configure(VividWebProducer* self,
                                             next_fps));
         }
     }
-
-    self->audio.set_volume(next_volume_for_log, next_muted_for_audio);
+    self->audio.set_volume(volume, muted);
     return TRUE;
 }
 
