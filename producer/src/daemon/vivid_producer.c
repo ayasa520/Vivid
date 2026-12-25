@@ -6768,13 +6768,34 @@ route_add_frame_source(RenderRoute* route)
     return source_id;
 }
 
+// QUIESCED and the last output detaching can arrive in either order. Once
+// both have happened no consumer remains to send UNBIND_DONE, and the
+// worker cannot emit another event until we finish the barrier.
+static void
+route_complete_empty_unbind(RenderRoute* route)
+{
+    if (!vivid_producer_renderer_is_waiting_for_unbind(route->renderer))
+        return;
+
+    g_autoptr(GError) error = NULL;
+    if (!vivid_producer_renderer_complete_unbind(route->renderer, &error)) {
+        g_warning("VividProducer: orphan route=%u renderer UNBIND completion failed: %s",
+                  route->route_id,
+                  error ? error->message : "unknown error");
+    } else {
+        g_message("VividProducer: orphan route=%u completed empty UNBIND barrier",
+                  route->route_id);
+    }
+}
+
 static void
 route_ensure_frame_source(RenderRoute* route)
 {
     if (!route)
         return;
-    if (route_link_count_for_route(&route->producer->route_table, route) == 0) {
+    if (!render_route_is_used(route->producer, route)) {
         route_stop_frame_source(route);
+        route_complete_empty_unbind(route);
         return;
     }
 
@@ -6803,13 +6824,8 @@ producer_sync_route_frame_sources(Producer* producer)
     if (!producer || !producer->routes)
         return;
 
-    for (guint i = 0; i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        if (route_link_count_for_route(&producer->route_table, route) > 0)
-            route_ensure_frame_source(route);
-        else
-            route_stop_frame_source(route);
-    }
+    for (guint i = 0; i < producer->routes->len; i++)
+        route_ensure_frame_source(g_ptr_array_index(producer->routes, i));
 }
 
 static gboolean
@@ -6953,23 +6969,8 @@ route_renderer_progress(VividProducerRenderer* renderer, gpointer user_data)
     RenderRoute* route = user_data;
     if (!route || route->renderer != renderer || !route->producer)
         return;
-    if (route_link_count_for_route(&route->producer->route_table, route) == 0) {
-        /*
-         * An orphan route has no consumer that can answer UNBIND. Once the
-         * worker reports QUIESCED, complete the empty barrier immediately and
-         * signal every accepted release point before requesting SHUTDOWN.
-         */
-        if (vivid_producer_renderer_is_waiting_for_unbind(renderer)) {
-            g_autoptr(GError) error = NULL;
-            if (!vivid_producer_renderer_complete_unbind(renderer, &error)) {
-                g_warning("VividProducer: orphan route=%u renderer UNBIND completion failed: %s",
-                          route->route_id,
-                          error ? error->message : "unknown error");
-            } else {
-                g_message("VividProducer: orphan route=%u completed empty UNBIND barrier",
-                          route->route_id);
-            }
-        }
+    if (!render_route_is_used(route->producer, route)) {
+        route_complete_empty_unbind(route);
         producer_maybe_finish_shutdown(route->producer);
         return;
     }
