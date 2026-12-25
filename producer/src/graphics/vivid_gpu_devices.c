@@ -22,15 +22,6 @@
 
 #define VIVID_GPU_SCENE_DMABUF_FOURCC DRM_FORMAT_ABGR8888
 #define VIVID_GPU_SCENE_DMABUF_VK_FORMAT VK_FORMAT_R8G8B8A8_UNORM
-#define VIVID_GPU_SCENE_REQUIRED_DMABUF_FEATURES \
-    ((VkFormatFeatureFlags)(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | \
-                             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | \
-                             VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
-#define VIVID_GPU_SCENE_DMABUF_USAGE \
-    ((VkImageUsageFlags)(VK_IMAGE_USAGE_SAMPLED_BIT | \
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | \
-                         VK_IMAGE_USAGE_TRANSFER_DST_BIT))
-
 static gboolean
 render_device_value_is_auto(const gchar* value)
 {
@@ -385,7 +376,7 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
     if (vivid_vulkan_dmabuf_export_supported(gpu,
                                              VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
                                              DRM_FORMAT_MOD_LINEAR,
-                                             VIVID_GPU_SCENE_DMABUF_USAGE)) {
+                                             VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         dmabuf_caps_append(out_device->scene_dmabuf_caps,
                            &out_device->scene_dmabuf_n_caps,
                            VIVID_GPU_SCENE_DMABUF_FOURCC,
@@ -408,15 +399,12 @@ fill_scene_dmabuf_caps_from_physical_device(VkPhysicalDevice        gpu,
             modifier->drmFormatModifierPlaneCount != 1) {
             continue;
         }
-        if ((modifier->drmFormatModifierTilingFeatures &
-             VIVID_GPU_SCENE_REQUIRED_DMABUF_FEATURES) !=
-            VIVID_GPU_SCENE_REQUIRED_DMABUF_FEATURES) {
+        if (!(modifier->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
             continue;
-        }
         if (!vivid_vulkan_dmabuf_export_supported(gpu,
                                                   VIVID_GPU_SCENE_DMABUF_VK_FORMAT,
                                                   modifier->drmFormatModifier,
-                                                  VIVID_GPU_SCENE_DMABUF_USAGE)) {
+                                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
             g_debug("VividGpuDevices: skipping scene modifier=0x%016"
                     G_GINT64_MODIFIER "x because DMA-BUF export is unavailable",
                     modifier->drmFormatModifier);
