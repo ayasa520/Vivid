@@ -1931,8 +1931,6 @@ public:
         CefRefPtr<CefBrowser> browser = current_browser();
         if (!browser)
             return;
-        one_shot_restore_suspended_ = false;
-
         CefRefPtr<CefFrame> frame = browser->GetMainFrame();
         if (frame) {
             const std::string script = suspended
@@ -1978,6 +1976,11 @@ public:
             frame->ExecuteJavaScript(script, frame->GetURL(), 0);
         }
 
+        // Loading the page re-applies the playback state. Pause media now,
+        // but keep the host visible until the requested pool frame is ready.
+        if (suspended && one_shot_restore_suspended_)
+            return;
+        one_shot_restore_suspended_ = false;
         CefRefPtr<CefBrowserHost> host = browser->GetHost();
         if (!host)
             return;
@@ -2532,7 +2535,7 @@ web_wait_release_gate(const VividRendererReleaseGate& gate, guint32 buffer_index
     return false;
 }
 
-void
+bool
 producer_handle_accelerated_paint(_VividWebProducer* self,
                                   const CefAcceleratedPaintInfo& info)
 {
@@ -2540,7 +2543,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
 
     if (!self->ring.valid()) {
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     const VkFormat source_format = vk_format_for_cef_color_type(info.format);
@@ -2551,12 +2554,12 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
             self->logged_unsupported_format = true;
         }
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     if (info.plane_count < 1 || info.planes[0].fd < 0) {
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     const guint32 coded_width = info.extra.coded_size.width > 0
@@ -2604,7 +2607,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
             self->logged_size_mismatch = true;
         }
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     const guint32 upload_slot_index = self->ring.in_progress_index;
@@ -2620,13 +2623,13 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
                       self->accel_failure_count);
         }
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     if (release_gate_valid) {
         g_mutex_unlock(&self->lock);
         if (!web_wait_release_gate(release_gate, upload_slot_index))
-            return;
+            return false;
         g_mutex_lock(&self->lock);
         /*
          * The release wait can take up to 600ms. Re-check the ring contract
@@ -2638,7 +2641,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
             self->ring.width != ring_width ||
             self->ring.height != ring_height) {
             g_mutex_unlock(&self->lock);
-            return;
+            return false;
         }
     }
 
@@ -2672,7 +2675,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
                       bool_to_string(self->ring.vulkan_ready));
         }
         g_mutex_unlock(&self->lock);
-        return;
+        return false;
     }
 
     self->ring.mark_frame_ready();
@@ -2693,6 +2696,7 @@ producer_handle_accelerated_paint(_VividWebProducer* self,
     /* Wake the relay thread outside self->lock; it must never invert into it. */
     if (frame_callback)
         frame_callback(frame_callback_user_data);
+    return true;
 }
 
 void
@@ -2779,7 +2783,6 @@ VividWebClient::OnPaint(CefRefPtr<CefBrowser> browser,
     with_producer([&](_VividWebProducer* producer) {
         producer_handle_software_paint(producer, buffer, width, height);
     });
-    RestoreOneShotSuspendedIfNeeded(browser);
 }
 
 void
@@ -2791,9 +2794,9 @@ VividWebClient::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
     if (type != PET_VIEW)
         return;
     with_producer([&](_VividWebProducer* producer) {
-        producer_handle_accelerated_paint(producer, info);
+        if (producer_handle_accelerated_paint(producer, info))
+            RestoreOneShotSuspendedIfNeeded(browser);
     });
-    RestoreOneShotSuspendedIfNeeded(browser);
 }
 
 void

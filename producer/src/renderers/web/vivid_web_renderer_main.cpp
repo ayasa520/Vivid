@@ -306,6 +306,7 @@ bool convert_web_pool(const VividWebProducerBufferSet& source,
         .fourcc = source.fourcc,
         .modifier = source.modifier,
         .premultiplied = source.premultiplied,
+        .renegotiable = TRUE,
         .n_buffers = source.n_buffers,
     };
     for (guint32 i = 0; i < source.n_buffers; i++) {
