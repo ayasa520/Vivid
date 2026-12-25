@@ -588,8 +588,8 @@ log_gpu_device(guint index, const VividGpuDevice* device)
     }
 }
 
-gboolean
-vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
+static gboolean
+enumerate_devices(VividGpuDeviceList* out_list, const gchar* requested_node)
 {
     g_return_val_if_fail(out_list != NULL, FALSE);
 
@@ -705,7 +705,9 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
             continue;
         }
 
-        fill_lspci_name_for_pci_address(device.pci_address, device.name, sizeof(device.name));
+        if (requested_node && !g_str_equal(device.render_node, requested_node))
+            continue;
+
         fill_scene_dmabuf_caps_from_physical_device(gpus[i], &extensions, &device);
         gpu_devices_add(out_list, &device);
     }
@@ -718,12 +720,25 @@ vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
           sizeof(out_list->devices[0]),
           compare_gpu_devices_by_render_node);
 
-    for (guint i = 0; i < out_list->n_devices; i++)
-        log_gpu_device(i, &out_list->devices[i]);
-
     if (out_list->n_devices == 0) {
         g_warning("VividGpuDevices: Vulkan reported devices but none is usable");
         return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean
+vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list)
+{
+    if (!enumerate_devices(out_list, NULL))
+        return FALSE;
+
+    /* Only the device picker needs PCI display names. Enrich the final list
+     * once, after collapsing duplicate ICDs, never during worker startup. */
+    for (guint i = 0; i < out_list->n_devices; i++) {
+        VividGpuDevice* device = &out_list->devices[i];
+        fill_lspci_name_for_pci_address(device->pci_address, device->name, sizeof(device->name));
+        log_gpu_device(i, device);
     }
     return TRUE;
 }
@@ -769,7 +784,8 @@ vivid_gpu_device_resolve(const gchar*     render_device_value,
                           VividGpuDevice* out_device)
 {
     VividGpuDeviceList list;
-    if (!vivid_gpu_devices_enumerate(&list))
+    const gchar* node = render_device_value_is_auto(render_device_value) ? NULL : render_device_value;
+    if (!enumerate_devices(&list, node))
         return FALSE;
     return vivid_gpu_devices_resolve(&list, render_device_value, out_device);
 }

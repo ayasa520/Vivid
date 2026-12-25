@@ -21,9 +21,7 @@ resolve_expected_gpu(const VividRendererHostInit* init,
                      GError** error)
 {
     g_autofree gchar* render_node = byte_view_dup(&init->render_node);
-    VividGpuDeviceList devices;
-    if (!vivid_gpu_devices_enumerate(&devices) ||
-        !vivid_gpu_devices_resolve(&devices, render_node, out_gpu)) {
+    if (!vivid_gpu_device_resolve(render_node, out_gpu)) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_NOT_FOUND,

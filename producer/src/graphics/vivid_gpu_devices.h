@@ -100,7 +100,7 @@ gboolean vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
                                     const gchar*               render_device_value,
                                     VividGpuDevice*           out_device);
 
-/* Convenience wrapper: enumerate, then resolve. */
+/* Resolve a worker device without looking up display names or probing other nodes for export. */
 gboolean vivid_gpu_device_resolve(const gchar*     render_device_value,
                                    VividGpuDevice* out_device);
 
