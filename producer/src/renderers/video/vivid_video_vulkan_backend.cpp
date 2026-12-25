@@ -1881,14 +1881,28 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                        1,
                        &copy);
     } else {
-        VkClearColorValue clear_color {};
-        clear_color.float32[3] = 1.0f;
-        vkCmdClearColorImage(command_buffer,
-                             target.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             &clear_color,
-                             1,
-                             &color_range);
+        // Only letterboxing leaves pixels outside the blit. Keep the
+        // transfer writes ordered even where the blit covers the clear.
+        if (regions.draw_width != target.width || regions.draw_height != target.height) {
+            VkClearColorValue black {};
+            black.float32[3] = 1.0f;
+            vkCmdClearColorImage(command_buffer, target.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color_range);
+            const VkImageMemoryBarrier cleared {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = target.image,
+                .subresourceRange = color_range,
+            };
+            vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &cleared);
+        }
 
         /*
          * The decoded frame rarely matches the output size (a 4K or 1080p
@@ -1905,13 +1919,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
             static_cast<uint32_t>(std::max(regions.src1.x - regions.src0.x, 1));
         const uint32_t region_height =
             static_cast<uint32_t>(std::max(regions.src1.y - regions.src0.y, 1));
-        const uint32_t draw_width =
-            static_cast<uint32_t>(std::max(regions.dst1.x - regions.dst0.x, 1));
-        const uint32_t draw_height =
-            static_cast<uint32_t>(std::max(regions.dst1.y - regions.dst0.y, 1));
         std::vector<VkExtent2D> plan;
         if (linear_filter)
-            plan = compute_downsample_plan(region_width, region_height, draw_width, draw_height);
+            plan = compute_downsample_plan(region_width, region_height,
+                                           regions.draw_width, regions.draw_height);
         if (!plan.empty() && !ensure_downsample_chain(backend, source.format, plan))
             plan.clear();
         backend.last_downsample_steps = static_cast<uint32_t>(plan.size());
