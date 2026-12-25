@@ -80,6 +80,18 @@ Start the producer first, then run `vivid-layer-shell-consumer`. See the
 [layer-shell consumer guide](consumer/layer-shell/README.md) for compositor
 autostart configuration.
 
+## Use local video wallpapers
+
+In **Settings → Wallpaper Library**, enter a video file path or a folder containing
+MP4, M4V or MOV files. Return to Browse and select a video. Vivid plays the file
+in place, so you can keep it on a Linux drive without mounting a Steam library.
+Only files directly inside the selected folder are listed. A matching image such
+as `lake.jpg` supplies the cover for `lake.mp4`.
+
+For H.264 and HEVC (H.265), the selected GPU and its GStreamer decoder must
+support the video's codec and profile. The file extension alone does not
+determine playback support.
+
 ## Build
 
 Producer build artifacts are written under `producer/.build`.

@@ -83,7 +83,9 @@ SCENE_PROPERTY_EDITABLE_TYPES = {
     "slider",
     "textinput",
 }
-THUMBNAIL_EXTENSIONS = {".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+THUMBNAIL_EXTENSIONS = (".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp")
+# The video worker demuxes QuickTime and MPEG-4 containers with qtdemux.
+LOCAL_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov"}
 REMOTE_IMAGE_MAX_BYTES = 16 * 1024 * 1024
 REMOTE_IMAGE_TIMEOUT_SECONDS = 8
 REMOTE_IMAGE_USER_AGENT = (
@@ -409,8 +411,8 @@ def wallpaper_properties_patch(state, display_key, project_path, project_type, p
     return {PER_OUTPUT_PROJECTS: projects}
 
 
-def is_dir(path):
-    return bool(path) and pathlib.Path(path).is_dir()
+def is_local_video(path):
+    return path.suffix.lower() in LOCAL_VIDEO_EXTENSIONS and path.is_file()
 
 
 def has_wallpaper_engine_install(steam_library_path):
@@ -430,6 +432,9 @@ def normalize_library_root_path(path):
     except OSError:
         current = current.absolute()
 
+    if is_local_video(current):
+        return str(current)
+
     probe = current
     while True:
         if has_wallpaper_engine_install(str(probe)):
@@ -446,10 +451,10 @@ def wallpaper_engine_project_roots(library_path):
     if not normalized:
         return []
 
-    if not has_wallpaper_engine_install(normalized):
-        return [normalized] if is_dir(normalized) else []
-
     root = pathlib.Path(normalized)
+    if not has_wallpaper_engine_install(normalized):
+        return [normalized] if root.is_dir() or is_local_video(root) else []
+
     candidates = [
         root / "steamapps" / "workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
         root / "Steamapps" / "Workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
@@ -665,36 +670,20 @@ def normalize_scene_properties(manifest, project_type):
     return sorted(result, key=lambda item: (item["order"], item["name"]))
 
 
-def directory_modified_time(path):
+def modified_time(path):
     try:
         return pathlib.Path(path).stat().st_mtime
     except OSError:
         return 0
 
 
-def load_project(project_dir):
-    manifest = read_project_json(project_dir)
-    if manifest is None:
-        return None
-    project_type = resolve_project_type(manifest)
-    if not project_type:
-        return None
-    entry = resolve_entry_file(manifest, project_type)
-    entry_path = resolve_regular_file(project_dir, entry)
-    if project_type == "scene" and not entry_path:
-        entry_path = resolve_regular_file(project_dir, "scene.pkg")
-    if entry and not entry_path and project_type != "scene":
-        return None
-
-    project_path = str(pathlib.Path(project_dir))
+def project_metadata(path, manifest, project_type, entry, entry_path, preview_path):
+    project_path = str(path)
     title = manifest.get("title").strip() if isinstance(manifest.get("title"), str) else ""
-    if not title:
-        title = pathlib.Path(project_dir).name
-
     return {
         "path": project_path,
-        "basename": pathlib.Path(project_dir).name,
-        "title": title,
+        "basename": path.name,
+        "title": title or path.name,
         "description": manifest.get("description") if isinstance(manifest.get("description"), str) else "",
         "tags": normalize_project_tags(manifest),
         "contentrating": normalize_project_content_rating(manifest.get("contentrating")),
@@ -703,11 +692,41 @@ def load_project(project_dir):
         "entry": entry,
         "entryPath": entry_path,
         "preview": manifest.get("preview") if isinstance(manifest.get("preview"), str) else None,
-        "previewPath": resolve_preview_file(project_dir, manifest),
+        "previewPath": preview_path,
         "configId": resolve_project_config_id(project_path, manifest),
         "sceneProperties": normalize_scene_properties(manifest, project_type),
-        "updatedTime": int(directory_modified_time(project_path)),
+        "updatedTime": int(modified_time(path)),
     }
+
+
+def load_project(path):
+    path = pathlib.Path(path)
+    if not path.is_dir():
+        if not is_local_video(path):
+            return None
+        # The renderer accepts a regular file as the project path. Keep that
+        # identity for per-display settings, even for videos in the same folder.
+        preview = next((image for ext in THUMBNAIL_EXTENSIONS
+                        if (image := path.with_suffix(ext)).is_file()), None)
+        manifest = {"title": path.stem, "preview": preview.name if preview else None}
+        return project_metadata(path, manifest, "video", path.name, str(path),
+                                str(preview) if preview else None)
+
+    manifest = read_project_json(path)
+    if manifest is None:
+        return None
+    project_type = resolve_project_type(manifest)
+    if not project_type:
+        return None
+    entry = resolve_entry_file(manifest, project_type)
+    entry_path = resolve_regular_file(path, entry)
+    if project_type == "scene" and not entry_path:
+        entry_path = resolve_regular_file(path, "scene.pkg")
+    if entry and not entry_path and project_type != "scene":
+        return None
+
+    return project_metadata(path, manifest, project_type, entry, entry_path,
+                            resolve_preview_file(path, manifest))
 
 
 def list_projects(library_path):
@@ -715,14 +734,13 @@ def list_projects(library_path):
     projects = []
     seen = set()
     for root in roots:
+        root = pathlib.Path(root)
         try:
-            children = sorted(pathlib.Path(root).iterdir(), key=lambda child: child.name)
+            children = list(root.iterdir()) if root.is_dir() else [root]
         except OSError:
             continue
         for child in children:
-            if not child.is_dir():
-                continue
-            project = load_project(str(child))
+            project = load_project(child)
             if not project or project["path"] in seen:
                 continue
             seen.add(project["path"])

@@ -75,6 +75,16 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 先启动 producer，再运行 `vivid-layer-shell-consumer`。合成器的自启动配置见
 [layer-shell consumer 指南](consumer/layer-shell/README.md)。
 
+## 使用本地视频壁纸
+
+在“设置 → 壁纸库”中填写视频文件路径，或填写存放 MP4、M4V、MOV 文件的文件夹路径，
+再返回浏览页选择视频。Vivid 直接播放原文件，把视频放在 Linux 分区即可使用，
+无需挂载 Steam 库。只列出文件夹第一层的视频。可以用同名图片作为封面，例如
+`lake.mp4` 对应 `lake.jpg`。
+
+播放 H.264 或 HEVC（H.265）视频需要所选 GPU 和 GStreamer 解码器支持相应的编码和规格。
+仅凭文件扩展名无法判断视频能否播放。
+
 ## 构建
 
 Producer 的构建产物位于 `producer/.build`。

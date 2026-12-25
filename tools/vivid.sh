@@ -30,7 +30,7 @@ Usage:
   tools/vivid.sh protocol {regen|check}
 
   tools/vivid.sh test
-  # Runs the native test suites (scene renderer + producer daemon) via ctest.
+  # Runs the native suites via ctest and the WebUI tests via unittest.
   # Requires a prior `tools/vivid.sh build direct-run`, which also builds the
   # test executables.
 
@@ -531,6 +531,10 @@ run_tests() {
     . "${SCRIPT_DIR}/producer/build_env.sh"
 
     local failed=0
+    echo "==> WebUI tests"
+    if ! (cd "${VIVID_WEBUI_SOURCE_DIR}" && python3 -m unittest discover -s tests); then
+        failed=1
+    fi
     local test_dir
     for test_dir in "${VIVID_DIRECT_RUN_SCENE_BUILD_DIR}" "${VIVID_DIRECT_RUN_DAEMON_BUILD_DIR}"; do
         if [[ ! -f "${test_dir}/CTestTestfile.cmake" ]]; then
