@@ -51,6 +51,20 @@ enum class VideoFillMode
     Stretch = 3,
 };
 
+// The CUDA sampler accepts fractional source coordinates. Vulkan blits and
+// CPU conversion round the same placement to whole pixels at the boundary.
+struct VideoPlacement
+{
+    double src_x, src_y;
+    double sample_width, sample_height;
+    uint32_t dst_x, dst_y;
+    uint32_t draw_width, draw_height;
+};
+
+VideoPlacement
+compute_video_placement(VideoFillMode mode, uint32_t src_width, uint32_t src_height,
+                        uint32_t dst_width, uint32_t dst_height);
+
 /*
  * The direct-video path owns its Vulkan runtime because it can run without any
  * scene renderer. Keeping every Vulkan object that can destroy or wait on that

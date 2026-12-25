@@ -546,15 +546,6 @@ struct VideoFitParameters
 constexpr uint32_t kVideoMaxTapsPerAxis = 8;
 
 uint32_t
-clamped_round_to_u32(double value, uint32_t minimum, uint32_t maximum)
-{
-    if (!std::isfinite(value))
-        return minimum;
-    value = std::clamp(value, static_cast<double>(minimum), static_cast<double>(maximum));
-    return static_cast<uint32_t>(std::llround(value));
-}
-
-uint32_t
 double_to_fixed_16(double value, gboolean allow_zero)
 {
     if (!std::isfinite(value) || value < 0.0)
@@ -575,48 +566,16 @@ compute_video_fit_parameters(VideoFillMode mode,
                              uint32_t dst_width,
                              uint32_t dst_height)
 {
+    const auto fit = compute_video_placement(mode, src_width, src_height, dst_width, dst_height);
     VideoFitParameters params;
-    src_width = std::max(src_width, 1u);
-    src_height = std::max(src_height, 1u);
-    dst_width = std::max(dst_width, 1u);
-    dst_height = std::max(dst_height, 1u);
-
-    double src_x = 0.0;
-    double src_y = 0.0;
-    double sample_width = static_cast<double>(src_width);
-    double sample_height = static_cast<double>(src_height);
-    params.draw_width = dst_width;
-    params.draw_height = dst_height;
-
-    const double src_aspect = sample_width / sample_height;
-    const double dst_aspect =
-        static_cast<double>(dst_width) / static_cast<double>(dst_height);
-
-    if (mode == VideoFillMode::Fill) {
-        double scale = std::min(static_cast<double>(dst_width) / sample_width,
-                                static_cast<double>(dst_height) / sample_height);
-        params.draw_width =
-            clamped_round_to_u32(sample_width * scale, 1, dst_width);
-        params.draw_height =
-            clamped_round_to_u32(sample_height * scale, 1, dst_height);
-        params.dst_x = (dst_width - params.draw_width) / 2u;
-        params.dst_y = (dst_height - params.draw_height) / 2u;
-    } else if (mode == VideoFillMode::Cover) {
-        if (src_aspect > dst_aspect) {
-            sample_width = static_cast<double>(src_height) * dst_aspect;
-            sample_width = std::clamp(sample_width, 1.0, static_cast<double>(src_width));
-            src_x = (static_cast<double>(src_width) - sample_width) * 0.5;
-        } else {
-            sample_height = static_cast<double>(src_width) / dst_aspect;
-            sample_height = std::clamp(sample_height, 1.0, static_cast<double>(src_height));
-            src_y = (static_cast<double>(src_height) - sample_height) * 0.5;
-        }
-    }
-
-    params.src_x0_fp = double_to_fixed_16(src_x, TRUE);
-    params.src_y0_fp = double_to_fixed_16(src_y, TRUE);
-    params.step_x_fp = double_to_fixed_16(sample_width / params.draw_width, FALSE);
-    params.step_y_fp = double_to_fixed_16(sample_height / params.draw_height, FALSE);
+    params.dst_x = fit.dst_x;
+    params.dst_y = fit.dst_y;
+    params.draw_width = fit.draw_width;
+    params.draw_height = fit.draw_height;
+    params.src_x0_fp = double_to_fixed_16(fit.src_x, TRUE);
+    params.src_y0_fp = double_to_fixed_16(fit.src_y, TRUE);
+    params.step_x_fp = double_to_fixed_16(fit.sample_width / fit.draw_width, FALSE);
+    params.step_y_fp = double_to_fixed_16(fit.sample_height / fit.draw_height, FALSE);
 
     const auto taps_for_step = [](uint32_t step_fp) {
         const uint32_t taps = (step_fp + (2u << 16) - 1u) / (2u << 16);

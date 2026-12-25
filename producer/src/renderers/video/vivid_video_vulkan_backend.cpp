@@ -52,6 +52,33 @@ CUresult CUDAAPI CuWaitExternalSemaphoresAsync(
 }
 #endif
 
+VideoPlacement
+compute_video_placement(VideoFillMode mode, uint32_t src_width, uint32_t src_height,
+                        uint32_t dst_width, uint32_t dst_height)
+{
+    const double width = src_width;
+    const double height = src_height;
+    VideoPlacement result { 0, 0, width, height, 0, 0, dst_width, dst_height };
+
+    if (mode == VideoFillMode::Fill) {
+        const double scale = std::min(dst_width / width, dst_height / height);
+        result.draw_width = std::max(1u, static_cast<uint32_t>(std::llround(width * scale)));
+        result.draw_height = std::max(1u, static_cast<uint32_t>(std::llround(height * scale)));
+        result.dst_x = (dst_width - result.draw_width) / 2;
+        result.dst_y = (dst_height - result.draw_height) / 2;
+    } else if (mode == VideoFillMode::Cover) {
+        const double aspect = static_cast<double>(dst_width) / dst_height;
+        if (width / height > aspect) {
+            result.sample_width = std::clamp(height * aspect, 1.0, width);
+            result.src_x = (width - result.sample_width) * 0.5;
+        } else {
+            result.sample_height = std::clamp(width / aspect, 1.0, height);
+            result.src_y = (height - result.sample_height) * 0.5;
+        }
+    }
+    return result;
+}
+
 namespace
 {
 
@@ -80,108 +107,41 @@ vk_result_name(VkResult result)
 
 struct VideoBlitRegions
 {
-    VkOffset3D src0 { 0, 0, 0 };
-    VkOffset3D src1 { 1, 1, 1 };
-    VkOffset3D dst0 { 0, 0, 0 };
-    VkOffset3D dst1 { 1, 1, 1 };
-    uint32_t draw_width { 1 };
-    uint32_t draw_height { 1 };
+    VkOffset3D src0, src1;
+    VkOffset3D dst0, dst1;
+    uint32_t draw_width, draw_height;
 };
 
-uint32_t
-clamped_round_to_u32(double value, uint32_t minimum, uint32_t maximum)
-{
-    if (!std::isfinite(value))
-        return minimum;
-    value = std::clamp(value, static_cast<double>(minimum), static_cast<double>(maximum));
-    return static_cast<uint32_t>(std::llround(value));
-}
-
 VideoBlitRegions
-compute_video_blit_regions(VideoFillMode mode,
-                           uint32_t src_width,
-                           uint32_t src_height,
-                           uint32_t dst_width,
-                           uint32_t dst_height)
+compute_video_blit_regions(VideoFillMode mode, uint32_t src_width, uint32_t src_height,
+                           uint32_t dst_width, uint32_t dst_height)
 {
-    src_width = std::max(src_width, 1u);
-    src_height = std::max(src_height, 1u);
-    dst_width = std::max(dst_width, 1u);
-    dst_height = std::max(dst_height, 1u);
-
-    VideoBlitRegions regions;
-    regions.src0 = VkOffset3D { 0, 0, 0 };
-    regions.src1 =
-        VkOffset3D { static_cast<int32_t>(src_width), static_cast<int32_t>(src_height), 1 };
-    regions.dst0 = VkOffset3D { 0, 0, 0 };
-    regions.dst1 =
-        VkOffset3D { static_cast<int32_t>(dst_width), static_cast<int32_t>(dst_height), 1 };
-    regions.draw_width = dst_width;
-    regions.draw_height = dst_height;
-
-    if (src_width == dst_width && src_height == dst_height)
-        return regions;
-
-    // With a unit scale, center a whole-pixel crop just like the bars
-    // below. Rounding the two floating-point edges independently can add
-    // a column or row and turn a native-size copy into a resampling pass.
-    if (mode == VideoFillMode::Cover &&
+    // A unit-scale crop is a whole-pixel copy. Independently rounding its
+    // fractional edges can add a column or row and force resampling.
+    const bool same_size = src_width == dst_width && src_height == dst_height;
+    const bool crop_only = mode == VideoFillMode::Cover &&
         ((src_height == dst_height && src_width > dst_width) ||
-         (src_width == dst_width && src_height > dst_height))) {
+         (src_width == dst_width && src_height > dst_height));
+    if (same_size || crop_only) {
         const auto x = static_cast<int32_t>((src_width - dst_width) / 2);
         const auto y = static_cast<int32_t>((src_height - dst_height) / 2);
-        regions.src0 = { x, y, 0 };
-        regions.src1 = { x + regions.dst1.x, y + regions.dst1.y, 1 };
-    } else if (mode == VideoFillMode::Fill) {
-        double scale = std::min(static_cast<double>(dst_width) / static_cast<double>(src_width),
-                                static_cast<double>(dst_height) / static_cast<double>(src_height));
-        regions.draw_width =
-            clamped_round_to_u32(static_cast<double>(src_width) * scale, 1, dst_width);
-        regions.draw_height =
-            clamped_round_to_u32(static_cast<double>(src_height) * scale, 1, dst_height);
-        const uint32_t dst_x = (dst_width - regions.draw_width) / 2u;
-        const uint32_t dst_y = (dst_height - regions.draw_height) / 2u;
-        regions.dst0 = VkOffset3D { static_cast<int32_t>(dst_x),
-                                    static_cast<int32_t>(dst_y),
-                                    0 };
-        regions.dst1 =
-            VkOffset3D { static_cast<int32_t>(dst_x + regions.draw_width),
-                         static_cast<int32_t>(dst_y + regions.draw_height),
-                         1 };
-    } else if (mode == VideoFillMode::Cover) {
-        const double src_aspect =
-            static_cast<double>(src_width) / static_cast<double>(src_height);
-        const double dst_aspect =
-            static_cast<double>(dst_width) / static_cast<double>(dst_height);
-        double src_x = 0.0;
-        double src_y = 0.0;
-        double sample_width = static_cast<double>(src_width);
-        double sample_height = static_cast<double>(src_height);
-        if (src_aspect > dst_aspect) {
-            sample_width = std::clamp(static_cast<double>(src_height) * dst_aspect,
-                                      1.0,
-                                      static_cast<double>(src_width));
-            src_x = (static_cast<double>(src_width) - sample_width) * 0.5;
-        } else {
-            sample_height = std::clamp(static_cast<double>(src_width) / dst_aspect,
-                                       1.0,
-                                       static_cast<double>(src_height));
-            src_y = (static_cast<double>(src_height) - sample_height) * 0.5;
-        }
-        const uint32_t src_x0 =
-            clamped_round_to_u32(std::floor(src_x), 0, src_width - 1u);
-        const uint32_t src_y0 =
-            clamped_round_to_u32(std::floor(src_y), 0, src_height - 1u);
-        const uint32_t src_x1 =
-            clamped_round_to_u32(std::ceil(src_x + sample_width), src_x0 + 1u, src_width);
-        const uint32_t src_y1 =
-            clamped_round_to_u32(std::ceil(src_y + sample_height), src_y0 + 1u, src_height);
-        regions.src0 =
-            VkOffset3D { static_cast<int32_t>(src_x0), static_cast<int32_t>(src_y0), 0 };
-        regions.src1 =
-            VkOffset3D { static_cast<int32_t>(src_x1), static_cast<int32_t>(src_y1), 1 };
+        const auto w = static_cast<int32_t>(dst_width);
+        const auto h = static_cast<int32_t>(dst_height);
+        return { { x, y, 0 }, { x + w, y + h, 1 }, { 0, 0, 0 }, { w, h, 1 },
+                 dst_width, dst_height };
     }
-    return regions;
+
+    const auto fit = compute_video_placement(mode, src_width, src_height, dst_width, dst_height);
+    return {
+        .src0 = { static_cast<int32_t>(fit.src_x), static_cast<int32_t>(fit.src_y), 0 },
+        .src1 = { static_cast<int32_t>(std::ceil(fit.src_x + fit.sample_width)),
+                  static_cast<int32_t>(std::ceil(fit.src_y + fit.sample_height)), 1 },
+        .dst0 = { static_cast<int32_t>(fit.dst_x), static_cast<int32_t>(fit.dst_y), 0 },
+        .dst1 = { static_cast<int32_t>(fit.dst_x + fit.draw_width),
+                  static_cast<int32_t>(fit.dst_y + fit.draw_height), 1 },
+        .draw_width = fit.draw_width,
+        .draw_height = fit.draw_height,
+    };
 }
 
 } // namespace
