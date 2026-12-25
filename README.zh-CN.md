@@ -17,19 +17,34 @@ Vivid 是 Wallpaper Engine 的 Linux 开源重实现。
 已经解包，可以直接安装。
 
 64 位 Intel/AMD 设备选择 `x86_64`，64 位 Arm 设备选择 `aarch64`。运行
-`uname -m` 可以查看当前系统的架构。Vivid 需要安装 Flatpak producer（渲染端），
-再根据桌面环境选择一个 consumer（桌面端）：
+`uname -m` 可以查看当前系统的架构。渲染端在 AppImage 和 Flatpak 中任选一个，
+再根据桌面环境选择一个 consumer（桌面端）。
 
 | 桌面环境 | Release 文件 |
 | --- | --- |
-| Producer 和控制界面 | `io.github.ayasa520.Vivid-<版本>-<架构>.flatpak` |
+| 渲染端和控制界面（AppImage） | `Vivid-<版本>-<架构>.AppImage` |
+| 渲染端和控制界面（Flatpak） | `io.github.ayasa520.Vivid-<版本>-<架构>.flatpak` |
 | GNOME Shell | `vivid-consumer-gnome-<版本>-<架构>.zip` |
 | KDE Plasma | `vivid-consumer-kde-<版本>-<架构>.zip` |
 | Hyprland、Sway、niri 及其他支持 layer-shell 的合成器 | `vivid-layer-shell-consumer-<版本>-<架构>` |
 
 下面以 `1.0.6` 的 x86_64 文件为例。请在下载文件所在的目录运行命令。
 
-### Producer
+### AppImage 渲染端
+
+给下载的文件添加执行权限并运行，然后打开[控制界面](http://127.0.0.1:8765/)。
+两种安装包使用相同的显示套接字和控制端口，切换前请先退出正在运行的 Vivid。
+
+```sh
+chmod +x ./Vivid-1.0.6-x86_64.AppImage
+./Vivid-1.0.6-x86_64.AppImage
+```
+
+AppImage 使用宿主机的显卡驱动，配置默认保存在 `~/.config/vivid-producer`，
+与 Flatpak 分开。NVIDIA 视频硬解需要驱动提供 CUDA 和 `libnvcuvid.so.1`。
+仅提供 V4L2 解码接口的 Jetson 设备无法使用这条解码路径。
+
+### Flatpak 渲染端
 
 为当前用户安装 Flatpak bundle，然后从应用菜单或命令行启动 Vivid：
 
@@ -105,6 +120,21 @@ flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
 
 Producer 的构建产物位于 `producer/.build`。
 
+### AppImage
+
+在 x86_64 或 aarch64 的 Arch Linux 上原生构建。所需依赖见
+[发布流程中的 AppImage 任务](.github/workflows/release.yml)。
+
+```sh
+git submodule update --init --recursive
+tools/vivid.sh build appimage
+```
+
+默认生成 `producer/.build/appimage/Vivid-1.0.0-<架构>.AppImage`。
+可通过 `VIVID_APPIMAGE_VERSION` 和 `VIVID_BUILD_JOBS` 指定版本号和并行任务数。
+构建脚本会下载 CEF、AnyLinux sharun、appimagetool 和 DwarFS。
+如果发行版缺少 GStreamer 的 `nvcodec` 插件，脚本会用对应版本的上游源码编译该插件。
+
 ### Flatpak
 
 ```sh
@@ -173,6 +203,7 @@ Shell 扩展，因为 Mutter 不支持 layer-shell。
 ### 清理
 
 ```sh
+tools/vivid.sh clean appimage
 tools/vivid.sh clean flatpak
 tools/vivid.sh clean direct-run
 ```

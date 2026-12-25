@@ -118,6 +118,69 @@ jobs:
           path: producer/.build/io.github.ayasa520.Vivid-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}.flatpak
           if-no-files-found: error
 
+  appimage:
+    name: AppImage (${{ matrix.arch }})
+    needs: metadata
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    container: ghcr.io/pkgforge-dev/archlinux:latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VIVID_BUILD_ARCH: ${{ matrix.arch }}
+      VIVID_APPIMAGE_VERSION: ${{ needs.metadata.outputs.version }}
+      VIVID_APPIMAGE_RELEASE_DATE: ${{ needs.metadata.outputs.release_date }}
+    steps:
+      - name: Prepare Arch build environment
+        run: |
+          pacman-key --init
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Syu --needed --noconfirm \
+            base-devel git cmake curl bzip2 python gdbm sqlite spdlog unifdef \
+            meson ninja patchelf glib2-devel libatomic \
+            json-glib gdk-pixbuf2 pango lz4 libdrm mesa libglvnd libva \
+            vulkan-headers vulkan-icd-loader ffnvcodec-headers \
+            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va \
+            alsa-lib libpulse nss libcups at-spi2-core libxcomposite \
+            libxdamage libxrandr libxkbcommon
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build AppImage
+        run: tools/vivid.sh build appimage
+      - name: Check bundled executables without FUSE or a GPU
+        shell: bash
+        run: |
+          cd producer/.build/appimage
+          image="./Vivid-${VIVID_APPIMAGE_VERSION}-${VIVID_BUILD_ARCH}.AppImage"
+          VIVID_PRODUCER_ONLY=1 "${image}" --appimage-extract-and-run --help | grep -- --renderer-registry
+          "${image}" --appimage-extract
+          # Load the packaged plugin directly. Its decoder factories are
+          # registered only when a compatible NVIDIA driver and GPU are present.
+          GST_PLUGIN_SYSTEM_PATH_1_0= GST_REGISTRY_1_0="${PWD}/gst-check.bin" \
+            gst-inspect-1.0 "${PWD}/AppDir/lib/gstreamer-1.0/libgstnvcodec.so"
+          export SHARUN_DIR="${PWD}/AppDir" PYTHONHOME="${PWD}/AppDir"
+          AppDir/bin/python3 AppDir/share/vivid-producer/webui/vivid_webui_server.py --help
+          for kind in scene video web; do
+            # Each worker reaches argument validation before it needs a display.
+            output="$(AppDir/renderers/${kind}/vivid-${kind}-renderer 2>&1 || true)"
+            grep -F "invalid spawn arguments" <<<"${output}"
+          done
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: vivid-appimage-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
+          path: producer/.build/appimage/Vivid-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
   gnome:
     name: GNOME consumer (${{ matrix.arch }})
     needs: metadata
@@ -295,6 +358,7 @@ jobs:
     needs:
       - metadata
       - flatpak
+      - appimage
       - gnome
       - kde
       - layer-shell

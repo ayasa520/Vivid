@@ -67,7 +67,7 @@ if description is None:
     description = ET.SubElement(release, "description")
 if description.find("p") is None:
     paragraph = ET.SubElement(description, "p")
-    paragraph.text = "Flatpak package release."
+    paragraph.text = "Vivid package release."
 
 ET.indent(tree, space="  ")
 tree.write(output, encoding="UTF-8", xml_declaration=True)

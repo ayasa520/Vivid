@@ -8,8 +8,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
     cat <<'EOF'
 Usage:
-  tools/vivid.sh build {direct-run|gnome|kde|layer-shell|flatpak|all}
-  tools/vivid.sh clean {direct-run|gnome|kde|layer-shell|flatpak|producer|consumer|all}
+  tools/vivid.sh build {direct-run|gnome|kde|layer-shell|appimage|flatpak|all}
+  tools/vivid.sh clean {direct-run|gnome|kde|layer-shell|appimage|flatpak|producer|consumer|all}
   tools/vivid.sh completion bash
 
   tools/vivid.sh direct-run {build|clean}
@@ -23,6 +23,7 @@ Usage:
   # run forwards the optional --layer override to vivid-layer-shell-consumer.
   # Compositor snippets: consumer/layer-shell/examples/{hyprland.lua,hyprland.conf,sway.conf,niri.kdl}
 
+  tools/vivid.sh appimage {build|clean}
   tools/vivid.sh flatpak prefetch
   tools/vivid.sh flatpak {build|clean}
   tools/vivid.sh flatpak run-appdir
@@ -64,9 +65,9 @@ _vivid_sh_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     COMPREPLY=()
 
-    local top_commands="build clean direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell consumer flatpak producer protocol test golden completion help -h --help"
-    local build_targets="direct-run producer gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell flatpak all"
-    local clean_targets="direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell flatpak producer consumer all"
+    local top_commands="build clean direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell consumer appimage flatpak producer protocol test golden completion help -h --help"
+    local build_targets="direct-run producer gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell appimage flatpak all"
+    local clean_targets="direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell appimage flatpak producer consumer all"
     local direct_run_actions="build clean run run-producer run-webui"
     local gnome_actions="build clean install zip enable disable reset uninstall log"
     local kde_actions="build clean install zip uninstall log"
@@ -134,6 +135,11 @@ _vivid_sh_completion() {
                         _vivid_complete_words "${layer_shell_actions}"
                         ;;
                 esac
+            fi
+            ;;
+        appimage)
+            if [[ "${COMP_CWORD}" -eq 2 ]]; then
+                _vivid_complete_words "build clean"
             fi
             ;;
         flatpak)
@@ -288,6 +294,9 @@ run_clean() {
         layer-shell|consumer-layer-shell)
             clean_layer_shell_consumer
             ;;
+        appimage)
+            run_appimage clean
+            ;;
         flatpak)
             clean_flatpak
             ;;
@@ -409,6 +418,9 @@ run_build_group() {
         layer-shell|consumer-layer-shell)
             run_layer_shell build "$@"
             ;;
+        appimage)
+            run_appimage build "$@"
+            ;;
         flatpak)
             run_flatpak build "$@"
             ;;
@@ -461,6 +473,23 @@ run_layer_shell() {
             ;;
         *)
             die_usage "unknown layer-shell consumer action: ${action}"
+            ;;
+    esac
+}
+
+run_appimage() {
+    [[ $# -eq 1 ]] || die_usage "expected appimage build or clean"
+    case "$1" in
+        build)
+            "${SCRIPT_DIR}/producer/appimage/build.sh"
+            ;;
+        clean)
+            ROOT_DIR="${REPO_ROOT}/producer"
+            . "${SCRIPT_DIR}/producer/build_env.sh"
+            clean_path "AppImage build cache" "${VIVID_APPIMAGE_BUILD_DIR}"
+            ;;
+        *)
+            die_usage "unknown AppImage action: $1"
             ;;
     esac
 }
@@ -643,6 +672,10 @@ case "${1:-help}" in
                 die_usage "unknown consumer target: ${target}"
                 ;;
         esac
+        ;;
+    appimage)
+        shift
+        run_appimage "$@"
         ;;
     flatpak)
         shift
