@@ -31,7 +31,6 @@
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,7 +50,6 @@
 #define MEDIA_AUDIO_SAMPLE_MAX_VALUES 512u
 #define RELEASE_REAPER_TIMEOUT_MSEC 500u
 #define RELEASE_GATE_WAIT_TIMEOUT_MSEC 600u
-#define UNBIND_ACK_TIMEOUT_MSEC 150u
 #define CLIENT_SOCKET_SOURCE_PRIORITY G_PRIORITY_HIGH
 #define CLIENT_OUTBOX_MAX_BYTES (256u * 1024u)
 #define DMABUF_CAPS_VERSION 3u
@@ -172,13 +170,6 @@ typedef struct
     guint64 renderer_instance_id;
     guint64 renderer_release_point;
 } ReleaseReaperRecord;
-
-typedef struct
-{
-    guint16 opcode;
-    gsize   body_len;
-    guint8* body;
-} ClientDeferredFrame;
 
 typedef struct
 {
@@ -326,11 +317,9 @@ struct _Client
     GPtrArray* outputs;
     ConsumerDmaBufCaps dmabuf_caps;
     VividUnbindAckTracker unbind_acks;
-    GQueue deferred_frames;
     GQueue outbox;
     gsize outbox_pending_bytes;
     gsize outbox_offset;
-    gboolean processing_deferred_frames;
     JsonObject* cached_window_facts_json;
 };
 
@@ -419,7 +408,6 @@ static gboolean send_set_config(Client* client, const Output* output);
 static gboolean render_route_release_gate_wait(gpointer user_data,
                                                guint32  buffer_index,
                                                guint32  timeout_ms);
-static gboolean handle_frame(Client* client, guint16 opcode, const guint8* body, gsize body_len);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
 static void set_buffer_error(GError** error, const gchar* format, ...) G_GNUC_PRINTF(2, 3);
 static guint32 json_object_get_uint_default(JsonObject* object,
@@ -5304,192 +5292,6 @@ send_unbind(Client* client, const Output* output, guint64 generation)
     return sent;
 }
 
-static ClientDeferredFrame*
-client_deferred_frame_new(guint16 opcode, const guint8* body, gsize body_len)
-{
-    ClientDeferredFrame* frame = g_new0(ClientDeferredFrame, 1);
-    frame->opcode = opcode;
-    frame->body_len = body_len;
-    if (body_len > 0 && body) {
-        frame->body = g_malloc(body_len);
-        memcpy(frame->body, body, body_len);
-    }
-    return frame;
-}
-
-static void
-client_deferred_frame_free(ClientDeferredFrame* frame)
-{
-    if (!frame)
-        return;
-    g_free(frame->body);
-    g_free(frame);
-}
-
-static void
-client_queue_deferred_frame(Client* client, guint16 opcode, const guint8* body, gsize body_len)
-{
-    if (!client)
-        return;
-    g_queue_push_tail(&client->deferred_frames,
-                      client_deferred_frame_new(opcode, body, body_len));
-}
-
-static gboolean
-client_process_deferred_frames(Client* client)
-{
-    if (!client || client->processing_deferred_frames)
-        return TRUE;
-
-    client->processing_deferred_frames = TRUE;
-    while (!g_queue_is_empty(&client->deferred_frames)) {
-        ClientDeferredFrame* frame = g_queue_pop_head(&client->deferred_frames);
-        const gboolean keep = handle_frame(client,
-                                           frame->opcode,
-                                           frame->body,
-                                           frame->body_len);
-        client_deferred_frame_free(frame);
-        if (!keep) {
-            client->processing_deferred_frames = FALSE;
-            return FALSE;
-        }
-    }
-    client->processing_deferred_frames = FALSE;
-    return TRUE;
-}
-
-static void
-client_clear_deferred_frames(Client* client)
-{
-    if (!client)
-        return;
-
-    while (!g_queue_is_empty(&client->deferred_frames))
-        client_deferred_frame_free(g_queue_pop_head(&client->deferred_frames));
-}
-
-static gboolean
-client_wait_unbind_ack(Client* client,
-                       guint32 output_id,
-                       guint64 generation,
-                       guint   timeout_msec)
-{
-    if (!client ||
-        !vivid_unbind_ack_tracker_contains(&client->unbind_acks,
-                                           output_id,
-                                           generation)) {
-        return TRUE;
-    }
-
-    /*
-     * UNBIND_DONE is the only frame that can prove the old consumer-side import
-     * state has been torn down. During this short barrier window we still read
-     * the socket so the ack is observed immediately, but defer all other
-     * requests until the new generation has been committed. That preserves
-     * generation-scoped BIND_FAILED semantics: a retry for the just-sent
-     * generation must not be handled while the output object still carries the
-     * old generation number.
-     */
-    const gint64 deadline_usec =
-        g_get_monotonic_time() + ((gint64)timeout_msec * 1000);
-    while (vivid_unbind_ack_tracker_contains(&client->unbind_acks,
-                                             output_id,
-                                             generation)) {
-        const gint64 now_usec = g_get_monotonic_time();
-        if (now_usec >= deadline_usec)
-            break;
-
-        const gint64 remaining_usec = deadline_usec - now_usec;
-        struct pollfd pfd = {
-            .fd = client->fd,
-            .events = POLLIN | POLLHUP | POLLERR | POLLNVAL,
-            .revents = 0,
-        };
-        const gint wait_msec = (gint)MAX((gint64)1,
-                                        MIN((gint64)G_MAXINT,
-                                            (remaining_usec + 999) / 1000));
-        const gint poll_result = poll(&pfd, 1, wait_msec);
-        if (poll_result < 0) {
-            if (errno == EINTR)
-                continue;
-            g_warning("VividProducer: UNBIND_DONE wait poll failed output=%u "
-                      "generation=%" G_GUINT64_FORMAT ": %s",
-                      output_id,
-                      generation,
-                      g_strerror(errno));
-            break;
-        }
-        if (poll_result == 0)
-            break;
-        if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
-            g_warning("VividProducer: UNBIND_DONE wait socket closed/error output=%u "
-                      "generation=%" G_GUINT64_FORMAT " events=0x%x",
-                      output_id,
-                      generation,
-                      pfd.revents);
-            break;
-        }
-        if ((pfd.revents & POLLIN) == 0)
-            continue;
-
-        for (;;) {
-            const gint result =
-                vivid_display_recv_frame_nonblocking(client->fd, &client->recv_state);
-            if (result == VIVID_DISPLAY_CODEC_FRAME_NEED_IO)
-                break;
-
-            if (result == VIVID_DISPLAY_CODEC_FRAME_DONE) {
-                if (client->recv_state.opcode == VIVID_DISPLAY_REQ_UNBIND_DONE) {
-                    handle_frame(client,
-                                 client->recv_state.opcode,
-                                 client->recv_state.body,
-                                 client->recv_state.body_len);
-                } else {
-                    client_queue_deferred_frame(client,
-                                                client->recv_state.opcode,
-                                                client->recv_state.body,
-                                                client->recv_state.body_len);
-                }
-                vivid_display_recv_state_clear(&client->recv_state);
-                continue;
-            }
-
-            g_warning("VividProducer: UNBIND_DONE wait protocol error output=%u "
-                      "generation=%" G_GUINT64_FORMAT ": %s",
-                      output_id,
-                      generation,
-                      g_strerror(result < 0 ? -result : result));
-            return FALSE;
-        }
-    }
-
-    if (!vivid_unbind_ack_tracker_contains(&client->unbind_acks,
-                                           output_id,
-                                           generation)) {
-        g_message("VividProducer: UNBIND_DONE barrier passed output=%u generation=%"
-                  G_GUINT64_FORMAT " remaining=%u",
-                  output_id,
-                  generation,
-                  vivid_unbind_ack_tracker_count(&client->unbind_acks));
-        return TRUE;
-    }
-
-    const gint64 now_usec = g_get_monotonic_time();
-    const gint64 age_usec =
-        vivid_unbind_ack_tracker_age_usec(&client->unbind_acks,
-                                          output_id,
-                                          generation,
-                                          now_usec);
-    g_warning("VividProducer: UNBIND_DONE barrier timed out outputId=%u "
-              "generation=%" G_GUINT64_FORMAT " age=%" G_GINT64_FORMAT
-              "ms remaining=%u; retaining the old generation",
-              output_id,
-              generation,
-              age_usec >= 0 ? age_usec / 1000 : -1,
-              vivid_unbind_ack_tracker_count(&client->unbind_acks));
-    return FALSE;
-}
-
 static gboolean
 output_has_buffer_index(const Output* output, guint32 buffer_index)
 {
@@ -6053,9 +5855,7 @@ client_rebind_output(Client* client, Output* output)
                   "output=%u generation=%" G_GUINT64_FORMAT,
                   output->output_id,
                   output->generation);
-        return client_process_deferred_frames(client)
-            ? OUTPUT_REBIND_RESULT_READY
-            : OUTPUT_REBIND_RESULT_FAILED;
+        return OUTPUT_REBIND_RESULT_READY;
     }
 
     const gint first_frame_acquire_fd = first_frame.acquire_sync_fd;
@@ -6070,36 +5870,24 @@ client_rebind_output(Client* client, Output* output)
                                 first_frame.renderer_instance_id,
                                 first_frame.release_point)) {
         output->needs_renderer_rebind = TRUE;
-        if (send_unbind(client, &candidate, candidate.generation))
-            client_wait_unbind_ack(client,
-                                   candidate.output_id,
-                                   candidate.generation,
-                                   UNBIND_ACK_TIMEOUT_MSEC);
+        send_unbind(client, &candidate, candidate.generation);
         output_release_buffers(&candidate);
-        client_process_deferred_frames(client);
         return OUTPUT_REBIND_RESULT_FAILED;
     }
 
     /*
-     * Commit order matters. Consumers should receive and display the first frame
-     * for the new generation before the old generation is retired. Sending UNBIND
-     * first can clear the desktop or expose uninitialized GPU memory during a
-     * project switch; sending it after the first new FRAME_READY makes the switch
-     * atomic from the user's point of view.
+     * The new frame is already queued ahead of UNBIND. Commit its generation
+     * before the next socket dispatch so a late BIND_FAILED cannot blacklist
+     * the new pool. Closing our old DMA-BUF descriptors leaves the consumer's
+     * imports and the per-frame release fences intact.
      */
-    if (output->n_buffers > 0 && send_unbind(client, output, old_generation)) {
-        client_wait_unbind_ack(client,
-                               output->output_id,
-                               old_generation,
-                               UNBIND_ACK_TIMEOUT_MSEC);
-    }
+    if (output->n_buffers > 0)
+        send_unbind(client, output, old_generation);
     output_release_buffers(output);
     *output = candidate;
     output->needs_renderer_rebind = FALSE;
     output->next_renderer_retry_time_usec = 0;
-    return client_process_deferred_frames(client)
-        ? OUTPUT_REBIND_RESULT_READY
-        : OUTPUT_REBIND_RESULT_FAILED;
+    return OUTPUT_REBIND_RESULT_READY;
 }
 
 static gboolean
@@ -9045,7 +8833,6 @@ client_new(Producer* producer, gint fd)
     client->outputs = g_ptr_array_new_with_free_func((GDestroyNotify)output_free);
     consumer_dmabuf_caps_init(&client->dmabuf_caps);
     vivid_unbind_ack_tracker_init(&client->unbind_acks);
-    g_queue_init(&client->deferred_frames);
     g_queue_init(&client->outbox);
     client->negotiated_version = VIVID_DISPLAY_PROTOCOL_VERSION;
     vivid_display_recv_state_init(&client->recv_state);
@@ -9106,7 +8893,6 @@ client_free(Client* client)
     vivid_display_recv_state_clear(&client->recv_state);
     consumer_dmabuf_caps_clear(&client->dmabuf_caps);
     vivid_unbind_ack_tracker_clear(&client->unbind_acks);
-    client_clear_deferred_frames(client);
     g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
     if (producer && producer->route_table.links) {
         for (guint i = 0; i < client->outputs->len; i++) {
