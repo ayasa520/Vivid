@@ -796,8 +796,6 @@ vivid_scene_producer_prepare_buffers_with_request(
 
     if (!self->render_requested) {
         const VividGpuDevice& gpu_device = self->resolved_gpu;
-        const VividGpuDecoderRoute decoder_route =
-            vivid_gpu_decoder_route_for_vendor(gpu_device.vendor_id);
 
         wallpaper::RenderInitInfo info {};
         info.offscreen = true;
@@ -808,10 +806,6 @@ vivid_scene_producer_prepare_buffers_with_request(
         self->resolved_driver_uuid = std::to_array(gpu_device.driver_uuid);
         info.uuid = self->resolved_gpu_uuid;
         info.driver_uuid = self->resolved_driver_uuid;
-        info.video_texture_decoder_route =
-            decoder_route == VIVID_GPU_DECODER_ROUTE_NVIDIA
-                ? wallpaper::VideoTextureDecoderRoute::Nvidia
-                : wallpaper::VideoTextureDecoderRoute::Va;
         info.render_node = gpu_device.render_node;
         const bool explicit_non_linear_modifier =
             dmabuf_request.require_modifier &&
@@ -830,14 +824,13 @@ vivid_scene_producer_prepare_buffers_with_request(
         info.height = static_cast<uint16_t>(height);
         info.render_scale = render_scale;
 
-        LOG_INFO("VividSceneProducer: initVulkan offscreen DMA-BUF %ux%u render-scale=%.3f fourcc=0x%x device=%s (%s) decoder-route=%s",
+        LOG_INFO("VividSceneProducer: initVulkan offscreen DMA-BUF %ux%u render-scale=%.3f fourcc=0x%x device=%s (%s)",
                   width,
                   height,
                   render_scale,
                   dmabuf_request.fourcc,
                   gpu_device.name,
-                  gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node",
-                  vivid_gpu_decoder_route_name(decoder_route));
+                  gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node");
         self->scene->initVulkan(info);
         self->width = width;
         self->height = height;

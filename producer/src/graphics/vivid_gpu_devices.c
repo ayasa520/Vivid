@@ -840,30 +840,6 @@ vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b)
     return TRUE;
 }
 
-VividGpuDecoderRoute
-vivid_gpu_decoder_route_for_vendor(guint32 vendor_id)
-{
-    if (vendor_id == 0)
-        return VIVID_GPU_DECODER_ROUTE_NONE;
-    if (vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA)
-        return VIVID_GPU_DECODER_ROUTE_NVIDIA;
-    return VIVID_GPU_DECODER_ROUTE_VA;
-}
-
-const gchar*
-vivid_gpu_decoder_route_name(VividGpuDecoderRoute route)
-{
-    switch (route) {
-    case VIVID_GPU_DECODER_ROUTE_NVIDIA:
-        return "nvidia";
-    case VIVID_GPU_DECODER_ROUTE_VA:
-        return "va";
-    case VIVID_GPU_DECODER_ROUTE_NONE:
-    default:
-        return "none";
-    }
-}
-
 const gchar*
 vivid_gpu_vendor_name(guint32 vendor_id)
 {

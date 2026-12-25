@@ -1884,8 +1884,11 @@ vivid_video_producer_configure(VividVideoProducer* self,
             return FALSE;
         }
         const video::Device device {
-            next_gpu.render_node, next_gpu.uuid,
-            next_gpu.vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA, true
+            .render_node = next_gpu.render_node,
+            .uuid = next_gpu.uuid,
+            .vendor_id = next_gpu.vendor_id,
+            .export_memory_fd = true,
+            .va_import = true,
         };
         self->plan = video::PlanPlayback(self->video_path.c_str(), device);
     }

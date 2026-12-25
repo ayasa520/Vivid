@@ -14,7 +14,6 @@
 
 #include <dlfcn.h>
 #include <gio/gio.h>
-#include <gst/gst.h>
 
 #include <drm_fourcc.h>
 #include <errno.h>
@@ -293,94 +292,6 @@ new_silent_audio_samples_variant(void)
 }
 
 static void
-log_gstreamer_environment_once(void)
-{
-    static gsize logged = 0;
-    if (!g_once_init_enter(&logged))
-        return;
-
-    /*
-     * Keep this diagnostic process-local. External gst-inspect runs can see a
-     * different registry, plugin path, or feature-rank override than the
-     * producer process. Direct video and scene video textures explicitly select
-     * GPU decoder factories.
-     */
-    guint major = 0;
-    guint minor = 0;
-    guint micro = 0;
-    guint nano = 0;
-    gst_version(&major, &minor, &micro, &nano);
-    g_message("VividProducer: GStreamer runtime version=%u.%u.%u nano=%u",
-              major,
-              minor,
-              micro,
-              nano);
-
-    static const gchar* const env_names[] = {
-        "GST_PLUGIN_PATH",
-        "GST_PLUGIN_SYSTEM_PATH",
-        "GST_PLUGIN_SYSTEM_PATH_1_0",
-        "GST_REGISTRY",
-        "GST_REGISTRY_1_0",
-        "GST_PLUGIN_FEATURE_RANK",
-        "LD_LIBRARY_PATH",
-    };
-    for (guint i = 0; i < G_N_ELEMENTS(env_names); i++) {
-        const gchar* value = g_getenv(env_names[i]);
-        g_message("VividProducer: GStreamer env %s=%s",
-                  env_names[i],
-                  value && *value ? value : "(unset)");
-    }
-
-    static const gchar* const factory_names[] = {
-        "playbin",
-        "uridecodebin",
-        "qtdemux",
-        "h264parse",
-        "mpeg4videoparse",
-        "avdec_h264",
-        "avdec_mpeg4",
-        "openh264dec",
-        "nvh264dec",
-        "nvh264sldec",
-        "nvmpeg4videodec",
-        "vah264dec",
-        "vapostproc",
-        "vulkanh264dec",
-        "avdec_aac",
-        "glupload",
-        "glcolorconvert",
-        "gldownload",
-        "appsink",
-    };
-    for (guint i = 0; i < G_N_ELEMENTS(factory_names); i++) {
-        GstElementFactory* factory = gst_element_factory_find(factory_names[i]);
-        if (!factory) {
-            g_message("VividProducer: GStreamer factory %s=missing",
-                      factory_names[i]);
-            continue;
-        }
-
-        const guint rank = gst_plugin_feature_get_rank(GST_PLUGIN_FEATURE(factory));
-        const gchar* plugin_name =
-            gst_plugin_feature_get_plugin_name(GST_PLUGIN_FEATURE(factory));
-        GstPlugin* plugin =
-            gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(factory));
-        g_message("VividProducer: GStreamer factory %s=available rank=%u "
-                  "plugin=%s version=%s file=%s",
-                  factory_names[i],
-                  rank,
-                  plugin_name ? plugin_name : "(unknown)",
-                  plugin ? gst_plugin_get_version(plugin) : "(unknown)",
-                  plugin ? gst_plugin_get_filename(plugin) : "(unknown)");
-        g_clear_object(&plugin);
-        gst_object_unref(factory);
-    }
-
-    g_once_init_leave(&logged, 1);
-}
-
-static void
 fill_diagnostic_pattern(guint8* pixels,
                         guint32 stride,
                         guint32 width,
@@ -433,15 +344,13 @@ renderer_resolve_gpu_device(VividProducerRenderer* renderer)
                                    &renderer->resolved_gpu);
     if (renderer->resolved_gpu_valid) {
         g_message("VividProducer: render-device '%s' resolved to node=%s name=%s "
-                  "vendor=%s decoder-route=%s",
+                  "vendor=%s",
                   renderer->render_device ? renderer->render_device : "auto",
                   renderer->resolved_gpu.render_node[0]
                       ? renderer->resolved_gpu.render_node
                       : "(unknown)",
                   renderer->resolved_gpu.name,
-                  vivid_gpu_vendor_name(renderer->resolved_gpu.vendor_id),
-                  vivid_gpu_decoder_route_name(
-                      vivid_gpu_decoder_route_for_vendor(renderer->resolved_gpu.vendor_id)));
+                  vivid_gpu_vendor_name(renderer->resolved_gpu.vendor_id));
     } else {
         g_warning("VividProducer: render-device '%s' resolved to no usable Vulkan GPU",
                   renderer->render_device ? renderer->render_device : "auto");
@@ -1638,9 +1547,6 @@ vivid_producer_scene_refresh_config(VividProducerRenderer* renderer)
 static VividProducerRenderer*
 vivid_producer_renderer_new_internal(const VividGpuDeviceList* gpu_devices)
 {
-    gst_init(NULL, NULL);
-    log_gstreamer_environment_once();
-
     VividProducerRenderer* renderer = g_new0(VividProducerRenderer, 1);
     g_mutex_init(&renderer->latest_lock);
     renderer->mode = VIVID_PRODUCER_RENDERER_MODE_DIAGNOSTIC;

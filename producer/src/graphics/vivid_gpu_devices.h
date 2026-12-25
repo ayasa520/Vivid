@@ -39,13 +39,6 @@ G_BEGIN_DECLS
 #define VIVID_GPU_VENDOR_ID_NVIDIA 0x10deu
 #define VIVID_GPU_VENDOR_ID_INTEL 0x8086u
 
-typedef enum
-{
-    VIVID_GPU_DECODER_ROUTE_NONE = 0,
-    VIVID_GPU_DECODER_ROUTE_NVIDIA,
-    VIVID_GPU_DECODER_ROUTE_VA,
-} VividGpuDecoderRoute;
-
 typedef struct
 {
     guint32 fourcc;
@@ -118,11 +111,6 @@ gboolean vivid_gpu_device_has_scene_modifiers(const VividGpuDevice* device);
 gboolean vivid_gpu_device_supports_scene_dmabuf(const VividGpuDevice* device,
                                                 guint32               fourcc,
                                                 guint64               modifier);
-
-/* Hardware preference. The stream and installed decoders decide the actual route. */
-VividGpuDecoderRoute vivid_gpu_decoder_route_for_vendor(guint32 vendor_id);
-
-const gchar* vivid_gpu_decoder_route_name(VividGpuDecoderRoute route);
 
 /* Stable lowercase vendor tag for protocol JSON: nvidia/intel/amd/unknown. */
 const gchar* vivid_gpu_vendor_name(guint32 vendor_id);
