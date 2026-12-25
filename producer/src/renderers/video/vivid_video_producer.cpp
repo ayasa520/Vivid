@@ -476,24 +476,6 @@ bool_to_string(bool value)
     return value ? "true" : "false";
 }
 
-bool
-gpu_device_equal(const VividGpuDevice& a, const VividGpuDevice& b)
-{
-    return std::strcmp(a.render_node, b.render_node) == 0 &&
-        std::strcmp(a.name, b.name) == 0 &&
-        std::strcmp(a.pci_address, b.pci_address) == 0 &&
-        a.vendor_id == b.vendor_id &&
-        a.drm_render_major == b.drm_render_major &&
-        a.drm_render_minor == b.drm_render_minor &&
-        std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) == 0 &&
-        std::memcmp(a.driver_uuid, b.driver_uuid, sizeof(a.driver_uuid)) == 0 &&
-        a.is_discrete == b.is_discrete &&
-        a.scene_dmabuf_n_caps == b.scene_dmabuf_n_caps &&
-        std::memcmp(a.scene_dmabuf_caps,
-                    b.scene_dmabuf_caps,
-                    sizeof(a.scene_dmabuf_caps[0]) * a.scene_dmabuf_n_caps) == 0;
-}
-
 const char*
 gst_state_name(GstState state)
 {
@@ -2074,7 +2056,7 @@ vivid_video_producer_configure(VividVideoProducer* self,
     const bool render_device_changed =
         self->render_device != next_render_device ||
         self->gpu_device_valid != next_gpu_valid ||
-        (self->gpu_device_valid && !gpu_device_equal(self->gpu_device, next_gpu));
+        (self->gpu_device_valid && !vivid_gpu_device_runtime_equal(&self->gpu_device, &next_gpu));
 
     self->video_path = next_path;
     self->render_device = next_render_device;

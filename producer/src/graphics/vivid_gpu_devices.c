@@ -790,6 +790,28 @@ vivid_gpu_device_resolve(const gchar*     render_device_value,
     return vivid_gpu_devices_resolve(&list, render_device_value, out_device);
 }
 
+gboolean
+vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b)
+{
+    if (!uuid_equal(a->uuid, b->uuid) || !uuid_equal(a->driver_uuid, b->driver_uuid) ||
+        a->vulkan_driver_id != b->vulkan_driver_id || a->vendor_id != b->vendor_id ||
+        a->is_discrete != b->is_discrete ||
+        a->drm_render_major != b->drm_render_major || a->drm_render_minor != b->drm_render_minor ||
+        !g_str_equal(a->render_node, b->render_node) || !g_str_equal(a->pci_address, b->pci_address) ||
+        a->scene_dmabuf_n_caps != b->scene_dmabuf_n_caps)
+        return FALSE;
+
+    /* Tuple order affects negotiation. Compare fields rather than struct padding. */
+    for (guint i = 0; i < a->scene_dmabuf_n_caps; i++) {
+        const VividGpuDmaBufFormatCap* lhs = &a->scene_dmabuf_caps[i];
+        const VividGpuDmaBufFormatCap* rhs = &b->scene_dmabuf_caps[i];
+        if (lhs->fourcc != rhs->fourcc || lhs->modifier != rhs->modifier ||
+            lhs->plane_count != rhs->plane_count)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 VividGpuDecoderRoute
 vivid_gpu_decoder_route_for_vendor(guint32 vendor_id)
 {
@@ -797,10 +819,6 @@ vivid_gpu_decoder_route_for_vendor(guint32 vendor_id)
         return VIVID_GPU_DECODER_ROUTE_NONE;
     if (vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA)
         return VIVID_GPU_DECODER_ROUTE_NVIDIA;
-    /*
-     * Everything that is not NVIDIA decodes through VA-API: Intel and AMD are
-     * the supported cases, and other Mesa-driven hardware has no better route.
-     */
     return VIVID_GPU_DECODER_ROUTE_VA;
 }
 

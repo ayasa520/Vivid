@@ -234,24 +234,6 @@ log_viewport_contract(const char* reason,
 }
 
 bool
-gpu_device_equal(const VividGpuDevice& a, const VividGpuDevice& b)
-{
-    return std::strcmp(a.render_node, b.render_node) == 0 &&
-        std::strcmp(a.name, b.name) == 0 &&
-        std::strcmp(a.pci_address, b.pci_address) == 0 &&
-        a.vendor_id == b.vendor_id &&
-        a.drm_render_major == b.drm_render_major &&
-        a.drm_render_minor == b.drm_render_minor &&
-        std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) == 0 &&
-        std::memcmp(a.driver_uuid, b.driver_uuid, sizeof(a.driver_uuid)) == 0 &&
-        a.is_discrete == b.is_discrete &&
-        a.scene_dmabuf_n_caps == b.scene_dmabuf_n_caps &&
-        std::memcmp(a.scene_dmabuf_caps,
-                    b.scene_dmabuf_caps,
-                    sizeof(a.scene_dmabuf_caps[0]) * a.scene_dmabuf_n_caps) == 0;
-}
-
-bool
 web_export_requests_equal(const VividWebVulkanExportRequest& a,
                           const VividWebVulkanExportRequest& b)
 {
@@ -2948,7 +2930,7 @@ vivid_web_producer_configure(VividWebProducer* self,
     const bool render_device_changed =
         self->render_device != next_render_device ||
         self->resolved_gpu_valid != gpu_valid ||
-        (self->resolved_gpu_valid && !gpu_device_equal(self->resolved_gpu, gpu));
+        (self->resolved_gpu_valid && !vivid_gpu_device_runtime_equal(&self->resolved_gpu, &gpu));
 
     self->project_path = project_dir ? project_dir : "";
     self->entry_url = url;

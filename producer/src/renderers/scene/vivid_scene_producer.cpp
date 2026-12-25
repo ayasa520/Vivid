@@ -93,23 +93,6 @@ void scene_caps_append(VividSceneProducerDmaBufCaps* caps,
     };
 }
 
-bool gpu_device_runtime_equal(const VividGpuDevice& a, const VividGpuDevice& b)
-{
-    return std::strcmp(a.render_node, b.render_node) == 0 &&
-        std::strcmp(a.name, b.name) == 0 &&
-        std::strcmp(a.pci_address, b.pci_address) == 0 &&
-        a.vendor_id == b.vendor_id &&
-        a.drm_render_major == b.drm_render_major &&
-        a.drm_render_minor == b.drm_render_minor &&
-        std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) == 0 &&
-        std::memcmp(a.driver_uuid, b.driver_uuid, sizeof(a.driver_uuid)) == 0 &&
-        a.is_discrete == b.is_discrete &&
-        a.scene_dmabuf_n_caps == b.scene_dmabuf_n_caps &&
-        std::memcmp(a.scene_dmabuf_caps,
-                    b.scene_dmabuf_caps,
-                    sizeof(a.scene_dmabuf_caps[0]) * a.scene_dmabuf_n_caps) == 0;
-}
-
 } // namespace
 
 struct _VividSceneProducer
@@ -481,7 +464,7 @@ vivid_scene_producer_configure(VividSceneProducer* self,
         self->render_device != next_render_device ||
         self->resolved_gpu_valid != next_resolved_gpu_valid ||
         (self->resolved_gpu_valid &&
-         !gpu_device_runtime_equal(self->resolved_gpu, next_resolved_gpu));
+         !vivid_gpu_device_runtime_equal(&self->resolved_gpu, &next_resolved_gpu));
 
     self->project = std::move(project);
     self->project_dir = project_dir ? project_dir : "";

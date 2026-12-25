@@ -104,7 +104,10 @@ gboolean vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
 gboolean vivid_gpu_device_resolve(const gchar*     render_device_value,
                                    VividGpuDevice* out_device);
 
-/* The only vendor -> decoder mapping in the tree. Never user-visible. */
+/* Display names do not affect the lifetime of renderer resources. */
+gboolean vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b);
+
+/* Hardware preference. The stream and installed decoders decide the actual route. */
 VividGpuDecoderRoute vivid_gpu_decoder_route_for_vendor(guint32 vendor_id);
 
 const gchar* vivid_gpu_decoder_route_name(VividGpuDecoderRoute route);
