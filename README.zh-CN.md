@@ -101,8 +101,8 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 无需挂载 Steam 库。只列出文件夹第一层的视频。可以用同名图片作为封面，例如
 `lake.mp4` 对应 `lake.jpg`。
 
-播放 H.264 或 HEVC（H.265）视频需要所选 GPU 和 GStreamer 解码器支持相应的编码和规格。
-仅凭文件扩展名无法判断视频能否播放。
+播放视频需要 GStreamer 解码器支持该视频的编码和规格。硬解不可用时，
+Vivid 会尝试软件解码器，例如 `gst-libav` 提供的解码器。
 
 ## NVIDIA 驱动更新后壁纸黑屏
 
@@ -182,6 +182,12 @@ tools/vivid.sh direct-run run
 ```
 
 Direct-run 产物位于 `producer/.build/direct-run`。
+
+构建视频和场景渲染器时，CMake 会在 `Video decoding` 一行列出已启用的解码方式。
+NVDEC 需要 `gstreamer-cuda-1.0` 1.26 及以上版本和 `ffnvcodec` 12.0 及以上版本。
+VA-API 需要 `gstreamer-va-1.0` 1.22 及以上版本和 `libva`。
+缺少这些开发包也可以构建软件解码版本。运行时要使用硬解，还需安装对应的
+GStreamer 插件 `nvcodec` 或 `va`。
 
 ### 桌面 consumer
 

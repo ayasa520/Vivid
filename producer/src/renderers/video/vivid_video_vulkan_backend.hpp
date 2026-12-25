@@ -9,19 +9,17 @@
 
 #include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
+#ifdef WP_VIDEO_HAS_CUDA
+#include "Video/CudaFrame.hpp"
+#endif
 
 #include <drm/drm_fourcc.h>
-#include <ffnvcodec/dynlink_cuda.h>
 #include <gst/gst.h>
 #include <vulkan/vulkan.h>
 
 #include <array>
 #include <optional>
 #include <vector>
-
-extern "C" {
-typedef struct _GstCudaContext GstCudaContext;
-}
 
 constexpr guint64 VIVID_VIDEO_DMABUF_MODIFIER = DRM_FORMAT_MOD_LINEAR;
 constexpr guint VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT =
@@ -91,6 +89,7 @@ struct VividVideoVulkanExportImage
     void reset();
 };
 
+#ifdef WP_VIDEO_HAS_CUDA
 struct VividVideoCudaExternalBuffer
 {
     VkDevice device { VK_NULL_HANDLE };
@@ -147,6 +146,7 @@ struct VividVideoCudaSyncInterop
 
     void reset();
 };
+#endif
 
 struct VividVideoVulkanImportedImage
 {
@@ -201,8 +201,10 @@ struct VividVideoVulkanBackend
     std::array<VkFence, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fences {};
     std::array<VkSemaphore, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_acquire_semaphores {};
     std::array<bool, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fence_in_flight {};
+#ifdef WP_VIDEO_HAS_CUDA
     VividVideoCudaSyncInterop cuda_sync;
     VividVideoCudaExternalBuffer cuda_rgba_buffer;
+#endif
 
     // Allocated only for software decoding. The synchronous copy completes
     // before the next conversion can write to the same mapping.
@@ -259,6 +261,7 @@ struct VividVideoVulkanBackend
     guint32 drm_fourcc() const { return target_fourcc; }
     guint64 drm_modifier() const { return target_modifier; }
 
+#ifdef WP_VIDEO_HAS_CUDA
     std::optional<VividVideoCudaExternalBuffer>
     create_cuda_external_transfer_buffer(guint64 size, GstCudaContext* cuda_context);
 
@@ -272,6 +275,7 @@ struct VividVideoVulkanBackend
     bool cuda_sync_interop_valid() const { return cuda_sync.valid; }
     bool cuda_stream_wait_copy_done(CUstream stream);
     bool cuda_stream_signal_kernel_done(CUstream stream);
+#endif
 
     /*
      * On the async path *out_acquire_fd receives a SYNC_FD that signals when

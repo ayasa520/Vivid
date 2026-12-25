@@ -109,9 +109,9 @@ in place, so you can keep it on a Linux drive without mounting a Steam library.
 Only files directly inside the selected folder are listed. A matching image such
 as `lake.jpg` supplies the cover for `lake.mp4`.
 
-For H.264 and HEVC (H.265), the selected GPU and its GStreamer decoder must
-support the video's codec and profile. The file extension alone does not
-determine playback support.
+Playback requires a GStreamer decoder that supports the video's codec and
+profile. If hardware decoding is unavailable, Vivid tries a software decoder
+such as one from `gst-libav`.
 
 ## Black wallpaper after an NVIDIA driver update
 
@@ -193,6 +193,12 @@ tools/vivid.sh direct-run run
 ```
 
 Direct-run artifacts stay in `producer/.build/direct-run`.
+
+The video and scene builds detect hardware decoders independently of the
+software path. NVDEC needs `gstreamer-cuda-1.0` 1.26+ and `ffnvcodec` 12.0+
+at build time. VA-API needs `gstreamer-va-1.0` 1.22+ and `libva`. CMake lists
+the enabled backends under `Video decoding`. At runtime, install the matching
+GStreamer plugins (`nvcodec` or `va`) for hardware decoding.
 
 ### Desktop consumers
 

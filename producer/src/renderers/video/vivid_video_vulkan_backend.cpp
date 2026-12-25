@@ -24,11 +24,8 @@
 #include <utility>
 #include <vector>
 
+#ifdef WP_VIDEO_HAS_CUDA
 extern "C" {
-gboolean gst_cuda_context_push(GstCudaContext* ctx);
-gboolean gst_cuda_context_pop(CUcontext* cuda_ctx);
-
-CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
 CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
@@ -51,20 +48,12 @@ CUresult CUDAAPI CuWaitExternalSemaphoresAsync(
     unsigned int numExtSems,
     CUstream stream);
 }
+#endif
 
 namespace
 {
 
 using vivid::vulkan::fourcc_to_vk_format;
-
-const char*
-cuda_error_name(CUresult result)
-{
-    const char* name = nullptr;
-    if (CuGetErrorName(result, &name) == CUDA_SUCCESS && name != nullptr)
-        return name;
-    return "unknown";
-}
 
 const char*
 vk_result_name(VkResult result)
@@ -262,6 +251,7 @@ VividVideoVulkanExportImage::reset()
     initialized = false;
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
 VividVideoCudaExternalBuffer::VividVideoCudaExternalBuffer(
     VividVideoCudaExternalBuffer&& other) noexcept
 {
@@ -333,6 +323,7 @@ VividVideoCudaExternalBuffer::reset()
     device = VK_NULL_HANDLE;
     size = 0;
 }
+#endif
 
 VividVideoVulkanImportedImage::VividVideoVulkanImportedImage(
     VividVideoVulkanImportedImage&& other) noexcept
@@ -432,8 +423,10 @@ void
 VividVideoVulkanBackend::reset()
 {
     release_output();
+#ifdef WP_VIDEO_HAS_CUDA
     cuda_rgba_buffer.reset();
     cuda_sync.reset();
+#endif
     downsample_probe_format = VK_FORMAT_UNDEFINED;
     downsample_format_supported = false;
     for (auto& fence : slot_fences) {
@@ -503,6 +496,7 @@ VividVideoVulkanBackend::eat_frame()
 namespace
 {
 
+#ifdef WP_VIDEO_HAS_CUDA
 /*
  * The async CUDA upload needs three capabilities on top of the export ring:
  * timeline semaphores, OPAQUE_FD export of those timelines into CUDA, and
@@ -575,6 +569,7 @@ query_async_cuda_capability(VividVideoVulkanBackend& backend)
 
     return true;
 }
+#endif
 
 bool
 create_vulkan_device(VividVideoVulkanBackend& backend)
@@ -998,11 +993,13 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
         return !transfer.exports.empty();
     if (!transfer.probe(instance, "VividVideoProducer", gpu_device))
         return false;
+#ifdef WP_VIDEO_HAS_CUDA
     async_cuda_capable = query_async_cuda_capability(*this);
     if (async_cuda_capable) {
         transfer.extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
+#endif
     return true;
 }
 
@@ -1169,6 +1166,7 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
 }
 
 } // namespace
+#ifdef WP_VIDEO_HAS_CUDA
 std::optional<VividVideoCudaExternalBuffer>
 VividVideoVulkanBackend::create_cuda_external_transfer_buffer(guint64 size,
                                                               GstCudaContext* cuda_context)
@@ -1279,7 +1277,7 @@ VividVideoVulkanBackend::create_cuda_external_transfer_buffer(guint64 size,
     if (cuda_result != CUDA_SUCCESS || result.cuda_ptr == 0) {
         g_warning("VividVideoProducer: failed to import Vulkan transfer buffer into CUDA "
                   "result=%s",
-                  cuda_error_name(cuda_result));
+                  wallpaper::video::CudaErrorName(cuda_result));
         return std::nullopt;
     }
 
@@ -1487,6 +1485,7 @@ VividVideoVulkanBackend::cuda_stream_signal_kernel_done(CUstream stream)
     cuda_sync.kernel_value++;
     return true;
 }
+#endif
 
 bool
 VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& format,
@@ -1550,6 +1549,8 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
     if (!target)
         return false;
 
+    VkCommandBuffer command_buffer = backend.command_buffer;
+#ifdef WP_VIDEO_HAS_CUDA
     /*
      * Async path: the CUDA kernel result is consumed through the kernel_done
      * timeline wait, the copy completion is published through copy_done (for
@@ -1560,9 +1561,8 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
     const bool async_path = rgba_buffer != staging_buffer && backend.cuda_sync.valid &&
         backend.cuda_sync.kernel_value > backend.cuda_sync.copy_value;
     const uint32_t slot = backend.in_progress_index;
-    VkCommandBuffer command_buffer = async_path
-        ? backend.slot_command_buffers[slot]
-        : backend.command_buffer;
+    if (async_path)
+        command_buffer = backend.slot_command_buffers[slot];
 
     if (async_path && backend.slot_fence_in_flight[slot]) {
         VkResult wait_result = vkWaitForFences(backend.device,
@@ -1580,6 +1580,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
         (void)vkResetFences(backend.device, 1, &backend.slot_fences[slot]);
         backend.slot_fence_in_flight[slot] = false;
     }
+#endif
 
     VkResult result = vkResetCommandBuffer(command_buffer, 0);
     if (result != VK_SUCCESS)
@@ -1713,6 +1714,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
     if (result != VK_SUCCESS)
         return false;
 
+#ifdef WP_VIDEO_HAS_CUDA
     if (async_path) {
         const uint64_t kernel_wait_value = backend.cuda_sync.kernel_value;
         const uint64_t copy_signal_value = backend.cuda_sync.copy_value + 1;
@@ -1783,7 +1785,9 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
             *out_acquire_fd = acquire_fd;
         else if (acquire_fd >= 0)
             close(acquire_fd);
-    } else {
+    } else
+#endif
+    {
         VkSubmitInfo submit_info {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .pNext = nullptr,

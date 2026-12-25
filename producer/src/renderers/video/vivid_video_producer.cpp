@@ -9,7 +9,6 @@
 #include "vivid_gpu_devices.h"
 #include "vivid_producer_frame_route.hpp"
 #include "vivid_video_vulkan_backend.hpp"
-#include "Video/CudaFrame.hpp"
 #include "Video/Decode.hpp"
 
 #include <gst/app/gstappsink.h>
@@ -41,6 +40,7 @@ constexpr GstClockTime VIDEO_PAUSED_PREROLL_WAIT_NSEC = 250 * GST_MSECOND;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC = 1500ull * 1000ull;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
 
+#ifdef WP_VIDEO_HAS_CUDA
 /*
  * CUDA conversion stays in the producer because it is part of the video sample
  * upload path: NVDEC gives NV12 or P010 CUDAMemory, this kernel scales/crops into the
@@ -437,6 +437,7 @@ DONE:
     ret;
 }
 )ptx";
+#endif
 
 const char*
 bool_to_string(bool value)
@@ -545,25 +546,6 @@ struct VideoFitParameters
 
 constexpr uint32_t kVideoMaxTapsPerAxis = 8;
 
-/*
- * YCbCr -> RGB terms handed to the CUDA kernel as 8.8 fixed point, derived from
- * the stream's colorimetry, plus the chroma sample offsets in 16.16 luma units.
- */
-struct VideoColorParameters
-{
-    int32_t y_offset { 16 };
-    int32_t y_scale { 298 };
-    int32_t r_v { 459 };
-    int32_t g_u { 55 };
-    int32_t g_v { 136 };
-    int32_t b_u { 541 };
-    uint32_t chroma_off_x_fp { 0 };
-    uint32_t chroma_off_y_fp { 1u << 15 };
-    const char* matrix_name { "bt709" };
-    const char* range_name { "limited" };
-    const char* chroma_site_name { "mpeg2" };
-};
-
 uint32_t
 clamped_round_to_u32(double value, uint32_t minimum, uint32_t maximum)
 {
@@ -649,6 +631,26 @@ compute_video_fit_parameters(VideoFillMode mode,
         std::llround(65536.0 / static_cast<double>(params.taps_x * params.taps_y)));
     return params;
 }
+
+#ifdef WP_VIDEO_HAS_CUDA
+/*
+ * YCbCr -> RGB terms handed to the CUDA kernel as 8.8 fixed point, derived from
+ * the stream's colorimetry, plus the chroma sample offsets in 16.16 luma units.
+ */
+struct VideoColorParameters
+{
+    int32_t y_offset { 16 };
+    int32_t y_scale { 298 };
+    int32_t r_v { 459 };
+    int32_t g_u { 55 };
+    int32_t g_v { 136 };
+    int32_t b_u { 541 };
+    uint32_t chroma_off_x_fp { 0 };
+    uint32_t chroma_off_y_fp { 1u << 15 };
+    const char* matrix_name { "bt709" };
+    const char* range_name { "limited" };
+    const char* chroma_site_name { "mpeg2" };
+};
 
 const char*
 video_color_matrix_name(GstVideoColorMatrix matrix)
@@ -741,6 +743,7 @@ compute_video_color_parameters(const GstVideoInfo& info)
         params.chroma_site_name = "jpeg";
     return params;
 }
+#endif
 
 GstElement*
 make_required_element(const char* factory_name, const char* element_name)
@@ -1057,7 +1060,9 @@ struct _VividVideoProducer
 
     VividVideoVulkanBackend vulkan;
     VividVideoVulkanExportRequest export_request {};
+#ifdef WP_VIDEO_HAS_CUDA
     video::CudaKernel cuda_kernel { kYuv420ToRgbaScaleCudaPtx, "VividYuv420ToRgbaScale" };
+#endif
     /* Acquire SYNC_FD of the most recent async upload, owned until published. */
     gint pending_acquire_fd { -1 };
 
@@ -1114,7 +1119,9 @@ reset_vulkan(VividVideoProducer* self)
     if (!self)
         return;
 
+#ifdef WP_VIDEO_HAS_CUDA
     self->cuda_kernel.reset();
+#endif
     if (self->pending_acquire_fd >= 0) {
         close(self->pending_acquire_fd);
         self->pending_acquire_fd = -1;
@@ -1413,11 +1420,13 @@ retry_first_frame(VividVideoProducer* self)
     if (self->uploaded_samples != 0 || !self->plan.advance())
         return;
     stop_pipeline(self);
+#ifdef WP_VIDEO_HAS_CUDA
     if (self->vulkan.cuda_rgba_buffer) {
         self->cuda_kernel.reset();
         self->vulkan.cuda_sync.reset();
         self->vulkan.cuda_rgba_buffer.reset();
     }
+#endif
     (void)ensure_pipeline(self);
 }
 
@@ -1516,6 +1525,7 @@ build_video_route_set(VividVideoProducer& self, DmabufBufferSetView& route_set)
     return route_set.n_buffers > 0;
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
 bool
 ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
 {
@@ -1539,6 +1549,7 @@ ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
               static_cast<unsigned long long>(rgba_size));
     return true;
 }
+#endif
 
 bool
 upload_sample(VividVideoProducer* self, GstSample* sample)
@@ -1623,6 +1634,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return true;
     }
 
+#ifdef WP_VIDEO_HAS_CUDA
     video::CudaFrame source(info, buffer);
     if (!source) {
         if (!self->logged_unexpected_caps) {
@@ -1762,6 +1774,9 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                   bool_to_string(self->playing));
     }
     return true;
+#else
+    return false;
+#endif
 }
 
 bool
