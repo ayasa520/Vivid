@@ -8,15 +8,11 @@
 #include "vivid_video_vulkan_backend.hpp"
 #include "vivid_vulkan_dmabuf.h"
 #include "Video/Decode.hpp"
+#include "Video/DmaBufFrame.hpp"
 
-#include <gst/allocators/gstdmabuf.h>
-#include <gst/va/gstvaallocator.h>
-#include <gst/va/gstvadisplay.h>
-#include <gst/video/video-info-dma.h>
 #include <gst/video/video.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <va/va_drmcommon.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -1013,107 +1009,6 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
 namespace
 {
 
-std::optional<off_t>
-query_fd_size(int fd)
-{
-    if (fd < 0)
-        return std::nullopt;
-    const off_t current = lseek(fd, 0, SEEK_CUR);
-    const off_t end = lseek(fd, 0, SEEK_END);
-    if (current >= 0)
-        (void)lseek(fd, current, SEEK_SET);
-    if (end <= 0)
-        return std::nullopt;
-    return end;
-}
-
-std::string
-drm_fourcc_to_string(uint32_t fourcc)
-{
-    char text[5] {
-        static_cast<char>(fourcc & 0xff),
-        static_cast<char>((fourcc >> 8) & 0xff),
-        static_cast<char>((fourcc >> 16) & 0xff),
-        static_cast<char>((fourcc >> 24) & 0xff),
-        0,
-    };
-    return text;
-}
-
-bool
-parse_va_rgba_dmabuf_caps(GstCaps* caps,
-                          GstVideoInfoDmaDrm& drm_info,
-                          VkFormat& vk_format,
-                          uint64_t& drm_modifier)
-{
-    if (!caps || !gst_video_is_dma_drm_caps(caps))
-        return false;
-
-    gst_video_info_dma_drm_init(&drm_info);
-    if (!gst_video_info_dma_drm_from_caps(&drm_info, caps))
-        return false;
-
-    vk_format = fourcc_to_vk_format(drm_info.drm_fourcc);
-    if (vk_format == VK_FORMAT_UNDEFINED)
-        return false;
-
-    drm_modifier = drm_info.drm_modifier == DRM_FORMAT_MOD_INVALID
-        ? static_cast<uint64_t>(DRM_FORMAT_MOD_LINEAR)
-        : drm_info.drm_modifier;
-    return true;
-}
-
-std::optional<VividVideoVulkanImportedImage>
-import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
-                                   uint32_t width,
-                                   uint32_t height,
-                                   VkFormat vk_format,
-                                   uint64_t drm_modifier,
-                                   int fd,
-                                   uint32_t object_size,
-                                   uint32_t plane_offset,
-                                   uint32_t plane_stride)
-{
-    if (backend.device == VK_NULL_HANDLE || width == 0 || height == 0 ||
-        fd < 0 || plane_stride == 0)
-        return std::nullopt;
-    if (drm_modifier == DRM_FORMAT_MOD_INVALID)
-        drm_modifier = DRM_FORMAT_MOD_LINEAR;
-
-    const VkFormatFeatureFlags modifier_features =
-        backend.transfer.import_features(vk_format, drm_modifier, width, height);
-    if (!(modifier_features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
-        return std::nullopt;
-
-    VividVideoVulkanImportedImage result;
-    result.device = backend.device;
-    result.format = vk_format;
-    result.width = width;
-    result.height = height;
-    result.features = modifier_features;
-
-    const VividVulkanDmaBuf source {
-        .format = vk_format,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        .width = width,
-        .height = height,
-        .modifier = drm_modifier,
-        .fd = fd,
-        .size = object_size,
-        .offset = plane_offset,
-        .stride = plane_stride,
-    };
-    const auto status = vivid_vulkan_import_dmabuf(
-        backend.device, backend.get_fd_properties, &source, &result.image, &result.memory);
-    if (status != VK_SUCCESS) {
-        g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
-                  "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
-                  width, height, plane_stride, static_cast<guint64>(drm_modifier), vk_result_name(status));
-        return std::nullopt;
-    }
-    return result;
-}
-
 constexpr size_t kMaxDownsampleSteps = 8;
 
 /*
@@ -1272,18 +1167,6 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
               plan.back().height);
     return true;
 }
-
-void
-close_va_descriptor_fds(VADRMPRIMESurfaceDescriptor& descriptor)
-{
-    for (uint32_t i = 0; i < descriptor.num_objects && i < 4; i++) {
-        if (descriptor.objects[i].fd >= 0) {
-            close(descriptor.objects[i].fd);
-            descriptor.objects[i].fd = -1;
-        }
-    }
-}
-
 
 } // namespace
 std::optional<VividVideoCudaExternalBuffer>
@@ -1926,149 +1809,50 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int* out_acqui
 }
 
 std::optional<VividVideoVulkanImportedImage>
-VividVideoVulkanBackend::import_va_dmabuf_rgba_image(GstCaps* caps, GstBuffer* buffer)
+VividVideoVulkanBackend::import_video_frame(const wallpaper::video::FrameFormat& format,
+                                             GstBuffer* buffer)
 {
-    auto& backend = *this;
-    if (!caps || !buffer || gst_buffer_n_memory(buffer) != 1)
+    const wallpaper::video::DmaBufFrame frame(format, buffer);
+    if (!frame)
         return std::nullopt;
 
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    if (!memory || !gst_is_dmabuf_memory(memory))
+    const VkFormat vk_format = fourcc_to_vk_format(frame.fourcc);
+    if (vk_format == VK_FORMAT_UNDEFINED)
+        return std::nullopt;
+    const uint64_t modifier = frame.modifier == DRM_FORMAT_MOD_INVALID
+        ? DRM_FORMAT_MOD_LINEAR : frame.modifier;
+    const auto features = transfer.import_features(
+        vk_format, modifier, frame.width, frame.height);
+    if (!(features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
         return std::nullopt;
 
-    GstVideoInfoDmaDrm drm_info;
-    VkFormat vk_format = VK_FORMAT_UNDEFINED;
-    uint64_t drm_modifier = DRM_FORMAT_MOD_INVALID;
-    if (!parse_va_rgba_dmabuf_caps(caps, drm_info, vk_format, drm_modifier))
-        return std::nullopt;
-
-    gsize memory_offset = 0;
-    gsize memory_size = 0;
-    const gsize max_memory_size = gst_memory_get_sizes(memory, &memory_offset, &memory_size);
-    const int fd = gst_dmabuf_memory_get_fd(memory);
-    if (fd < 0 || max_memory_size == 0)
-        return std::nullopt;
-
-    GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
-    const gsize plane_offset = meta && meta->n_planes > 0
-        ? static_cast<gsize>(meta->offset[0])
-        : static_cast<gsize>(GST_VIDEO_INFO_PLANE_OFFSET(&drm_info.vinfo, 0));
-    const gint plane_stride = meta && meta->n_planes > 0
-        ? meta->stride[0]
-        : GST_VIDEO_INFO_PLANE_STRIDE(&drm_info.vinfo, 0);
-    if (plane_stride <= 0)
-        return std::nullopt;
-
-    const gint width = GST_VIDEO_INFO_WIDTH(&drm_info.vinfo);
-    const gint height = GST_VIDEO_INFO_HEIGHT(&drm_info.vinfo);
-    if (width <= 0 || height <= 0)
-        return std::nullopt;
-
-    return import_single_plane_drm_rgba_image(
-        backend,
-        static_cast<uint32_t>(width),
-        static_cast<uint32_t>(height),
-        vk_format,
-        drm_modifier,
-        fd,
-        static_cast<uint32_t>(query_fd_size(fd).value_or(static_cast<off_t>(max_memory_size))),
-        static_cast<uint32_t>(memory_offset + plane_offset),
-        static_cast<uint32_t>(plane_stride));
-}
-
-std::optional<VividVideoVulkanImportedImage>
-VividVideoVulkanBackend::export_va_memory_rgba_image(GstCaps* caps, GstBuffer* buffer)
-{
-    auto& backend = *this;
-    if (!caps || !buffer || gst_buffer_n_memory(buffer) == 0)
-        return std::nullopt;
-
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    if (!memory || !gst_memory_is_type(memory, GST_ALLOCATOR_VASURFACE))
-        return std::nullopt;
-
-    GstVideoInfo info;
-    if (!gst_video_info_from_caps(&info, caps))
-        return std::nullopt;
-    if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_RGBA &&
-        GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_BGRA)
-        return std::nullopt;
-
-    GstVaDisplay* display = gst_va_memory_peek_display(memory);
-    VASurfaceID surface = gst_va_memory_get_surface(memory);
-    if (!display)
-        display = gst_va_buffer_peek_display(buffer);
-    if (surface == VA_INVALID_SURFACE)
-        surface = gst_va_buffer_get_surface(buffer);
-    if (!display || surface == VA_INVALID_SURFACE)
-        return std::nullopt;
-
-    auto* va_display = reinterpret_cast<VADisplay>(gst_va_display_get_va_dpy(display));
-    if (!va_display)
-        return std::nullopt;
-
-    VAStatus status = vaSyncSurface(va_display, surface);
-    if (status != VA_STATUS_SUCCESS) {
-        g_warning("VividVideoProducer: vaSyncSurface failed status=%s", vaErrorStr(status));
+    VividVideoVulkanImportedImage result;
+    result.device = device;
+    result.format = vk_format;
+    result.width = frame.width;
+    result.height = frame.height;
+    result.features = features;
+    const VividVulkanDmaBuf source {
+        .format = vk_format,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .width = frame.width,
+        .height = frame.height,
+        .modifier = modifier,
+        .fd = frame.fd,
+        .size = frame.size,
+        .offset = frame.offset,
+        .stride = frame.stride,
+    };
+    const auto status = vivid_vulkan_import_dmabuf(
+        device, get_fd_properties, &source, &result.image, &result.memory);
+    if (status != VK_SUCCESS) {
+        g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
+                  frame.width, frame.height, frame.stride,
+                  static_cast<guint64>(modifier), vk_result_name(status));
         return std::nullopt;
     }
-
-    VADRMPRIMESurfaceDescriptor descriptor {};
-    for (auto& object : descriptor.objects)
-        object.fd = -1;
-    /*
-     * VA decoders often keep the ready frame as VAMemory instead of negotiating
-     * memory:DMABuf through GStreamer caps. Exporting the already post-processed
-     * surface here keeps decode, colorspace conversion, scale/crop, and final
-     * DMA-BUF publication on GPU memory without introducing a CPU readback path.
-     */
-    status = vaExportSurfaceHandle(va_display,
-                                   surface,
-                                   VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                                   VA_EXPORT_SURFACE_READ_ONLY |
-                                       VA_EXPORT_SURFACE_COMPOSED_LAYERS,
-                                   &descriptor);
-    if (status != VA_STATUS_SUCCESS) {
-        g_warning("VividVideoProducer: vaExportSurfaceHandle failed status=%s",
-                  vaErrorStr(status));
-        return std::nullopt;
-    }
-
-    std::optional<VividVideoVulkanImportedImage> imported;
-    if (descriptor.num_layers == 1 &&
-        descriptor.layers[0].num_planes == 1 &&
-        descriptor.num_objects > 0 &&
-        descriptor.layers[0].object_index[0] < descriptor.num_objects) {
-        const auto& layer = descriptor.layers[0];
-        const auto& object = descriptor.objects[layer.object_index[0]];
-        const VkFormat format = fourcc_to_vk_format(layer.drm_format);
-        if (format != VK_FORMAT_UNDEFINED) {
-            imported = import_single_plane_drm_rgba_image(backend,
-                                                          descriptor.width,
-                                                          descriptor.height,
-                                                          format,
-                                                          object.drm_format_modifier,
-                                                          object.fd,
-                                                          object.size,
-                                                          layer.offset[0],
-                                                          layer.pitch[0]);
-        }
-    }
-
-    if (!imported.has_value()) {
-        g_warning("VividVideoProducer: unsupported VA exported surface fourcc=%s "
-                  "layers=%u objects=%u layer0-format=%s layer0-planes=%u",
-                  drm_fourcc_to_string(descriptor.fourcc).c_str(),
-                  descriptor.num_layers,
-                  descriptor.num_objects,
-                  descriptor.num_layers > 0
-                      ? drm_fourcc_to_string(descriptor.layers[0].drm_format).c_str()
-                      : "none",
-                  descriptor.num_layers > 0 ? descriptor.layers[0].num_planes : 0);
-    }
-
-    close_va_descriptor_fds(descriptor);
-    return imported;
+    return result;
 }
 
 bool

@@ -1673,15 +1673,12 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
     }
 
     if (decoder.transfer == video::Transfer::VaBgra) {
-        auto imported = self->vulkan.import_va_dmabuf_rgba_image(caps, buffer);
-        if (!imported.has_value())
-            imported = self->vulkan.export_va_memory_rgba_image(caps, buffer);
-
+        auto imported = self->vulkan.import_video_frame(self->format, buffer);
         if (!imported.has_value()) {
             if (!self->logged_unexpected_caps) {
                 gchar* caps_text = gst_caps_to_string(caps);
                 g_warning("VividVideoProducer: VA surface export/import failed caps=%s "
-                          "memories=%u; expected RGBA/BGRA VAMemory or RGBA DMA-BUF",
+                          "memories=%u; expected RGBA/BGRA VAMemory or DMA-BUF",
                           caps_text ? caps_text : "(none)",
                           gst_buffer_n_memory(buffer));
                 g_free(caps_text);

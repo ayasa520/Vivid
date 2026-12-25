@@ -283,9 +283,7 @@ struct VividVideoVulkanBackend
                                GstBuffer* buffer, VideoFillMode mode);
 
     std::optional<VividVideoVulkanImportedImage>
-    import_va_dmabuf_rgba_image(GstCaps* caps, GstBuffer* buffer);
-    std::optional<VividVideoVulkanImportedImage>
-    export_va_memory_rgba_image(GstCaps* caps, GstBuffer* buffer);
+    import_video_frame(const wallpaper::video::FrameFormat& format, GstBuffer* buffer);
     bool submit_imported_image(const VividVideoVulkanImportedImage& source,
                                VideoFillMode fill_mode);
 };
