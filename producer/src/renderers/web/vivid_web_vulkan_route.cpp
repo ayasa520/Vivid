@@ -7,6 +7,7 @@
  */
 
 #include "vivid_web_vulkan_route.hpp"
+#include "vivid_vulkan_dmabuf.h"
 
 #include <glib.h>
 #include <fcntl.h>
@@ -60,6 +61,7 @@ vk_result_name(VkResult result)
     case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
     case VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT:
         return "VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT";
+    case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
     default: return "VK_RESULT_UNKNOWN";
     }
 }
@@ -90,17 +92,6 @@ enumerate_device_extensions(VkPhysicalDevice gpu)
         vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, result.data()) != VK_SUCCESS)
         return {};
     return result;
-}
-
-std::optional<uint32_t>
-find_memory_type(const VkPhysicalDeviceMemoryProperties& memory_properties,
-                 uint32_t memory_type_bits)
-{
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; i++) {
-        if ((memory_type_bits & (1u << i)) != 0)
-            return i;
-    }
-    return std::nullopt;
 }
 
 std::optional<uint32_t>
@@ -615,6 +606,7 @@ VividWebVulkanRoute::reset()
     graphics_queue = VK_NULL_HANDLE;
     graphics_queue_family = 0;
     get_memory_fd = nullptr;
+    get_fd_properties = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
     export_requires_dedicated = false;
     export_forbids_device_local_memory = false;
@@ -645,6 +637,7 @@ VividWebVulkanRoute::abandon_for_process_lifetime()
     command_pool = VK_NULL_HANDLE;
     command_buffer = VK_NULL_HANDLE;
     get_memory_fd = nullptr;
+    get_fd_properties = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
     export_requires_dedicated = false;
     export_forbids_device_local_memory = false;
@@ -797,11 +790,14 @@ VividWebVulkanRoute::ensure(const VividGpuDevice& gpu_device,
     get_memory_fd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device,
                                                                     "vkGetMemoryFdKHR"));
+    get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+        vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"));
     get_image_drm_format_modifier_properties =
         reinterpret_cast<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(
             vkGetDeviceProcAddr(device, "vkGetImageDrmFormatModifierPropertiesEXT"));
-    if (!graphics_queue || !get_memory_fd || !get_image_drm_format_modifier_properties) {
-        g_warning("VividWebProducer: Vulkan device gpu=%s missing queue/getMemoryFd/"
+    if (!graphics_queue || !get_memory_fd || !get_fd_properties ||
+        !get_image_drm_format_modifier_properties) {
+        g_warning("VividWebProducer: Vulkan device gpu=%s missing queue/getMemoryFd/getMemoryFdProperties/"
                   "getImageDrmFormatModifierProperties",
                   device_name.c_str());
         reset();
@@ -1194,25 +1190,6 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
     result_image.width = width;
     result_image.height = height;
 
-    VkExternalMemoryImageCreateInfo external_image {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    };
-    VkSubresourceLayout plane_layout {
-        .offset = static_cast<VkDeviceSize>(plane_offset),
-        .size = 0, // Explicit DRM modifier layouts take only offset and row pitch for 2D images.
-        .rowPitch = static_cast<VkDeviceSize>(plane_stride),
-        .arrayPitch = 0,
-        .depthPitch = 0,
-    };
-    VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_info {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-        .pNext = &external_image,
-        .drmFormatModifier = modifier,
-        .drmFormatModifierPlaneCount = 1,
-        .pPlaneLayouts = &plane_layout,
-    };
     const VkImageUsageFlags usage = static_cast<VkImageUsageFlags>(as_blit_target
         ? VK_IMAGE_USAGE_TRANSFER_DST_BIT
         : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -1226,82 +1203,25 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
         return std::nullopt;
     }
 
-    VkImageCreateInfo image_info {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = &modifier_info,
-        .flags = 0,
-        .imageType = VK_IMAGE_TYPE_2D,
+    const VividVulkanDmaBuf source {
         .format = format,
-        .extent = VkExtent3D { width, height, 1 },
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .width = width,
+        .height = height,
+        .modifier = modifier,
+        .fd = fd,
+        .size = object_size,
+        .offset = plane_offset,
+        .stride = plane_stride,
     };
-    VkResult vk_result = vkCreateImage(device, &image_info, nullptr, &result_image.image);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividWebProducer: failed to create imported dmabuf image "
-                  "%ux%u stride=%u modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
-                  width,
-                  height,
-                  plane_stride,
-                  modifier,
-                  vk_result_name(vk_result));
+    const auto status = vivid_vulkan_import_dmabuf(
+        device, get_fd_properties, &source, &result_image.image, &result_image.memory);
+    if (status != VK_SUCCESS) {
+        g_warning("VividWebProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
+                  width, height, plane_stride, static_cast<guint64>(modifier), vk_result_name(status));
         return std::nullopt;
     }
-
-    VkMemoryRequirements requirements {};
-    vkGetImageMemoryRequirements(device, result_image.image, &requirements);
-    const auto memory_type = find_memory_type(memory_properties, requirements.memoryTypeBits);
-    if (!memory_type.has_value()) {
-        g_warning("VividWebProducer: no Vulkan memory type accepts the dmabuf import");
-        return std::nullopt;
-    }
-
-    const int import_fd = dup(fd);
-    if (import_fd < 0) {
-        g_warning("VividWebProducer: failed to duplicate dmabuf fd: %s", g_strerror(errno));
-        return std::nullopt;
-    }
-
-    VkMemoryDedicatedAllocateInfo dedicated_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-        .pNext = nullptr,
-        .image = result_image.image,
-        .buffer = VK_NULL_HANDLE,
-    };
-    VkImportMemoryFdInfoKHR import_info {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .pNext = &dedicated_info,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        .fd = import_fd,
-    };
-    VkMemoryAllocateInfo allocate_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &import_info,
-        .allocationSize = std::max(requirements.size, static_cast<VkDeviceSize>(object_size)),
-        .memoryTypeIndex = memory_type.value(),
-    };
-    vk_result = vkAllocateMemory(device, &allocate_info, nullptr, &result_image.memory);
-    if (vk_result != VK_SUCCESS) {
-        close(import_fd);
-        g_warning("VividWebProducer: failed to import dmabuf memory result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
-    vk_result = vkBindImageMemory(device, result_image.image, result_image.memory, 0);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividWebProducer: failed to bind imported dmabuf image result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
     return result_image;
 }
 

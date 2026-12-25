@@ -17,4 +17,23 @@ gboolean vivid_vulkan_dmabuf_export_supported(VkPhysicalDevice  gpu,
                                              guint64           modifier,
                                              VkImageUsageFlags usage);
 
+typedef struct {
+    VkFormat format;
+    VkImageUsageFlags usage;
+    guint32 width;
+    guint32 height;
+    guint64 modifier;
+    int fd;
+    VkDeviceSize size;
+    guint32 offset;
+    guint32 stride;
+} VividVulkanDmaBuf;
+
+/* The source fd is borrowed. The caller owns both handles on success. */
+VkResult vivid_vulkan_import_dmabuf(VkDevice                       device,
+                                    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties,
+                                    const VividVulkanDmaBuf*       source,
+                                    VkImage*                       image,
+                                    VkDeviceMemory*                memory);
+
 G_END_DECLS

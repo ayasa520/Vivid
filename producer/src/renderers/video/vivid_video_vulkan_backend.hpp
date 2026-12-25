@@ -186,6 +186,7 @@ struct VividVideoVulkanBackend
     VkCommandPool command_pool { VK_NULL_HANDLE };
     VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
+    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties { nullptr };
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr

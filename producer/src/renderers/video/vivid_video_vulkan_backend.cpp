@@ -101,6 +101,8 @@ vk_result_name(VkResult result)
     case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
     case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
     case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+    case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+    case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
     default: return "VK_RESULT_UNKNOWN";
     }
 }
@@ -576,6 +578,7 @@ VividVideoVulkanBackend::reset()
     graphics_queue = VK_NULL_HANDLE;
     graphics_queue_family = 0;
     get_memory_fd = nullptr;
+    get_fd_properties = nullptr;
     get_semaphore_fd = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
     memory_properties = {};
@@ -787,6 +790,8 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
     backend.get_memory_fd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(backend.device,
                                                                     "vkGetMemoryFdKHR"));
+    backend.get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+        vkGetDeviceProcAddr(backend.device, "vkGetMemoryFdPropertiesKHR"));
     backend.get_image_drm_format_modifier_properties =
         reinterpret_cast<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(
             vkGetDeviceProcAddr(backend.device, "vkGetImageDrmFormatModifierPropertiesEXT"));
@@ -1348,98 +1353,25 @@ import_single_plane_drm_rgba_image(VividVideoVulkanBackend& backend,
     result.linear_filter =
         (modifier_features & kLinearBlitSourceFeatures) == kLinearBlitSourceFeatures;
 
-    VkExternalMemoryImageCreateInfo external_image {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    };
-    VkSubresourceLayout plane_layout {
-        .offset = static_cast<VkDeviceSize>(plane_offset),
-        .size = 0, // Explicit DRM modifier layouts take only offset and row pitch for 2D images.
-        .rowPitch = static_cast<VkDeviceSize>(plane_stride),
-        .arrayPitch = 0,
-        .depthPitch = 0,
-    };
-    VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_info {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-        .pNext = &external_image,
-        .drmFormatModifier = drm_modifier,
-        .drmFormatModifierPlaneCount = 1,
-        .pPlaneLayouts = &plane_layout,
-    };
-    VkImageCreateInfo image_info {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = &modifier_info,
-        .flags = 0,
-        .imageType = VK_IMAGE_TYPE_2D,
+    const VividVulkanDmaBuf source {
         .format = vk_format,
-        .extent = VkExtent3D { width, height, 1 },
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .width = width,
+        .height = height,
+        .modifier = drm_modifier,
+        .fd = fd,
+        .size = object_size,
+        .offset = plane_offset,
+        .stride = plane_stride,
     };
-    VkResult vk_result = vkCreateImage(backend.device, &image_info, nullptr, &result.image);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to create imported VA DMA-BUF image result=%s",
-                  vk_result_name(vk_result));
+    const auto status = vivid_vulkan_import_dmabuf(
+        backend.device, backend.get_fd_properties, &source, &result.image, &result.memory);
+    if (status != VK_SUCCESS) {
+        g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
+                  width, height, plane_stride, static_cast<guint64>(drm_modifier), vk_result_name(status));
         return std::nullopt;
     }
-
-    VkMemoryRequirements requirements {};
-    vkGetImageMemoryRequirements(backend.device, result.image, &requirements);
-    const auto memory_type =
-        find_memory_type(backend.memory_properties, requirements.memoryTypeBits, 0);
-    if (!memory_type.has_value()) {
-        g_warning("VividVideoProducer: no Vulkan memory type accepts VA DMA-BUF import");
-        return std::nullopt;
-    }
-
-    const int import_fd = dup(fd);
-    if (import_fd < 0) {
-        g_warning("VividVideoProducer: failed to duplicate VA DMA-BUF fd: %s",
-                  g_strerror(errno));
-        return std::nullopt;
-    }
-
-    VkMemoryDedicatedAllocateInfo dedicated_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-        .pNext = nullptr,
-        .image = result.image,
-        .buffer = VK_NULL_HANDLE,
-    };
-    VkImportMemoryFdInfoKHR import_info {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .pNext = &dedicated_info,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        .fd = import_fd,
-    };
-    VkMemoryAllocateInfo allocate_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &import_info,
-        .allocationSize = std::max(requirements.size, static_cast<VkDeviceSize>(object_size)),
-        .memoryTypeIndex = memory_type.value(),
-    };
-    vk_result = vkAllocateMemory(backend.device, &allocate_info, nullptr, &result.memory);
-    if (vk_result != VK_SUCCESS) {
-        close(import_fd);
-        g_warning("VividVideoProducer: failed to import VA DMA-BUF memory result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
-    vk_result = vkBindImageMemory(backend.device, result.image, result.memory, 0);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to bind imported VA DMA-BUF image result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
     return result;
 }
 
