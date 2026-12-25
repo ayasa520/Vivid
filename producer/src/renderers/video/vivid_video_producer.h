@@ -18,6 +18,7 @@ G_BEGIN_DECLS
 #define VIVID_VIDEO_PRODUCER_MAX_PLANES VIVID_PRODUCER_MAX_PLANES
 #define VIVID_VIDEO_PRODUCER_MAX_BUFFERS VIVID_PRODUCER_MAX_BUFFERS
 #define VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS 64u
+#define VIVID_VIDEO_SAMPLE_TIMEOUT_USEC (1500 * G_TIME_SPAN_MILLISECOND)
 
 typedef struct _VividVideoProducer VividVideoProducer;
 
@@ -85,9 +86,9 @@ void vivid_video_producer_set_release_gate(VividVideoProducer*          self,
                                             const VividRendererReleaseGate* gate);
 
 /*
- * Invoked from GStreamer streaming threads whenever the appsink queued a new
- * decoded sample (or the paused preroll frame). The callback must only wake
- * the relay thread and return; the sample is pulled later by next_frame().
+ * Invoked by GStreamer when a sample, paused preroll or pipeline message
+ * is ready. Only wake the relay here. next_frame() drains the notifications
+ * and handles any seek or decoder change on the relay thread.
  */
 typedef void (*VividVideoProducerFrameCallback)(gpointer user_data);
 void vivid_video_producer_set_frame_callback(

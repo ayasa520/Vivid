@@ -340,7 +340,7 @@ gpointer scene_frame_thread(gpointer user_data)
     auto* worker = static_cast<SceneWorker*>(user_data);
     // The render thread already enforces the scene FPS. A second clock
     // would let an empty poll delay a completed slot by an entire frame.
-    while (vivid_renderer_frame_pump_wait(&worker->pump, 0)) {
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0, 0)) {
         VividSceneProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);

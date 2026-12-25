@@ -295,7 +295,7 @@ gpointer web_frame_thread(gpointer user_data)
     auto* worker = static_cast<WebWorker*>(user_data);
     // CEF already paces paints at the configured windowless frame rate.
     // Static pages need no polling between completed paints.
-    while (vivid_renderer_frame_pump_wait(&worker->pump, 0)) {
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0, 0)) {
         VividWebProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);

@@ -186,4 +186,17 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_renderer_host_lifecycle_test PRIVATE ${GIO_LIBRARIES})
   add_test(NAME vivid_renderer_host_lifecycle COMMAND vivid_renderer_host_lifecycle_test)
   set_tests_properties(vivid_renderer_host_lifecycle PROPERTIES TIMEOUT 10)
+
+  add_executable(vivid_renderer_frame_pump_test
+    ../renderer_host/tests/vivid_renderer_frame_pump_test.c
+    ../renderer_host/vivid_renderer_frame_pump.c
+  )
+  target_include_directories(vivid_renderer_frame_pump_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../renderer_host
+    ${GLIB_INCLUDE_DIRS}
+  )
+  target_compile_options(vivid_renderer_frame_pump_test PRIVATE ${GLIB_CFLAGS_OTHER})
+  target_link_libraries(vivid_renderer_frame_pump_test PRIVATE ${GLIB_LIBRARIES})
+  add_test(NAME vivid_renderer_frame_pump COMMAND vivid_renderer_frame_pump_test)
+  set_tests_properties(vivid_renderer_frame_pump PROPERTIES TIMEOUT 10)
 endif()

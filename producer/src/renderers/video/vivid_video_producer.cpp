@@ -36,7 +36,6 @@ namespace
 
 constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr GstClockTime VIDEO_PAUSED_PREROLL_WAIT_NSEC = 250 * GST_MSECOND;
-constexpr guint64 VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC = 1500ull * 1000ull;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
 
 #ifdef WP_VIDEO_HAS_CUDA
@@ -1001,7 +1000,7 @@ struct _VividVideoProducer
     GstElement* pipeline { nullptr };
     GstElement* appsink { nullptr };
     GstElement* volume_element { nullptr };
-    GstBus* bus { nullptr };
+    GAsyncQueue* messages { nullptr };
     bool pipeline_failed { false };
     bool logged_waiting_for_sample { false };
     bool logged_unexpected_caps { false };
@@ -1011,9 +1010,7 @@ struct _VividVideoProducer
     guint64 paused_preroll_request_count { 0 };
     guint64 last_paused_preroll_log_time_usec { 0 };
     guint32 paused_preroll_log_suppressed { 0 };
-    guint64 playing_sample_miss_count { 0 };
-    guint64 last_playing_sample_miss_log_time_usec { 0 };
-    guint64 playing_sample_starved_since_usec { 0 };
+    guint64 last_playing_sample_usec { 0 };
     guint64 last_playing_sample_recovery_time_usec { 0 };
 
     VividVideoVulkanBackend vulkan;
@@ -1053,19 +1050,17 @@ stop_pipeline(VividVideoProducer* self)
         (void)gst_element_get_state(self->pipeline, nullptr, nullptr, 2 * GST_SECOND);
     }
 
-    gst_clear_object(&self->bus);
     gst_clear_object(&self->appsink);
     gst_clear_object(&self->volume_element);
     gst_clear_object(&self->pipeline);
+    g_clear_pointer(&self->messages, g_async_queue_unref);
     self->pipeline_failed = false;
     self->logged_waiting_for_sample = false;
     self->logged_unexpected_caps = false;
     self->pending_paused_preroll_request = false;
     self->last_paused_preroll_log_time_usec = 0;
     self->paused_preroll_log_suppressed = 0;
-    self->playing_sample_miss_count = 0;
-    self->last_playing_sample_miss_log_time_usec = 0;
-    self->playing_sample_starved_since_usec = 0;
+    self->last_playing_sample_usec = 0;
     self->last_playing_sample_recovery_time_usec = 0;
 }
 
@@ -1188,9 +1183,7 @@ recover_playing_sample_starvation(VividVideoProducer* self, guint64 now_usec)
               self->uploaded_samples);
 
     self->last_playing_sample_recovery_time_usec = now_usec;
-    self->playing_sample_starved_since_usec = 0;
-    self->playing_sample_miss_count = 0;
-    self->last_playing_sample_miss_log_time_usec = now_usec;
+    self->last_playing_sample_usec = now_usec;
     return seek_ok;
 }
 
@@ -1281,13 +1274,25 @@ appsink_notify_sample(GstAppSink* appsink, gpointer user_data)
 }
 
 GstBusSyncReply
-notify_pipeline_error(GstBus*, GstMessage* message, gpointer user_data)
+queue_pipeline_message(GstBus*, GstMessage* message, gpointer user_data)
 {
-    // Failed negotiation may produce no sample callback, including while
-    // paused. Leave the actual pipeline replacement to the relay thread.
-    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR)
-        video_emit_frame_event(static_cast<VividVideoProducer*>(user_data));
-    return GST_BUS_PASS;
+    // The sync handler runs before the bus enqueues a message. Transfer
+    // ownership to the relay before waking it: after EOS or a failed preroll
+    // there may be no further sample to wake it again. Seeking and decoder
+    // replacement must stay off GStreamer's streaming threads.
+    auto* self = static_cast<VividVideoProducer*>(user_data);
+    switch (GST_MESSAGE_TYPE(message)) {
+    case GST_MESSAGE_EOS:
+    case GST_MESSAGE_ERROR:
+    case GST_MESSAGE_WARNING:
+        g_async_queue_push(self->messages, message);
+        video_emit_frame_event(self);
+        break;
+    default:
+        gst_message_unref(message);
+        break;
+    }
+    return GST_BUS_DROP;
 }
 
 bool
@@ -1319,8 +1324,11 @@ start_pipeline(VividVideoProducer* self)
 
     self->appsink = gst_bin_get_by_name(GST_BIN(self->pipeline), "sink");
     gst_base_sink_set_last_sample_enabled(GST_BASE_SINK(self->appsink), TRUE);
-    self->bus = gst_element_get_bus(self->pipeline);
-    gst_bus_set_sync_handler(self->bus, notify_pipeline_error, self, nullptr);
+    self->messages = g_async_queue_new_full([](gpointer message) {
+        gst_message_unref(static_cast<GstMessage*>(message));
+    });
+    g_autoptr(GstBus) bus = gst_element_get_bus(self->pipeline);
+    gst_bus_set_sync_handler(bus, queue_pipeline_message, self, nullptr);
 
     /*
      * Do not pull here: the relay thread drains the queue to the latest sample
@@ -1756,12 +1764,9 @@ video_wait_release_gate(VividVideoProducer* self, guint32 buffer_index)
 }
 
 void
-poll_bus(VividVideoProducer* self)
+process_pipeline_messages(VividVideoProducer* self)
 {
-    if (!self || !self->bus || !self->pipeline)
-        return;
-
-    while (GstMessage* message = gst_bus_pop(self->bus)) {
+    while (auto* message = static_cast<GstMessage*>(g_async_queue_try_pop(self->messages))) {
         switch (GST_MESSAGE_TYPE(message)) {
         case GST_MESSAGE_EOS:
             self->eos_count++;
@@ -1927,10 +1932,8 @@ vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing)
     self->playing = !!playing;
     if (self->playing)
         self->pending_paused_preroll_request = false;
-    if (previous_playing != self->playing) {
-        self->playing_sample_miss_count = 0;
-        self->playing_sample_starved_since_usec = 0;
-    }
+    if (self->playing && !previous_playing)
+        self->last_playing_sample_usec = g_get_monotonic_time();
     const GstStateChangeReturn result = apply_playback_state(self);
     if (previous_playing != self->playing || result == GST_STATE_CHANGE_FAILURE)
         log_playback_state_request(self, previous_playing, result);
@@ -2102,7 +2105,7 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
     if (!self->vulkan_ready || !self->appsink || self->pipeline_failed)
         return FALSE;
 
-    poll_bus(self);
+    process_pipeline_messages(self);
     if (self->pipeline_failed) {
         retry_first_frame(self);
         return FALSE;
@@ -2144,39 +2147,14 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
             self->logged_waiting_for_sample = true;
         } else if (self->playing && self->uploaded_samples > 0) {
             const guint64 now = g_get_monotonic_time();
-            self->playing_sample_miss_count++;
-            if (self->playing_sample_starved_since_usec == 0)
-                self->playing_sample_starved_since_usec = now;
-            if (self->last_playing_sample_miss_log_time_usec == 0 ||
-                now - self->last_playing_sample_miss_log_time_usec >= G_USEC_PER_SEC) {
-                GstState current = GST_STATE_VOID_PENDING;
-                GstState pending = GST_STATE_VOID_PENDING;
-                if (self->pipeline)
-                    (void)gst_element_get_state(self->pipeline, &current, &pending, 0);
-                g_message("VividVideoProducer: playing pipeline has no appsink sample "
-                          "misses=%" G_GUINT64_FORMAT " uploaded=%" G_GUINT64_FORMAT
-                          " current=%s pending=%s appsink-eos=%s",
-                          self->playing_sample_miss_count,
-                          self->uploaded_samples,
-                          gst_state_name(current),
-                          gst_state_name(pending),
-                          self->appsink
-                              ? bool_to_string(gst_app_sink_is_eos(GST_APP_SINK(self->appsink)))
-                              : "missing");
-                self->playing_sample_miss_count = 0;
-                self->last_playing_sample_miss_log_time_usec = now;
-            }
-            if (now - self->playing_sample_starved_since_usec >=
-                VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC) {
+            if (now - self->last_playing_sample_usec >= VIVID_VIDEO_SAMPLE_TIMEOUT_USEC)
                 recover_playing_sample_starvation(self, now);
-            }
         }
         return FALSE;
     }
 
     self->logged_waiting_for_sample = false;
-    self->playing_sample_miss_count = 0;
-    self->playing_sample_starved_since_usec = 0;
+    self->last_playing_sample_usec = g_get_monotonic_time();
     const guint32 upload_slot = self->vulkan.in_progress_buffer_index();
     if (!video_wait_release_gate(self, upload_slot)) {
         gst_sample_unref(latest_sample);

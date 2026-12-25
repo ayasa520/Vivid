@@ -19,7 +19,6 @@ struct VideoWorker {
     VividVideoProducerBufferSet pool {};
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
-    GMutex state_lock;
     VividRendererFramePump pump;
     bool playing { true };
     bool looping { true };
@@ -87,36 +86,30 @@ bool apply_settings_json(VideoWorker* worker, const char* json, GError** error)
                             "video runtime settings are outside their declared ranges");
         return false;
     }
-    g_mutex_lock(&worker->state_lock);
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->looping = looping;
-    g_mutex_unlock(&worker->state_lock);
     return true;
 }
 
-bool configure_video(VideoWorker* worker, GError** error)
+bool configure_video(VideoWorker* worker, const char* json, GError** error)
 {
-    g_mutex_lock(&worker->state_lock);
-    const int content_fit = worker->content_fit;
-    const int fps = worker->fps;
-    const bool looping = worker->looping;
-    g_mutex_unlock(&worker->state_lock);
-    g_mutex_lock(&worker->backend_lock);
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&worker->backend_lock);
+    if (!apply_settings_json(worker, json, error))
+        return false;
     const gboolean configured = vivid_video_producer_configure(
         worker->producer,
         worker->common.project_path,
         worker->muted,
         worker->volume,
-        content_fit,
-        fps,
+        worker->content_fit,
+        worker->fps,
         worker->common.render_node,
         &worker->common.gpu);
     if (configured) {
-        vivid_video_producer_set_looping(worker->producer, looping);
+        vivid_video_producer_set_looping(worker->producer, worker->looping);
         vivid_video_producer_set_playing(worker->producer, worker->playing);
     }
-    g_mutex_unlock(&worker->backend_lock);
     if (!configured) {
         g_set_error(error,
                     G_IO_ERROR,
@@ -180,7 +173,6 @@ gboolean video_initialize(VividRendererHost* host,
 {
     auto* worker = static_cast<VideoWorker*>(backend_data);
     g_mutex_init(&worker->backend_lock);
-    g_mutex_init(&worker->state_lock);
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
@@ -192,8 +184,6 @@ gboolean video_initialize(VividRendererHost* host,
     if (!vivid_renderer_worker_common_init(&worker->common, host, init, error))
         return FALSE;
     worker->common_initialized = true;
-    if (!apply_settings_json(worker, worker->common.settings_json, error))
-        return FALSE;
     worker->producer = vivid_video_producer_new();
     if (!worker->producer) {
         g_set_error_literal(error,
@@ -208,7 +198,7 @@ gboolean video_initialize(VividRendererHost* host,
     vivid_video_producer_set_frame_callback(worker->producer,
                                             video_frame_event,
                                             worker);
-    if (!configure_video(worker, error))
+    if (!configure_video(worker, worker->common.settings_json, error))
         return FALSE;
     return publish_video_caps(worker, request_id, error);
 }
@@ -263,32 +253,40 @@ void video_frame_event(gpointer user_data)
 gpointer video_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<VideoWorker*>(user_data);
-    for (;;) {
-        g_mutex_lock(&worker->state_lock);
-        const int fps = worker->fps;
-        g_mutex_unlock(&worker->state_lock);
-        const gint64 interval_usec = G_USEC_PER_SEC /
-            static_cast<gint64>(std::max(fps, 1));
-        if (!vivid_renderer_frame_pump_wait(&worker->pump, interval_usec))
-            break;
+    gint64 next_frame_usec = 0;
+    while (vivid_renderer_frame_pump_wait(&worker->pump,
+                                          next_frame_usec,
+                                          VIVID_VIDEO_SAMPLE_TIMEOUT_USEC)) {
         VividVideoProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);
+        const gint64 now = g_get_monotonic_time();
+        const int fps = worker->fps;
         const gboolean ready = vivid_video_producer_next_frame(worker->producer, &frame);
         g_mutex_unlock(&worker->backend_lock);
-        if (ready) {
-            g_autoptr(GError) error = nullptr;
-            if (!vivid_renderer_worker_common_publish_frame(
-                    &worker->common,
-                    frame.buffer_index,
-                    frame.target_time_usec,
-                    &frame.acquire_sync_fd,
-                    &error)) {
-                g_warning("VividVideoRenderer: frame publish stopped: %s",
-                          error->message);
-                vivid_renderer_frame_pump_stop(&worker->pump);
-                break;
-            }
+        if (!ready)
+            continue;
+
+        // Only delivered frames consume the rate budget. An EOS seek or an
+        // empty preroll must leave the next sample eligible immediately.
+        // Keep the phase across small wakeup delays, but rebase after a
+        // missed interval so a pause cannot trigger a burst of catch-up frames.
+        const gint64 interval_usec = G_USEC_PER_SEC / fps;
+        if (now >= next_frame_usec + interval_usec)
+            next_frame_usec = now;
+        next_frame_usec += interval_usec;
+
+        g_autoptr(GError) error = nullptr;
+        if (!vivid_renderer_worker_common_publish_frame(
+                &worker->common,
+                frame.buffer_index,
+                frame.target_time_usec,
+                &frame.acquire_sync_fd,
+                &error)) {
+            g_warning("VividVideoRenderer: frame publish stopped: %s",
+                      error->message);
+            vivid_renderer_frame_pump_stop(&worker->pump);
+            break;
         }
     }
     return nullptr;
@@ -297,12 +295,10 @@ gpointer video_frame_thread(gpointer user_data)
 void stop_frame_thread(VideoWorker* worker)
 {
     vivid_renderer_frame_pump_stop(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
-    GThread* thread = worker->frame_thread;
-    worker->frame_thread = nullptr;
-    g_mutex_unlock(&worker->state_lock);
-    if (thread)
-        g_thread_join(thread);
+    if (worker->frame_thread) {
+        g_thread_join(worker->frame_thread);
+        worker->frame_thread = nullptr;
+    }
 }
 
 gboolean video_negotiate(VividRendererHost* host,
@@ -334,10 +330,8 @@ gboolean video_negotiate(VividRendererHost* host,
     vivid_video_producer_request_frame(worker->producer, "worker-first-frame");
     g_mutex_unlock(&worker->backend_lock);
     vivid_renderer_frame_pump_start(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
     worker->frame_thread =
         g_thread_new("vivid-video-frame", video_frame_thread, worker);
-    g_mutex_unlock(&worker->state_lock);
     return TRUE;
 }
 
@@ -356,8 +350,7 @@ gboolean video_runtime(VividRendererHost* host,
             reinterpret_cast<const gchar*>(packet->payload) +
                 VIVID_RENDERER_SET_RUNTIME_FIXED_BYTES,
             length);
-        if (!apply_settings_json(worker, json, error) ||
-            !configure_video(worker, error))
+        if (!configure_video(worker, json, error))
             return FALSE;
         vivid_renderer_frame_pump_notify(&worker->pump);
         break;
@@ -431,7 +424,6 @@ void video_shutdown(VividRendererHost* host, gpointer backend_data)
         worker->common_initialized = false;
     }
     vivid_renderer_frame_pump_clear(&worker->pump);
-    g_mutex_clear(&worker->state_lock);
     g_mutex_clear(&worker->backend_lock);
 }
 

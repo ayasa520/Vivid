@@ -8,13 +8,13 @@ G_BEGIN_DECLS
 /*
  * Wakeup gate for a renderer worker's frame-relay thread.
  *
- * The scene render thread and CEF already pace their frames. With a zero
- * interval the relay sleeps until a slot is published, even during active
- * playback. A one-shot draw while paused follows the same notification path.
+ * The scene render thread and CEF already pace their frames. Their relays
+ * sleep until a slot is published, even during active playback. A one-shot
+ * draw while paused follows the same notification path.
  *
- * Video uses a positive interval to cap publication and retry at the
- * playback cadence. When paused, it waits for an explicit event.
- * Stopping always wakes the relay immediately.
+ * Video also waits for the decoder, but limits publication to the requested
+ * rate and checks for a stalled pipeline after a period of inactivity.
+ * A paused preroll bypasses both timers. Stopping always wakes the relay.
  *
  * Events are a coalesced "there may be a new frame" hint, not a queue: the
  * backends internally keep only the latest frame, so multiple notifications
@@ -27,7 +27,6 @@ typedef struct
     gboolean stopping;
     gboolean playing;
     gboolean event_pending;
-    gint64 last_dispatch_usec;
 } VividRendererFramePump;
 
 void vivid_renderer_frame_pump_init(VividRendererFramePump* pump,
@@ -41,9 +40,8 @@ void vivid_renderer_frame_pump_set_playing(VividRendererFramePump* pump,
                                            gboolean playing);
 
 /*
- * Re-arm the pump for a (re)started relay thread: clears stopping, seeds one
- * event so the first loop iteration attempts a frame immediately, and resets
- * the dispatch clock.
+ * Re-arm the pump for a (re)started relay thread. Seed one event so the
+ * first loop iteration attempts a frame immediately.
  */
 void vivid_renderer_frame_pump_start(VividRendererFramePump* pump);
 
@@ -51,11 +49,13 @@ void vivid_renderer_frame_pump_start(VividRendererFramePump* pump);
 void vivid_renderer_frame_pump_stop(VividRendererFramePump* pump);
 
 /*
- * A zero interval waits for an event. A positive interval limits the rate
- * of successive dispatches. Returns FALSE when the pump is stopping.
+ * Coalesce events until the absolute monotonic time earliest_usec. Without
+ * an event, wake after idle_timeout_usec of active playback. Pass zeros for
+ * an untimed event wait. Returns FALSE when the pump is stopping.
  */
 gboolean vivid_renderer_frame_pump_wait(VividRendererFramePump* pump,
-                                        gint64 min_interval_usec);
+                                        gint64 earliest_usec,
+                                        gint64 idle_timeout_usec);
 
 G_END_DECLS
 
