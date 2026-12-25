@@ -148,6 +148,9 @@ validate_event_for_current_transaction(VividRendererHost* host,
                 host->phase == VIVID_RENDERER_HOST_WAIT_NEGOTIATION) &&
             request_id == host->negotiate_request_id;
     case VIVID_RENDERER_MSG_FRAME_READY:
+        if (host->phase == VIVID_RENDERER_HOST_QUIESCING)
+            return TRUE;
+        G_GNUC_FALLTHROUGH;
     case VIVID_RENDERER_MSG_STATE_CHANGED:
         return host->phase == VIVID_RENDERER_HOST_BACKEND_INIT ||
             host->phase == VIVID_RENDERER_HOST_WAIT_NEGOTIATION ||
@@ -586,10 +589,13 @@ handle_quiesce(VividRendererHost* host, const VividRendererPacket* packet)
         return FALSE;
     }
     host_transition(host, VIVID_RENDERER_HOST_QUIESCING);
-    g_mutex_lock(&host->publish_lock);
-    host->accepting_backend_events = FALSE;
-    g_mutex_unlock(&host->publish_lock);
 
+    /*
+     * The relay can already own a frame and its next release point when
+     * QUIESCE arrives. Let it finish publishing while the backend joins
+     * the thread. Closing publication first would leave a gap in the
+     * daemon's timeline. QUIESCED follows the last queued frame.
+     */
     g_autoptr(GError) error = NULL;
     if (!host->backend->quiesce ||
         !host->backend->quiesce(host, host->backend_data, &error)) {
@@ -600,6 +606,9 @@ handle_quiesce(VividRendererHost* host, const VividRendererPacket* packet)
                       error ? error->message : "renderer backend failed to quiesce");
         return TRUE;
     }
+    g_mutex_lock(&host->publish_lock);
+    host->accepting_backend_events = FALSE;
+    g_mutex_unlock(&host->publish_lock);
     host->quiesce_request_id = packet->header.request_id;
     host->quiesce_reply_pending = TRUE;
     return TRUE;
