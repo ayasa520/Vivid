@@ -51,6 +51,7 @@ typedef struct
     guint32 fourcc;
     guint64 modifier;
     gboolean premultiplied;
+    gboolean renegotiable;
     guint32 n_buffers;
     VividRendererWorkerBuffer buffers[VIVID_RENDERER_MAX_POOL_BUFFERS];
 } VividRendererWorkerPool;

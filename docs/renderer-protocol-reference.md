@@ -18,6 +18,7 @@ Header size: `28` bytes. Byte order: `little`.
 | `0x0009` | daemon-to-worker | `POINTER_AXIS` | zero | 44 | 44 | exactly 0 |  |
 | `0x000a` | daemon-to-worker | `QUIESCE` | required | 0 | 0 | exactly 0 |  |
 | `0x000b` | daemon-to-worker | `SHUTDOWN` | required | 0 | 0 | exactly 0 |  |
+| `0x000c` | daemon-to-worker | `RESUME` | required | 0 | 0 | exactly 0 |  |
 | `0x8001` | worker-to-daemon | `HELLO` | zero | 16 | 144 | exactly 0 |  |
 | `0x8002` | worker-to-daemon | `READY` | required | 44 | 300 | exactly 0 | INIT |
 | `0x8003` | worker-to-daemon | `FORMAT_CAPS` | required | 36 | 2084 | exactly 0 | INIT |
@@ -131,6 +132,10 @@ Header size: `28` bytes. Byte order: `little`.
 No payload fields.
 
 ### SHUTDOWN
+
+No payload fields.
+
+### RESUME
 
 No payload fields.
 

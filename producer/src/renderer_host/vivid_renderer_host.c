@@ -660,6 +660,16 @@ handle_command(VividRendererHost* host, const VividRendererPacket* packet)
         return handle_negotiate(host, packet);
     case VIVID_RENDERER_MSG_QUIESCE:
         return handle_quiesce(host, packet);
+    case VIVID_RENDERER_MSG_RESUME:
+        if (host->phase != VIVID_RENDERER_HOST_QUIESCED)
+            return FALSE;
+        /* The daemon has retired every consumer of the previous pool.
+         * Runtime state is replayed before the next NEGOTIATE_BUFFERS. */
+        host_transition(host, VIVID_RENDERER_HOST_WAIT_NEGOTIATION);
+        g_mutex_lock(&host->publish_lock);
+        host->accepting_backend_events = TRUE;
+        g_mutex_unlock(&host->publish_lock);
+        return TRUE;
     case VIVID_RENDERER_MSG_SHUTDOWN:
         return handle_shutdown(host, packet);
     case VIVID_RENDERER_MSG_SET_RUNTIME:

@@ -268,6 +268,7 @@ bool convert_video_pool(const VividVideoProducerBufferSet& source,
         .fourcc = source.fourcc,
         .modifier = source.modifier,
         .premultiplied = source.premultiplied,
+        .renegotiable = TRUE,
         .n_buffers = source.n_buffers,
     };
     for (guint32 i = 0; i < source.n_buffers; i++) {
@@ -373,14 +374,14 @@ gboolean video_negotiate(VividRendererHost* host,
                                                    error)) {
         return FALSE;
     }
+    g_mutex_lock(&worker->backend_lock);
+    vivid_video_producer_request_frame(worker->producer, "worker-first-frame");
+    g_mutex_unlock(&worker->backend_lock);
     vivid_renderer_frame_pump_start(&worker->pump);
     g_mutex_lock(&worker->state_lock);
     worker->frame_thread =
         g_thread_new("vivid-video-frame", video_frame_thread, worker);
     g_mutex_unlock(&worker->state_lock);
-    g_mutex_lock(&worker->backend_lock);
-    vivid_video_producer_request_frame(worker->producer, "worker-first-frame");
-    g_mutex_unlock(&worker->backend_lock);
     return TRUE;
 }
 

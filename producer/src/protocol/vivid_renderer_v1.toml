@@ -107,6 +107,9 @@ c-name = "VividRendererBufferFlag"
 prefix = "VIVID_RENDERER_BUFFER_FLAG_"
 members = [
   { name = "PREMULTIPLIED", value = 1 },
+  # After QUIESCED and consumer unbind the daemon may send RESUME to
+  # negotiate a new pool on the existing worker and release timeline.
+  { name = "RENEGOTIABLE", value = 2 },
 ]
 
 [enums.playback-flag]
@@ -309,6 +312,14 @@ fields = []
 [messages.shutdown]
 name = "SHUTDOWN"
 opcode = 11
+direction = "daemon-to-worker"
+request-id = "required"
+fds = { rule = "exact", count = 0 }
+fields = []
+
+[messages.resume]
+name = "RESUME"
+opcode = 12
 direction = "daemon-to-worker"
 request-id = "required"
 fds = { rule = "exact", count = 0 }

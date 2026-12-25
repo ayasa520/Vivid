@@ -374,10 +374,10 @@ vivid_renderer_worker_common_publish_pool(
     vivid_renderer_wire_write_u32(payload +
                                       VIVID_RENDERER_BIND_BUFFERS_MEMORY_SOURCE_OFFSET,
                                   negotiation->memory_source);
-    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET,
-                                  pool->premultiplied
-                                      ? VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED
-                                      : 0u);
+    const guint32 flags =
+        (pool->premultiplied ? VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED : 0u) |
+        (pool->renegotiable ? VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE : 0u);
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET, flags);
     vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_BIND_BUFFERS_MODIFIER_OFFSET,
                                   pool->modifier);
 

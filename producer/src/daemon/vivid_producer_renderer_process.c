@@ -68,12 +68,8 @@ struct _VividProducerRenderer
     gboolean process_was_active;
     gboolean process_pool_published;
     gboolean process_stop_requested;
-    gboolean negotiation_sent;
-    guint32 negotiated_fourcc;
-    guint64 negotiated_modifier;
-    guint32 negotiated_plane_count;
-    guint32 negotiated_memory_source;
-    guint32 negotiated_pool_size;
+    guint32 process_width;
+    guint32 process_height;
 
     guint64 last_published_release_point;
     guint64 last_signaled_release_point;
@@ -379,11 +375,10 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
                       renderer->resolved_gpu.uuid,
                       sizeof(renderer->resolved_gpu.uuid));
     g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_width,
-                      sizeof(renderer->target_width));
-    g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_height,
-                      sizeof(renderer->target_height));
+                      renderer->resolved_gpu.driver_uuid,
+                      sizeof(renderer->resolved_gpu.driver_uuid));
+    /* Width and height belong to the buffer negotiation. Scale is an
+     * INIT setting and still requires a new worker when it changes. */
     g_checksum_update(checksum,
                       (const guchar*)&renderer->target_scale,
                       sizeof(renderer->target_scale));
@@ -399,6 +394,21 @@ renderer_should_run(const VividProducerRenderer* renderer)
     return renderer && renderer->descriptor && renderer->resource_path &&
         renderer->resolved_gpu_valid && renderer->target_width != 0 &&
         renderer->target_height != 0 && !renderer->playback_stopped;
+}
+
+static gboolean
+renderer_matches_process(const VividProducerRenderer* renderer)
+{
+    return renderer->process && renderer->desired_identity_hash &&
+        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
+                  renderer->desired_identity_hash) == 0;
+}
+
+static gboolean
+renderer_extent_changed(const VividProducerRenderer* renderer)
+{
+    return renderer->process_width != renderer->target_width ||
+        renderer->process_height != renderer->target_height;
 }
 
 static guint8*
@@ -497,6 +507,9 @@ renderer_process_state_changed(VividRendererProcess* process,
             vivid_renderer_process_terminate(process, error->message);
         }
     } else if (new_state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
+        renderer->process_width = renderer->target_width;
+        renderer->process_height = renderer->target_height;
+        renderer->process_pool_published = FALSE;
         renderer_send_runtime_state(renderer);
     } else if (new_state == VIVID_RENDERER_PROCESS_ACTIVE) {
         renderer->process_was_active = TRUE;
@@ -603,12 +616,8 @@ renderer_process_reaped(VividRendererProcess* process,
 static void
 renderer_reset_process_contract(VividProducerRenderer* renderer)
 {
-    renderer->negotiation_sent = FALSE;
-    renderer->negotiated_fourcc = 0;
-    renderer->negotiated_modifier = 0;
-    renderer->negotiated_plane_count = 0;
-    renderer->negotiated_memory_source = 0;
-    renderer->negotiated_pool_size = 0;
+    renderer->process_width = renderer->target_width;
+    renderer->process_height = renderer->target_height;
     renderer->process_was_active = FALSE;
     renderer->process_pool_published = FALSE;
     renderer->process_stop_requested = FALSE;
@@ -650,13 +659,9 @@ renderer_spawn(VividProducerRenderer* renderer)
 static void
 renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
 {
-    g_autofree gchar* next_hash = renderer_build_identity_hash(renderer);
     const gboolean should_run = renderer_should_run(renderer);
-    const gboolean same_identity = renderer->process && next_hash &&
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  next_hash) == 0;
     g_free(renderer->desired_identity_hash);
-    renderer->desired_identity_hash = g_steal_pointer(&next_hash);
+    renderer->desired_identity_hash = renderer_build_identity_hash(renderer);
 
     if (!renderer->process) {
         if (should_run && !renderer->startup_error)
@@ -665,7 +670,7 @@ renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
     }
     const VividRendererProcessState state =
         vivid_renderer_process_state(renderer->process);
-    if (same_identity && should_run &&
+    if (should_run && renderer_matches_process(renderer) && !renderer_extent_changed(renderer) &&
         state != VIVID_RENDERER_PROCESS_FAILED &&
         state != VIVID_RENDERER_PROCESS_CRASHED &&
         state != VIVID_RENDERER_PROCESS_EXITED) {
@@ -1134,10 +1139,8 @@ gboolean
 vivid_producer_renderer_is_ready_for_dmabuf_negotiation(
     VividProducerRenderer* renderer)
 {
-    if (!renderer || !renderer->process || renderer->waiting_for_unbind ||
-        !renderer->desired_identity_hash ||
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  renderer->desired_identity_hash) != 0) {
+    if (!renderer || renderer->waiting_for_unbind || !renderer_matches_process(renderer) ||
+        renderer_extent_changed(renderer)) {
         return FALSE;
     }
     const VividRendererProcessState state =
@@ -1255,7 +1258,7 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
 
     const VividRendererProcessState state =
         vivid_renderer_process_state(renderer->process);
-    if (!renderer->negotiation_sent && state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
+    if (state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
         guint32 fourcc = request && request->n_allowed_fourccs != 0
             ? request->allowed_fourccs[0]
             : caps->caps[0].fourcc;
@@ -1313,12 +1316,6 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
                       error->message);
             return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
         }
-        renderer->negotiation_sent = TRUE;
-        renderer->negotiated_fourcc = fourcc;
-        renderer->negotiated_modifier = modifier;
-        renderer->negotiated_plane_count = plane_count;
-        renderer->negotiated_memory_source = memory_source;
-        renderer->negotiated_pool_size = caps->pool_size_min;
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_NOT_READY;
     }
 
@@ -1441,13 +1438,9 @@ vivid_producer_renderer_requires_worker(VividProducerRenderer* renderer)
 gboolean
 vivid_producer_renderer_worker_is_active(VividProducerRenderer* renderer)
 {
-    if (!renderer || !renderer->process || renderer->waiting_for_unbind ||
-        !renderer->desired_identity_hash)
-        return FALSE;
-    return vivid_renderer_process_state(renderer->process) ==
-            VIVID_RENDERER_PROCESS_ACTIVE &&
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  renderer->desired_identity_hash) == 0;
+    return renderer && !renderer->waiting_for_unbind && renderer_matches_process(renderer) &&
+        !renderer_extent_changed(renderer) &&
+        vivid_renderer_process_state(renderer->process) == VIVID_RENDERER_PROCESS_ACTIVE;
 }
 
 gboolean
@@ -1719,7 +1712,7 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
     if (!renderer || !renderer->waiting_for_unbind)
         return TRUE;
 
-    VividRendererProcess* process_to_shutdown = NULL;
+    VividRendererProcess* quiesced = NULL;
     g_mutex_lock(&renderer->release_lock);
     if (renderer->process && !vivid_renderer_process_is_reaped(renderer->process)) {
         const VividRendererProcessState process_state =
@@ -1770,22 +1763,23 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
                 vivid_renderer_process_pending_frame_count(renderer->process));
         if (vivid_renderer_process_state(renderer->process) ==
             VIVID_RENDERER_PROCESS_UNBINDING) {
-            process_to_shutdown = renderer->process;
+            quiesced = renderer->process;
         }
 
         /*
-         * request_shutdown() transitions synchronously and invokes the process
+         * finish_unbind() transitions synchronously and invokes the process
          * observer. Clear the barrier before dropping the mutex and sending the
          * command so that observer re-entry cannot attempt to acquire this lock
          * for the same completed UNBIND transaction.
          */
         renderer->waiting_for_unbind = FALSE;
         g_mutex_unlock(&renderer->release_lock);
-        if (process_to_shutdown &&
-            !vivid_renderer_process_request_shutdown(process_to_shutdown, error)) {
+        const gboolean resize = renderer_should_run(renderer) &&
+            renderer_matches_process(renderer) && renderer_extent_changed(renderer);
+        if (quiesced && !vivid_renderer_process_finish_unbind(quiesced, resize, error)) {
             g_mutex_lock(&renderer->release_lock);
-            if (renderer->process == process_to_shutdown &&
-                vivid_renderer_process_state(process_to_shutdown) ==
+            if (renderer->process == quiesced &&
+                vivid_renderer_process_state(quiesced) ==
                     VIVID_RENDERER_PROCESS_UNBINDING) {
                 renderer->waiting_for_unbind = TRUE;
             }

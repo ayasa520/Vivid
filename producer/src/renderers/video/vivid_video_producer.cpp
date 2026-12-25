@@ -1368,6 +1368,10 @@ pull_paused_preroll_sample(VividVideoProducer* self, GstClockTime timeout)
     }
 
     GstSample* sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(self->appsink), 0);
+    // A paused resize can follow an already consumed preroll. Render the
+    // sink's retained frame into the new pool without advancing playback.
+    if (!sample && self->pending_paused_preroll_request)
+        sample = gst_base_sink_get_last_sample(GST_BASE_SINK(self->appsink));
     log_paused_preroll_status(self, "pull", result, current, pending, sample != nullptr);
     return sample;
 }
@@ -1430,6 +1434,7 @@ start_pipeline(VividVideoProducer* self)
                           GConnectFlags(0));
 
     self->appsink = gst_bin_get_by_name(GST_BIN(self->pipeline), "sink");
+    gst_base_sink_set_last_sample_enabled(GST_BASE_SINK(self->appsink), TRUE);
     self->bus = gst_element_get_bus(self->pipeline);
     gst_bus_set_sync_handler(self->bus, notify_pipeline_error, self, nullptr);
 

@@ -5933,8 +5933,7 @@ client_rebind_output(Client* client, Output* output)
                       stop_error->message);
             return OUTPUT_REBIND_RESULT_FAILED;
         }
-        g_message("VividProducer: route=%u completed consumer UNBIND barrier; "
-                  "waiting for worker reap before next spawn",
+        g_message("VividProducer: route=%u completed consumer UNBIND barrier",
                   route->route_id);
         return OUTPUT_REBIND_RESULT_NOT_READY;
     }

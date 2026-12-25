@@ -173,9 +173,9 @@ gboolean vivid_renderer_process_send_runtime(VividRendererProcess* process,
                                               GError** error);
 gboolean vivid_renderer_process_request_quiesce(VividRendererProcess* process,
                                                  GError** error);
-void vivid_renderer_process_mark_unbinding(VividRendererProcess* process);
-gboolean vivid_renderer_process_request_shutdown(VividRendererProcess* process,
-                                                  GError** error);
+gboolean vivid_renderer_process_finish_unbind(VividRendererProcess* process,
+                                               gboolean resize,
+                                               GError** error);
 void vivid_renderer_process_terminate(VividRendererProcess* process,
                                       const gchar* reason);
 

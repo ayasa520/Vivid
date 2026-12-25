@@ -94,6 +94,7 @@ typedef enum
 typedef enum
 {
     VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED = 1,
+    VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE = 2,
 } VividRendererBufferFlag;
 
 typedef enum
@@ -152,6 +153,7 @@ typedef enum
     VIVID_RENDERER_MSG_POINTER_AXIS = 0x0009,
     VIVID_RENDERER_MSG_QUIESCE = 0x000a,
     VIVID_RENDERER_MSG_SHUTDOWN = 0x000b,
+    VIVID_RENDERER_MSG_RESUME = 0x000c,
     VIVID_RENDERER_MSG_HELLO = 0x8001,
     VIVID_RENDERER_MSG_READY = 0x8002,
     VIVID_RENDERER_MSG_FORMAT_CAPS = 0x8003,
@@ -270,6 +272,11 @@ typedef enum
 #define VIVID_RENDERER_SHUTDOWN_MAX_PAYLOAD_BYTES 0u
 #define VIVID_RENDERER_SHUTDOWN_FD_COUNT_MIN 0u
 #define VIVID_RENDERER_SHUTDOWN_FD_COUNT_MAX 0u
+
+#define VIVID_RENDERER_RESUME_FIXED_BYTES 0u
+#define VIVID_RENDERER_RESUME_MAX_PAYLOAD_BYTES 0u
+#define VIVID_RENDERER_RESUME_FD_COUNT_MIN 0u
+#define VIVID_RENDERER_RESUME_FD_COUNT_MAX 0u
 
 #define VIVID_RENDERER_HELLO_FIXED_BYTES 16u
 #define VIVID_RENDERER_HELLO_MAX_PAYLOAD_BYTES 144u
@@ -647,6 +654,20 @@ vivid_renderer_message_descriptor(uint16_t opcode)
         };
         return &descriptor;
     }
+    case VIVID_RENDERER_MSG_RESUME: {
+        static const VividRendererMessageDescriptor descriptor = {
+            VIVID_RENDERER_MSG_RESUME,
+            VIVID_RENDERER_DIRECTION_DAEMON_TO_WORKER,
+            VIVID_RENDERER_REQUEST_ID_REQUIRED,
+            VIVID_RENDERER_RESUME_FIXED_BYTES,
+            VIVID_RENDERER_RESUME_MAX_PAYLOAD_BYTES,
+            VIVID_RENDERER_RESUME_FD_COUNT_MIN,
+            VIVID_RENDERER_RESUME_FD_COUNT_MAX,
+            "RESUME",
+            NULL,
+        };
+        return &descriptor;
+    }
     case VIVID_RENDERER_MSG_HELLO: {
         static const VividRendererMessageDescriptor descriptor = {
             VIVID_RENDERER_MSG_HELLO,
@@ -930,6 +951,8 @@ static inline bool vivid_renderer_payload_length_valid(
         return payload_len == VIVID_RENDERER_QUIESCE_FIXED_BYTES;
     case VIVID_RENDERER_MSG_SHUTDOWN:
         return payload_len == VIVID_RENDERER_SHUTDOWN_FIXED_BYTES;
+    case VIVID_RENDERER_MSG_RESUME:
+        return payload_len == VIVID_RENDERER_RESUME_FIXED_BYTES;
     case VIVID_RENDERER_MSG_HELLO: {
         if (payload_len < VIVID_RENDERER_HELLO_FIXED_BYTES)
             return false;
@@ -1100,6 +1123,8 @@ static inline bool vivid_renderer_fd_count_valid(
     case VIVID_RENDERER_MSG_QUIESCE:
         return n_fds == 0u;
     case VIVID_RENDERER_MSG_SHUTDOWN:
+        return n_fds == 0u;
+    case VIVID_RENDERER_MSG_RESUME:
         return n_fds == 0u;
     case VIVID_RENDERER_MSG_HELLO:
         return n_fds == 0u;

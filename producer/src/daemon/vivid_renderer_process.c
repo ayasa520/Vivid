@@ -48,7 +48,7 @@ struct _VividRendererProcess
     guint64 init_request_id;
     guint64 negotiate_request_id;
     guint64 quiesce_request_id;
-    guint64 shutdown_request_id;
+    guint64 retired_pool_generation;
     gboolean hello_seen;
     gboolean ready_seen;
     gboolean format_caps_seen;
@@ -564,7 +564,7 @@ store_pool(VividRendererProcess* process, VividRendererPacket* packet)
         packet->payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET);
     pool.modifier = vivid_renderer_wire_read_u64(
         packet->payload + VIVID_RENDERER_BIND_BUFFERS_MODIFIER_OFFSET);
-    if (pool.generation == 0 || pool.width == 0 || pool.height == 0 ||
+    if (pool.generation <= process->retired_pool_generation || !pool.width || !pool.height ||
         pool.n_buffers == 0 || pool.n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS ||
         plane_count == 0 || plane_count > VIVID_RENDERER_MAX_PLANES ||
         pool.memory_source > VIVID_RENDERER_MEMORY_SOURCE_DMABUF_HEAP_RESERVED) {
@@ -1099,11 +1099,17 @@ process_group_exists(const VividRendererProcess* process)
 }
 
 static void
-process_close_runtime_resources(VividRendererProcess* process)
+process_clear_pool(VividRendererProcess* process)
 {
     while (!g_queue_is_empty(&process->frames))
         queued_frame_free(g_queue_pop_head(&process->frames));
     vivid_renderer_process_pool_clear(&process->pool);
+}
+
+static void
+process_close_runtime_resources(VividRendererProcess* process)
+{
+    process_clear_pool(process);
     g_mutex_lock(&process->timeline_lock);
     if (process->timeline_handle != 0 && process->timeline_drm_fd >= 0)
         (void)drmSyncobjDestroy(process->timeline_drm_fd, process->timeline_handle);
@@ -1481,6 +1487,7 @@ vivid_renderer_process_send_runtime(VividRendererProcess* process,
         opcode == VIVID_RENDERER_MSG_INIT ||
         opcode == VIVID_RENDERER_MSG_NEGOTIATE_BUFFERS ||
         opcode == VIVID_RENDERER_MSG_QUIESCE ||
+        opcode == VIVID_RENDERER_MSG_RESUME ||
         opcode == VIVID_RENDERER_MSG_SHUTDOWN ||
         (process->state != VIVID_RENDERER_PROCESS_NEGOTIATING &&
          process->state != VIVID_RENDERER_PROCESS_WAIT_FIRST_FRAME &&
@@ -1534,33 +1541,36 @@ vivid_renderer_process_request_quiesce(VividRendererProcess* process,
     return TRUE;
 }
 
-void
-vivid_renderer_process_mark_unbinding(VividRendererProcess* process)
-{
-    if (process && process->state == VIVID_RENDERER_PROCESS_QUIESCING)
-        process_transition(process, VIVID_RENDERER_PROCESS_UNBINDING);
-}
-
 gboolean
-vivid_renderer_process_request_shutdown(VividRendererProcess* process,
-                                        GError** error)
+vivid_renderer_process_finish_unbind(VividRendererProcess* process,
+                                     gboolean resize,
+                                     GError** error)
 {
     if (!process || process->state != VIVID_RENDERER_PROCESS_UNBINDING) {
         g_set_error_literal(error,
                             G_IO_ERROR,
                             G_IO_ERROR_PENDING,
-                            "renderer process cannot shut down before unbinding");
+                            "renderer process has not quiesced");
         return FALSE;
     }
-    if (!send_required_request(process,
-                               VIVID_RENDERER_MSG_SHUTDOWN,
-                               NULL,
-                               0,
-                               &process->shutdown_request_id,
-                               error)) {
+    /* Only opt-in workers can accept a new pool after QUIESCED. Older
+     * workers keep the original SHUTDOWN transaction on every resize. */
+    const gboolean resume = resize &&
+        (process->pool.flags & VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE);
+    const guint16 command = resume ? VIVID_RENDERER_MSG_RESUME : VIVID_RENDERER_MSG_SHUTDOWN;
+    if (!send_required_request(process, command, NULL, 0, NULL, error))
         return FALSE;
+
+    if (resume) {
+        /* The owner has signaled all accepted releases. Drop the old fds
+         * and unread frames but preserve the process-wide timeline and
+         * sequence counters across the next buffer negotiation. */
+        process->retired_pool_generation = process->pool.generation;
+        process_clear_pool(process);
+        process_transition(process, VIVID_RENDERER_PROCESS_NEGOTIATING);
+    } else {
+        process_transition(process, VIVID_RENDERER_PROCESS_SHUTTING_DOWN);
     }
-    process_transition(process, VIVID_RENDERER_PROCESS_SHUTTING_DOWN);
     return TRUE;
 }
 
