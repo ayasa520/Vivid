@@ -34,6 +34,7 @@ struct _VividRendererProcess
     gint pidfd;
     pid_t process_group;
     gint socket_fd;
+    VividRendererPacket incoming;
     gint log_fd;
     gboolean reaped;
     gboolean top_reaped;
@@ -815,20 +816,17 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
     if (fd != process->socket_fd)
         return G_SOURCE_REMOVE;
 
+    VividRendererPacket* packet = &process->incoming;
     for (;;) {
-        VividRendererPacket packet;
-        vivid_renderer_packet_init(&packet);
         const int result = vivid_renderer_transport_receive(
             process->socket_fd,
             process->instance_id,
             VIVID_RENDERER_DIRECTION_WORKER_TO_DAEMON,
-            &packet);
-        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK) {
-            vivid_renderer_packet_clear(&packet);
+            packet);
+        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK)
             break;
-        }
         if (result == VIVID_RENDERER_TRANSPORT_EOF) {
-            vivid_renderer_packet_clear(&packet);
+            vivid_renderer_packet_clear(packet);
             if (process->state == VIVID_RENDERER_PROCESS_SHUTTING_DOWN) {
                 g_message("VividRendererProcess: route=%s instance=%" G_GUINT64_FORMAT
                           " renderer=%s pid=%d IPC closed after SHUTDOWN; awaiting pidfd",
@@ -843,16 +841,16 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
             return G_SOURCE_REMOVE;
         }
         if (result < 0) {
-            vivid_renderer_packet_clear(&packet);
+            vivid_renderer_packet_clear(packet);
             g_autofree gchar* reason =
                 g_strdup_printf("renderer IPC protocol transaction failed: %s",
                                 g_strerror(-result));
             process_fail(process, reason);
             return G_SOURCE_REMOVE;
         }
-        if (!process_accept_packet(process, &packet)) {
-            const guint16 opcode = packet.header.opcode;
-            vivid_renderer_packet_clear(&packet);
+        if (!process_accept_packet(process, packet)) {
+            const guint16 opcode = packet->header.opcode;
+            vivid_renderer_packet_clear(packet);
             g_autofree gchar* reason =
                 g_strdup_printf("renderer IPC message 0x%04x violates lifecycle state %s",
                                 opcode,
@@ -862,12 +860,13 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
         }
         if (process->observer.packet_received) {
             process->observer.packet_received(process,
-                                              &packet,
+                                              packet,
                                               process->observer_data);
         }
-        vivid_renderer_packet_clear(&packet);
-        if (process->socket_fd < 0)
+        if (process->socket_fd < 0) {
+            vivid_renderer_packet_clear(packet);
             return G_SOURCE_REMOVE;
+        }
     }
 
     if ((condition & (G_IO_ERR | G_IO_NVAL)) != 0) {
@@ -1296,6 +1295,7 @@ vivid_renderer_process_new_spawned(
     g_return_val_if_fail(socket_fd >= 0 && log_fd >= 0, NULL);
 
     VividRendererProcess* process = g_new0(VividRendererProcess, 1);
+    vivid_renderer_packet_init(&process->incoming);
     process->descriptor = descriptor;
     process->route_id = g_strdup(route_id);
     process->identity_hash = g_strdup(identity_hash);
@@ -1384,6 +1384,7 @@ vivid_renderer_process_free(VividRendererProcess* process)
     g_free(process->actual_render_node);
     g_free(process->expected_render_node);
     g_free(process->identity_hash);
+    vivid_renderer_packet_clear(&process->incoming);
     g_free(process->route_id);
     g_free(process);
 }

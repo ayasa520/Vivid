@@ -41,6 +41,7 @@ typedef struct
 struct _VividRendererHost
 {
     gint ipc_fd;
+    VividRendererPacket incoming;
     gint wake_fd;
     gchar* renderer_id;
     guint64 instance_id;
@@ -684,22 +685,17 @@ handle_command(VividRendererHost* host, const VividRendererPacket* packet)
 static gboolean
 drain_commands(VividRendererHost* host)
 {
+    VividRendererPacket* packet = &host->incoming;
     for (;;) {
-        VividRendererPacket packet;
-        vivid_renderer_packet_init(&packet);
         const gint result = vivid_renderer_transport_receive(
             host->ipc_fd,
             host->instance_id,
             VIVID_RENDERER_DIRECTION_DAEMON_TO_WORKER,
-            &packet);
-        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK) {
-            vivid_renderer_packet_clear(&packet);
+            packet);
+        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK)
             return TRUE;
-        }
-        if (result == VIVID_RENDERER_TRANSPORT_EOF) {
-            vivid_renderer_packet_clear(&packet);
+        if (result == VIVID_RENDERER_TRANSPORT_EOF)
             return FALSE;
-        }
         if (result < 0) {
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
                       " phase=%s receive failed: %s",
@@ -707,17 +703,15 @@ drain_commands(VividRendererHost* host)
                       host->instance_id,
                       host_phase_name(host->phase),
                       g_strerror(-result));
-            vivid_renderer_packet_clear(&packet);
             return FALSE;
         }
-        const guint16 opcode = packet.header.opcode;
-        if (!handle_command(host, &packet)) {
+        const guint16 opcode = packet->header.opcode;
+        if (!handle_command(host, packet)) {
             enqueue_error(host,
-                          packet.header.request_id,
+                          packet->header.request_id,
                           VIVID_RENDERER_ERROR_PROTOCOL,
                           VIVID_RENDERER_STAGE_HANDSHAKE,
                           "daemon command violates the worker lifecycle state");
-            vivid_renderer_packet_clear(&packet);
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
                       " rejected opcode=0x%04x phase=%s",
                       host->renderer_id,
@@ -726,7 +720,6 @@ drain_commands(VividRendererHost* host)
                       host_phase_name(host->phase));
             return TRUE;
         }
-        vivid_renderer_packet_clear(&packet);
         if (host->phase == VIVID_RENDERER_HOST_SHUTDOWN)
             return TRUE;
     }
@@ -886,6 +879,7 @@ vivid_renderer_host_run(gint argc,
     VividRendererHost host;
     memset(&host, 0, sizeof(host));
     host.ipc_fd = ipc_fd;
+    vivid_renderer_packet_init(&host.incoming);
     host.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     host.renderer_id = g_strdup(renderer_id);
     host.instance_id = instance_id;
@@ -934,6 +928,7 @@ vivid_renderer_host_run(gint argc,
             backend->shutdown(&host, backend_data);
         host_transition(&host, VIVID_RENDERER_HOST_EXIT);
     }
+    vivid_renderer_packet_clear(&host.incoming);
     host_event_free(host.pending_send);
     VividRendererHostEvent* queued = NULL;
     while ((queued = g_async_queue_try_pop(host.events)) != NULL)

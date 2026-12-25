@@ -276,10 +276,18 @@ vivid_renderer_transport_receive(
     if (fd < 0 || expected_instance_id == 0u || !packet)
         return -EINVAL;
 
-    vivid_renderer_packet_clear(packet);
-    uint8_t* wire = malloc(VIVID_RENDERER_MAX_PACKET_BYTES);
-    if (!wire)
-        return -ENOMEM;
+    /* recvmsg consumes one SEQPACKET record. Scatter the fixed header and
+     * variable body directly into their destinations, reusing the body for
+     * the life of the connection, including reads that return EAGAIN. */
+    vivid_renderer_transport_close_fds(packet->fds, packet->n_fds);
+    packet->n_fds = 0;
+    packet->payload_length = 0;
+    memset(&packet->header, 0, sizeof(packet->header));
+    if (!packet->payload) {
+        packet->payload = malloc(VIVID_RENDERER_MAX_PAYLOAD_BYTES);
+        if (!packet->payload)
+            return -ENOMEM;
+    }
 
     union
     {
@@ -287,14 +295,15 @@ vivid_renderer_transport_receive(
         uint8_t bytes[CMSG_SPACE(sizeof(int) * VIVID_RENDERER_MAX_FDS_PER_MESSAGE)];
     } control;
     memset(&control, 0, sizeof(control));
-    struct iovec iov = {
-        .iov_base = wire,
-        .iov_len = VIVID_RENDERER_MAX_PACKET_BYTES,
+    uint8_t wire_header[VIVID_RENDERER_HEADER_BYTES];
+    struct iovec iov[] = {
+        { .iov_base = wire_header, .iov_len = sizeof(wire_header) },
+        { .iov_base = packet->payload, .iov_len = VIVID_RENDERER_MAX_PAYLOAD_BYTES },
     };
     struct msghdr message;
     memset(&message, 0, sizeof(message));
-    message.msg_iov = &iov;
-    message.msg_iovlen = 1;
+    message.msg_iov = iov;
+    message.msg_iovlen = 2;
     message.msg_control = control.bytes;
     message.msg_controllen = sizeof(control.bytes);
 
@@ -303,21 +312,14 @@ vivid_renderer_transport_receive(
                                      MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (received < 0) {
         const int saved_errno = errno;
-        free(wire);
         if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK)
             return VIVID_RENDERER_TRANSPORT_WOULD_BLOCK;
         return -saved_errno;
     }
-    if (received == 0) {
-        free(wire);
+    if (received == 0)
         return VIVID_RENDERER_TRANSPORT_EOF;
-    }
 
-    int received_fds[VIVID_RENDERER_MAX_FDS_PER_MESSAGE];
-    for (size_t i = 0; i < VIVID_RENDERER_MAX_FDS_PER_MESSAGE; i++)
-        received_fds[i] = -1;
-    size_t n_fds = 0;
-    int result = collect_received_fds(&message, received_fds, &n_fds);
+    int result = collect_received_fds(&message, packet->fds, &packet->n_fds);
 
     /*
      * MSG_TRUNC means the record exceeded the generated packet bound.
@@ -333,7 +335,7 @@ vivid_renderer_transport_receive(
     VividRendererMessageHeader header;
     memset(&header, 0, sizeof(header));
     if (result == 0 &&
-        !vivid_renderer_header_decode(wire,
+        !vivid_renderer_header_decode(wire_header,
                                       VIVID_RENDERER_HEADER_BYTES,
                                       &header)) {
         result = -EPROTO;
@@ -346,26 +348,20 @@ vivid_renderer_transport_receive(
         result = -EPROTO;
     }
 
-    const uint8_t* payload = wire + VIVID_RENDERER_HEADER_BYTES;
     if (result == 0 &&
         !vivid_renderer_fd_count_valid(header.opcode,
-                                       payload,
+                                       packet->payload,
                                        header.payload_length,
-                                       n_fds)) {
+                                       packet->n_fds)) {
         result = -EPROTO;
     }
     if (result != 0) {
-        vivid_renderer_transport_close_fds(received_fds, n_fds);
-        free(wire);
+        vivid_renderer_transport_close_fds(packet->fds, packet->n_fds);
+        packet->n_fds = 0;
         return result;
     }
 
-    if (header.payload_length != 0u)
-        memmove(wire, payload, header.payload_length);
     packet->header = header;
-    packet->payload = wire;
     packet->payload_length = header.payload_length;
-    memcpy(packet->fds, received_fds, sizeof(int) * n_fds);
-    packet->n_fds = n_fds;
     return VIVID_RENDERER_TRANSPORT_OK;
 }

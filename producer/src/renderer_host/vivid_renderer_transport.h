@@ -78,6 +78,9 @@ int vivid_renderer_transport_send_moved(
  * close all descriptors from the rejected transaction before returning a
  * negative errno-style result. EOF is terminal for the renderer instance. The
  * packet must have been initialized with vivid_renderer_packet_init().
+ * Reuse one packet per connection. Each call invalidates the previous payload
+ * and closes any unclaimed descriptors, even on WOULD_BLOCK. Call
+ * vivid_renderer_packet_clear() when the connection is retired.
  */
 int vivid_renderer_transport_receive(
     int fd,
