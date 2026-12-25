@@ -1,5 +1,6 @@
 const dom = {
   statusText: document.querySelector('#statusText'),
+  gpuWarning: document.querySelector('#gpuWarning'),
   refreshButton: document.querySelector('#refreshButton'),
   themeButton: document.querySelector('#themeButton'),
   languageSelect: document.querySelector('#languageSelect'),
@@ -116,6 +117,8 @@ const TRANSLATIONS = {
     'filter.contentRating': 'Content Rating',
     'filter.tags': 'Tags',
     'filter.type': 'Type',
+    'gpu.unavailable': 'Vivid found no usable Vulkan GPU. Check your graphics driver and access to /dev/dri.',
+    'gpu.missingNvidiaExtension': 'No usable Vulkan GPU. Flatpak did not mount {extension} for the running NVIDIA driver. Run flatpak update on the host, then restart Vivid.',
     'inspector.noneSelected': 'No wallpaper selected',
     'inspector.wallpaper': 'Wallpaper',
     'label.filter': 'Filter',
@@ -298,6 +301,8 @@ const TRANSLATIONS = {
     'filter.contentRating': '内容分级',
     'filter.tags': '标签',
     'filter.type': '类型',
+    'gpu.unavailable': 'Vivid 未找到可用的 Vulkan GPU。请检查显卡驱动和 /dev/dri 的访问权限。',
+    'gpu.missingNvidiaExtension': '未找到可用的 Vulkan GPU。Flatpak 未加载与当前 NVIDIA 驱动匹配的扩展 {extension}。请在宿主机运行 flatpak update，然后重启 Vivid。',
     'inspector.noneSelected': '未选择壁纸',
     'inspector.wallpaper': '壁纸',
     'label.filter': '筛选',
@@ -1108,6 +1113,17 @@ function controlPayload(response) {
   return response?.control?.payload ?? response?.state ?? {};
 }
 
+function renderGpuWarning() {
+  const devices = app.state?.['gpu-devices'];
+  const extension = app.state?.['missing-nvidia-extension'];
+  dom.gpuWarning.hidden = !Array.isArray(devices) || devices.length > 0;
+  if (!dom.gpuWarning.hidden) {
+    dom.gpuWarning.textContent = extension
+      ? t('gpu.missingNvidiaExtension', {extension})
+      : t('gpu.unavailable');
+  }
+}
+
 function gpuDeviceNode(device) {
   return device?.['render-node'] ?? device?.renderNode ?? device?.render_node ?? '';
 }
@@ -1228,6 +1244,7 @@ function scheduleStateOutputRender() {
 }
 
 function updateStateOutput() {
+  renderGpuWarning();
   /*
    * The producer state can grow with per-wallpaper property payloads. Keep the
    * developer JSON accurate without serializing and painting a large hidden
@@ -3468,6 +3485,7 @@ function showView(viewId) {
 
 function refreshLocalizedUi() {
   localizeStaticDocument();
+  renderGpuWarning();
   if (dom.languageSelect)
     dom.languageSelect.value = app.locale;
   renderThemeButton();

@@ -85,6 +85,22 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 播放 H.264 或 HEVC（H.265）视频需要所选 GPU 和 GStreamer 解码器支持相应的编码和规格。
 仅凭文件扩展名无法判断视频能否播放。
 
+## NVIDIA 驱动更新后壁纸黑屏
+
+如果 Vivid 提示 Flatpak 未加载与当前驱动匹配的扩展，请在宿主机运行
+`flatpak update`，完成后退出并重新启动 Vivid。如果系统更新后仍在运行旧内核模块，
+请先重启系统，再检查扩展。
+
+运行 `flatpak --gl-drivers` 查看 Flatpak 检测到的驱动版本。用下面的命令检查
+Vivid 当前能加载的 NVIDIA 扩展，版本应与驱动一致。
+
+```sh
+flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
+  grep '^runtime-extensions=' | tr ';' '\n' | grep 'org.freedesktop.Platform.GL.nvidia-'
+```
+
+如果软件源还没有对应版本，请等扩展发布后再次更新。Vivid 不会自动更改系统驱动或安装扩展。
+
 ## 构建
 
 Producer 的构建产物位于 `producer/.build`。

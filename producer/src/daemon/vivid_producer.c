@@ -357,6 +357,7 @@ struct _Producer
     VividProducerConfig config;
     VividRendererRegistry* renderer_registry;
     VividProducerRenderer* renderer;
+    const gchar* missing_nvidia_extension;
     guint32 release_timeline_handle;
     guint64 next_release_point;
     guint64 buffer_release_points[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
@@ -2182,6 +2183,43 @@ output_negotiate_linear_dmabuf(Output*                                output,
     return TRUE;
 }
 
+/*
+ * A driver update can leave the sandbox with only a software Vulkan device.
+ * Check what Flatpak actually mounted for this process. An old extension may
+ * still be installed on the host, and the sandbox may hide /sys/module.
+ * Missing metadata alone is insufficient to diagnose a driver mismatch.
+ */
+static gchar*
+missing_flatpak_nvidia_extension(void)
+{
+    g_autoptr(GKeyFile) info = g_key_file_new();
+    if (!g_key_file_load_from_file(info, "/.flatpak-info", G_KEY_FILE_NONE, NULL))
+        return NULL;
+    g_auto(GStrv) extensions =
+        g_key_file_get_string_list(info, "Instance", "runtime-extensions", NULL, NULL);
+    g_autofree gchar* driver = NULL;
+    if (!extensions || !g_file_get_contents("/proc/driver/nvidia/version", &driver, NULL, NULL))
+        return NULL;
+
+    g_autoptr(GRegex) pattern =
+        g_regex_new("^NVRM version:[^\\n]*?\\s([0-9]+(?:\\.[0-9]+)+)(?=\\s|$)", 0, 0, NULL);
+    g_autoptr(GMatchInfo) match = NULL;
+    if (!g_regex_match(pattern, driver, 0, &match))
+        return NULL;
+    g_autofree gchar* version = g_match_info_fetch(match, 1);
+    g_strdelimit(version, ".", '-');
+    g_autofree gchar* expected =
+        g_strconcat("org.freedesktop.Platform.GL.nvidia-", version, NULL);
+    const gsize length = strlen(expected);
+    for (guint i = 0; extensions[i]; i++) {
+        /* Entries are extension IDs followed by '=' and the mounted commit. */
+        const gchar* id = extensions[i];
+        if (g_str_has_prefix(id, expected) && (id[length] == '=' || id[length] == '\0'))
+            return NULL;
+    }
+    return g_steal_pointer(&expected);
+}
+
 static gchar*
 gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES])
 {
@@ -2319,6 +2357,9 @@ build_control_state_json(Producer* producer)
     json_object_set_array_member(object,
                                  "gpu-devices",
                                  build_gpu_devices_json_array(producer->renderer));
+    if (producer->missing_nvidia_extension)
+        json_object_set_string_member(object, "missing-nvidia-extension",
+                                      producer->missing_nvidia_extension);
     json_object_set_array_member(object,
                                  "outputs",
                                  build_outputs_json_array(producer));
@@ -9467,6 +9508,15 @@ main(int argc, char** argv)
     g_free(renderer_registry_root);
     producer.renderer = vivid_producer_renderer_new(producer.renderer_registry,
                                                     "root");
+    const VividGpuDeviceList* devices = vivid_producer_renderer_gpu_devices(producer.renderer);
+    g_autofree gchar* missing_extension =
+        devices && devices->n_devices == 0 ? missing_flatpak_nvidia_extension() : NULL;
+    producer.missing_nvidia_extension = missing_extension;
+    if (missing_extension) {
+        g_warning("VividProducer: no usable Vulkan GPU. Flatpak did not mount %s "
+                  "for the running NVIDIA driver. Run 'flatpak update' on the host "
+                  "and restart Vivid.", missing_extension);
+    }
     /* Keep a configured project dormant until at least one route is attached. */
     producer_apply_playback_policy(&producer);
     producer_apply_config_to_global_renderer(&producer);

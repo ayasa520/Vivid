@@ -92,6 +92,23 @@ For H.264 and HEVC (H.265), the selected GPU and its GStreamer decoder must
 support the video's codec and profile. The file extension alone does not
 determine playback support.
 
+## Black wallpaper after an NVIDIA driver update
+
+If Vivid reports that Flatpak did not mount the matching NVIDIA extension, run
+`flatpak update` on the host, then quit and restart Vivid. If the old kernel
+module is still running after a system upgrade, reboot before checking the extension.
+
+Run `flatpak --gl-drivers` to see the detected driver version. Compare it with
+the NVIDIA extension mounted when Vivid starts.
+
+```sh
+flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
+  grep '^runtime-extensions=' | tr ';' '\n' | grep 'org.freedesktop.Platform.GL.nvidia-'
+```
+
+If the matching extension is still unavailable from your Flatpak remote, retry
+the update after publication. Vivid leaves driver and extension management to the host.
+
 ## Build
 
 Producer build artifacts are written under `producer/.build`.

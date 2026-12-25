@@ -569,7 +569,17 @@ h2 {
   margin: 0 auto;
   padding: var(--app-block-padding) 0;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.gpu-warning {
+  margin: 0 0 16px;
+  padding: 10px 16px;
+  border-left: 4px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--warning-20);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
 /* ===================================================
@@ -765,6 +775,7 @@ h2 {
 
 .view.is-active {
   display: block;
+  grid-row: 3;
   min-height: 0;
 }
 
@@ -1830,7 +1841,7 @@ pre {
     height: auto;
     min-height: 100vh;
     min-height: 100dvh;
-    grid-template-rows: auto auto;
+    grid-template-rows: auto auto auto;
   }
 
   #browseView.view.is-active {
