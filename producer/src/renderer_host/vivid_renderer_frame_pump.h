@@ -8,25 +8,13 @@ G_BEGIN_DECLS
 /*
  * Wakeup gate for a renderer worker's frame-relay thread.
  *
- * The relay thread used to run a fixed-rate poll loop: sleep 1/fps, call the
- * backend's next_frame(), publish if a frame appeared. That burns wakeups
- * while the wallpaper is paused and adds up to one frame interval of phase
- * error between "backend produced a frame" and "worker published it".
+ * Scene frames are paced by the render thread. With a zero interval the
+ * relay sleeps until a slot is published, even during active playback.
+ * A one-shot draw while paused follows the same notification path.
  *
- * The pump replaces the sleep. Producers signal it from their own threads
- * (GStreamer streaming thread, CEF UI thread, the scene render thread)
- * whenever a frame may be available, and the worker blocks on wait():
- *
- *   - stopping            -> wait() returns FALSE, the thread exits.
- *   - frame event pending -> wait() returns TRUE as soon as the fps interval
- *                            since the previous dispatch has elapsed.
- *   - playing, no event   -> wait() still returns TRUE at the fps cadence.
- *                            This keeps the historical poll as a safety net:
- *                            a lost producer notification degrades to the old
- *                            behavior instead of freezing the wallpaper.
- *   - paused, no event    -> wait() blocks indefinitely: zero wakeups.
- *                            One-shot frames rendered while paused (rebind
- *                            preroll, reconfigure) must notify the pump.
+ * Video and web use a positive interval to cap publication and retry at
+ * the playback cadence. When paused, they wait for an explicit event.
+ * Stopping always wakes the relay immediately.
  *
  * Events are a coalesced "there may be a new frame" hint, not a queue: the
  * backends internally keep only the latest frame, so multiple notifications
@@ -63,9 +51,8 @@ void vivid_renderer_frame_pump_start(VividRendererFramePump* pump);
 void vivid_renderer_frame_pump_stop(VividRendererFramePump* pump);
 
 /*
- * Block until the next frame attempt should run. min_interval_usec is the
- * fps rate cap measured between successive TRUE returns. Returns FALSE when
- * the pump is stopping.
+ * A zero interval waits for an event. A positive interval limits the rate
+ * of successive dispatches. Returns FALSE when the pump is stopping.
  */
 gboolean vivid_renderer_frame_pump_wait(VividRendererFramePump* pump,
                                         gint64 min_interval_usec);

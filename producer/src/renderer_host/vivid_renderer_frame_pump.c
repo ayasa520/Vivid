@@ -77,30 +77,26 @@ vivid_renderer_frame_pump_wait(VividRendererFramePump* pump,
 {
     g_return_val_if_fail(pump != NULL, FALSE);
 
-    if (min_interval_usec < 0)
-        min_interval_usec = 0;
-
     g_mutex_lock(&pump->lock);
-    for (;;) {
-        if (pump->stopping) {
-            g_mutex_unlock(&pump->lock);
-            return FALSE;
-        }
-
-        const gint64 now = g_get_monotonic_time();
-        const gint64 next_allowed = pump->last_dispatch_usec + min_interval_usec;
-
-        if (pump->event_pending || pump->playing) {
-            if (now >= next_allowed) {
-                pump->event_pending = FALSE;
-                pump->last_dispatch_usec = now;
-                g_mutex_unlock(&pump->lock);
-                return TRUE;
-            }
-            g_cond_wait_until(&pump->cond, &pump->lock, next_allowed);
-        } else {
-            /* Paused with no pending frame: sleep until someone notifies. */
+    while (!pump->stopping) {
+        if (!pump->event_pending && (min_interval_usec <= 0 || !pump->playing)) {
             g_cond_wait(&pump->cond, &pump->lock);
+            continue;
         }
+
+        if (min_interval_usec > 0) {
+            const gint64 now = g_get_monotonic_time();
+            const gint64 next_allowed = pump->last_dispatch_usec + min_interval_usec;
+            if (now < next_allowed) {
+                g_cond_wait_until(&pump->cond, &pump->lock, next_allowed);
+                continue;
+            }
+            pump->last_dispatch_usec = now;
+        }
+        pump->event_pending = FALSE;
+        break;
     }
+    const gboolean running = !pump->stopping;
+    g_mutex_unlock(&pump->lock);
+    return running;
 }

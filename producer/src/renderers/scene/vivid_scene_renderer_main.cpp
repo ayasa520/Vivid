@@ -21,7 +21,6 @@ struct SceneWorker {
     VividSceneProducerBufferSet pool {};
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
-    GMutex state_lock;
     VividRendererFramePump pump;
     bool locks_initialized { false };
     bool playing { true };
@@ -113,7 +112,6 @@ bool apply_settings_json(SceneWorker* worker,
                             "scene runtime fps/content-fit/gfx-reflections/gfx-volumetrics/gfx-shadows/gfx-postprocessing/gfx-antialiasing/gfx-texture-resolution is invalid");
         return false;
     }
-    g_mutex_lock(&worker->state_lock);
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->gfx_reflections = gfx_reflections;
@@ -122,7 +120,6 @@ bool apply_settings_json(SceneWorker* worker,
     worker->gfx_postprocessing = gfx_postprocessing;
     worker->gfx_antialiasing = gfx_antialiasing;
     worker->gfx_texture_resolution = gfx_texture_resolution;
-    g_mutex_unlock(&worker->state_lock);
     if (allow_properties && json_object_has_member(object, "user-properties")) {
         JsonNode* properties = json_object_get_member(object, "user-properties");
         g_autofree gchar* serialized = json_to_string(properties, FALSE);
@@ -134,16 +131,6 @@ bool apply_settings_json(SceneWorker* worker,
 
 bool configure_scene(SceneWorker* worker, GError** error)
 {
-    g_mutex_lock(&worker->state_lock);
-    const int content_fit = worker->content_fit;
-    const int fps = worker->fps;
-    const bool gfx_reflections = worker->gfx_reflections;
-    const int gfx_volumetrics = worker->gfx_volumetrics;
-    const int gfx_shadows = worker->gfx_shadows;
-    const int gfx_postprocessing = worker->gfx_postprocessing;
-    const int gfx_antialiasing = worker->gfx_antialiasing;
-    const int gfx_texture_resolution = worker->gfx_texture_resolution;
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     const gboolean configured = vivid_scene_producer_configure(
         worker->producer,
@@ -151,14 +138,14 @@ bool configure_scene(SceneWorker* worker, GError** error)
         worker->common.properties_json,
         worker->muted,
         worker->volume,
-        content_fit,
-        fps,
-        gfx_reflections,
-        gfx_volumetrics,
-        gfx_shadows,
-        gfx_postprocessing,
-        gfx_antialiasing,
-        gfx_texture_resolution,
+        worker->content_fit,
+        worker->fps,
+        worker->gfx_reflections,
+        worker->gfx_volumetrics,
+        worker->gfx_shadows,
+        worker->gfx_postprocessing,
+        worker->gfx_antialiasing,
+        worker->gfx_texture_resolution,
         worker->common.render_node,
         &worker->common.gpu);
     if (configured)
@@ -245,7 +232,6 @@ gboolean scene_initialize(VividRendererHost* host,
 {
     auto* worker = static_cast<SceneWorker*>(backend_data);
     g_mutex_init(&worker->backend_lock);
-    g_mutex_init(&worker->state_lock);
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
@@ -389,15 +375,9 @@ void scene_frame_event(gpointer user_data)
 gpointer scene_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<SceneWorker*>(user_data);
-    for (;;) {
-        g_mutex_lock(&worker->state_lock);
-        const int fps = worker->fps;
-        g_mutex_unlock(&worker->state_lock);
-        const gint64 interval_usec = G_USEC_PER_SEC /
-            static_cast<gint64>(std::max(fps, 1));
-        if (!vivid_renderer_frame_pump_wait(&worker->pump, interval_usec))
-            break;
-
+    // The render thread already enforces the scene FPS. A second clock
+    // would let an empty poll delay a completed slot by an entire frame.
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0)) {
         VividSceneProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);
@@ -425,12 +405,10 @@ gpointer scene_frame_thread(gpointer user_data)
 void stop_frame_thread(SceneWorker* worker)
 {
     vivid_renderer_frame_pump_stop(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
-    GThread* thread = worker->frame_thread;
-    worker->frame_thread = nullptr;
-    g_mutex_unlock(&worker->state_lock);
-    if (thread)
-        g_thread_join(thread);
+    if (worker->frame_thread) {
+        g_thread_join(worker->frame_thread);
+        worker->frame_thread = nullptr;
+    }
 }
 
 gboolean scene_negotiate(VividRendererHost* host,
@@ -466,10 +444,8 @@ gboolean scene_negotiate(VividRendererHost* host,
         return FALSE;
     }
     vivid_renderer_frame_pump_start(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
     worker->frame_thread =
         g_thread_new("vivid-scene-ipc", scene_frame_thread, worker);
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     vivid_scene_producer_request_frame(worker->producer, "worker-first-frame");
     g_mutex_unlock(&worker->backend_lock);
@@ -501,11 +477,6 @@ gboolean scene_runtime(VividRendererHost* host,
         if (!apply_settings_json(worker, json, true, error) ||
             !configure_scene(worker, error))
             return FALSE;
-        /*
-         * A reconfigure can render a one-shot frame even while playback is
-         * paused; wake the relay so that frame is published promptly.
-         */
-        vivid_renderer_frame_pump_notify(&worker->pump);
         break;
     }
     case VIVID_RENDERER_MSG_SET_PLAYBACK: {
@@ -661,7 +632,6 @@ int main(int argc, char** argv)
     scene_shutdown(nullptr, &worker);
     if (worker.locks_initialized) {
         vivid_renderer_frame_pump_clear(&worker.pump);
-        g_mutex_clear(&worker.state_lock);
         g_mutex_clear(&worker.backend_lock);
     }
     return result;
