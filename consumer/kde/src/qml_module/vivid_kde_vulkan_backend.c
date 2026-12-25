@@ -946,6 +946,7 @@ int ww_vk_create_owned(ww_vk_owned_t* out) {
     const char* want[] = {
         "VK_EXT_external_memory_dma_buf",
         "VK_EXT_queue_family_foreign",
+        "VK_KHR_image_format_list",
         "VK_EXT_image_drm_format_modifier",
         "VK_KHR_external_memory_fd",
         "VK_KHR_external_semaphore_fd",
@@ -965,6 +966,7 @@ int ww_vk_create_owned(ww_vk_owned_t* out) {
         bool all = true;
         for (uint32_t w = 0; w < want_n; w++) {
             if (! ext_present(eprops, ec, want[w])) {
+                ww_log(WAYWALLEN_LOG_DEBUG, "vk owned: device %u lacks %s", i, want[w]);
                 all = false;
                 break;
             }
@@ -997,10 +999,7 @@ int ww_vk_create_owned(ww_vk_owned_t* out) {
 
     if (picked_pd < 0) {
         ww_log(WAYWALLEN_LOG_ERROR,
-               "vk owned: no GPU with required extensions+queue family "
-               "(VK_EXT_external_memory_dma_buf + "
-               "VK_EXT_queue_family_foreign + "
-               "VK_EXT_image_drm_format_modifier + VK_KHR_external_memory_fd)");
+               "vk owned: no GPU with the required DMA-BUF extensions and a transfer queue");
         free(pds);
         ww_vk_destroy_owned(out);
         return -ENOSYS;

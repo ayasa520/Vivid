@@ -15,6 +15,7 @@
  *   VK_KHR_external_memory_fd
  *   VK_EXT_external_memory_dma_buf
  *   VK_EXT_queue_family_foreign
+ *   VK_KHR_image_format_list (Vulkan 1.1)
  *   VK_EXT_image_drm_format_modifier
  *   VK_KHR_external_semaphore_fd
  *
@@ -196,9 +197,7 @@ int ww_vk_query_supports_device_local(const ww_vk_backend_t* backend, int* out_h
 
 /* Minimal lib-owned instance + device + queue suitable for the
  * DMABUF_RELAY backend. The unconstrained entry point picks the first
- * physical device that exposes VK_EXT_external_memory_dma_buf,
- * VK_EXT_queue_family_foreign, VK_EXT_image_drm_format_modifier and
- * VK_KHR_external_memory_fd plus a transfer-capable queue family. The
+ * physical device with the extensions listed above and a transfer queue. The
  * deviceUUID-constrained entry point selects only the physical device that
  * produced the previously advertised consumer capabilities.
  *

@@ -136,6 +136,7 @@ constexpr const char* VulkanDeviceExtensions[] = {
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
     "VK_EXT_queue_family_foreign",
+    "VK_KHR_image_format_list",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
