@@ -7172,30 +7172,6 @@ client_apply_window_facts_to_outputs(Client* client, const VividWindowFacts* fac
     }
 }
 
-static void
-client_cache_window_facts_json(Client* client, JsonObject* facts_json)
-{
-    if (!client)
-        return;
-
-    if (client->cached_window_facts_json)
-        json_object_unref(client->cached_window_facts_json);
-    client->cached_window_facts_json =
-        facts_json ? json_object_ref(facts_json) : NULL;
-}
-
-static void
-client_clear_cached_window_facts(Client* client)
-{
-    if (!client)
-        return;
-
-    if (client->cached_window_facts_json) {
-        json_object_unref(client->cached_window_facts_json);
-        client->cached_window_facts_json = NULL;
-    }
-}
-
 static VividAutoAction
 output_effective_auto_replay_action(const Output* output)
 {
@@ -7495,9 +7471,9 @@ producer_synthesize_policy_from_outputs(Producer* producer)
 }
 
 static void
-producer_eval_window_state_for_client(Client* client, JsonObject* payload)
+client_evaluate_window_policy(Client* client)
 {
-    if (!client || !client->producer || !payload)
+    if (!client->cached_window_facts_json)
         return;
 
     Producer* producer = client->producer;
@@ -7508,11 +7484,10 @@ producer_eval_window_state_for_client(Client* client, JsonObject* payload)
         return;
 
     g_autoptr(VividWindowFacts) facts =
-        vivid_window_facts_parse(payload, entries, n_entries);
+        vivid_window_facts_parse(client->cached_window_facts_json, entries, n_entries);
     if (!facts)
         return;
 
-    client_cache_window_facts_json(client, payload);
     client_reset_window_state_flags(client);
     client_apply_window_facts_to_outputs(client, facts);
 
@@ -7541,15 +7516,6 @@ producer_eval_window_state_for_client(Client* client, JsonObject* payload)
 
     producer_synthesize_policy_from_outputs(producer);
     producer_log_window_state_trace(producer, client, facts);
-}
-
-static void
-producer_replay_cached_window_facts_for_client(Client* client)
-{
-    if (!client || !client->cached_window_facts_json)
-        return;
-
-    producer_eval_window_state_for_client(client, client->cached_window_facts_json);
 }
 
 static void
@@ -7840,7 +7806,12 @@ handle_window_state(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    producer_eval_window_state_for_client(client, object);
+    /* Reports can precede output registration. Keep the latest payload until
+     * the next report so a new display mapping can replay it without replacing
+     * the reference that owns it. */
+    g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
+    client->cached_window_facts_json = json_object_ref(object);
+    client_evaluate_window_policy(client);
 
     g_object_unref(parser);
     return TRUE;
@@ -8314,7 +8285,7 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
 
     producer_sync_route_frame_sources(client->producer);
 
-    producer_replay_cached_window_facts_for_client(client);
+    client_evaluate_window_policy(client);
 
     g_object_unref(parser);
     return TRUE;
@@ -8505,7 +8476,7 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
                   ? output->display_name
                   : "(unnamed)");
 
-    producer_replay_cached_window_facts_for_client(client);
+    client_evaluate_window_policy(client);
 
     g_object_unref(parser);
     return TRUE;
@@ -9162,7 +9133,7 @@ client_free(Client* client)
     consumer_dmabuf_caps_clear(&client->dmabuf_caps);
     vivid_unbind_ack_tracker_clear(&client->unbind_acks);
     client_clear_deferred_frames(client);
-    client_clear_cached_window_facts(client);
+    g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
     if (producer && producer->route_table.links) {
         for (guint i = 0; i < client->outputs->len; i++) {
             Output* output = g_ptr_array_index(client->outputs, i);
