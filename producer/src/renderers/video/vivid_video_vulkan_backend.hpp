@@ -247,6 +247,7 @@ struct VividVideoVulkanBackend
                 uint32_t width,
                 uint32_t height,
                 const VividVideoVulkanExportRequest& request);
+    void release_output();
     void reset();
 
     VividVideoVulkanExportImage& in_progress_image();

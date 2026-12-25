@@ -1516,8 +1516,6 @@ ensure_vulkan(VividVideoProducer* self,
         std::abs(self->render_scale - render_scale) < 0.0001)
         return true;
 
-    if (self->vulkan_ready)
-        reset_vulkan(self);
     if (!self->gpu_device_valid) {
         g_warning("VividVideoProducer: cannot create Vulkan route without a resolved GPU device");
         return false;
@@ -1534,6 +1532,10 @@ ensure_vulkan(VividVideoProducer* self,
     self->height = height;
     self->render_scale = render_scale;
     self->export_request = export_request;
+    // Import and blit support can change with the negotiated output.
+    // The first frame of each pool must be able to try another decoder.
+    self->uploaded_samples = 0;
+    self->logged_first_upload = false;
     self->vulkan_ready = true;
     return true;
 }
@@ -1595,11 +1597,12 @@ ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
     if (!self || !cuda_context || !self->vulkan_ready)
         return false;
 
-    if (self->vulkan.cuda_rgba_buffer)
+    const guint64 rgba_size = static_cast<guint64>(self->width) * self->height * 4u;
+    if (self->vulkan.cuda_rgba_buffer.size == rgba_size)
         return true;
 
-    // The buffer has the same lifetime and extent as the export ring.
-    const guint64 rgba_size = static_cast<guint64>(self->width) * self->height * 4u;
+    // Keep the old mapping's context alive until the replacement owns it.
+    // The CUDA module and its semaphore timelines survive a ring resize.
     auto buffer = self->vulkan.create_cuda_external_transfer_buffer(rgba_size, cuda_context);
     if (!buffer.has_value())
         return false;

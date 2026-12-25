@@ -395,15 +395,31 @@ VividVideoVulkanBackend::~VividVideoVulkanBackend()
     reset();
 }
 
-void
-VividVideoVulkanBackend::reset()
+namespace
 {
-    if (device != VK_NULL_HANDLE)
+
+void
+destroy_downsample_chain(VividVideoVulkanBackend& backend)
+{
+    for (auto& stage : backend.downsample_chain) {
+        if (stage.image != VK_NULL_HANDLE)
+            vkDestroyImage(backend.device, stage.image, nullptr);
+        if (stage.memory != VK_NULL_HANDLE)
+            vkFreeMemory(backend.device, stage.memory, nullptr);
+    }
+    backend.downsample_chain.clear();
+}
+
+} // namespace
+
+void
+VividVideoVulkanBackend::release_output()
+{
+    // UNBIND retires consumer access. A submitted copy may still reference
+    // a slot or the shared CUDA buffer, so also drain the device before
+    // releasing the resources whose size depends on the old output.
+    if (device)
         (void)vkDeviceWaitIdle(device);
-    // A submitted copy can still read the shared CUDA buffer after playback
-    // stops. Release both sides of the mapping only after the device is idle.
-    cuda_rgba_buffer.reset();
-    cuda_sync.reset();
     if (staging_mapped) vkUnmapMemory(device, staging_memory);
     if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);
     if (staging_memory) vkFreeMemory(device, staging_memory, nullptr);
@@ -412,18 +428,18 @@ VividVideoVulkanBackend::reset()
     staging_mapped = nullptr;
     for (auto& image : images)
         image.reset();
-    for (auto& stage : downsample_chain) {
-        if (device != VK_NULL_HANDLE) {
-            if (stage.image != VK_NULL_HANDLE)
-                vkDestroyImage(device, stage.image, nullptr);
-            if (stage.memory != VK_NULL_HANDLE)
-                vkFreeMemory(device, stage.memory, nullptr);
-        }
-    }
-    downsample_chain.clear();
+    destroy_downsample_chain(*this);
+    last_downsample_steps = 0;
+}
+
+void
+VividVideoVulkanBackend::reset()
+{
+    release_output();
+    cuda_rgba_buffer.reset();
+    cuda_sync.reset();
     downsample_probe_format = VK_FORMAT_UNDEFINED;
     downsample_format_supported = false;
-    last_downsample_steps = 0;
     for (auto& fence : slot_fences) {
         if (fence != VK_NULL_HANDLE && device != VK_NULL_HANDLE)
             vkDestroyFence(device, fence, nullptr);
@@ -960,7 +976,12 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
     }
     target_fourcc = request.fourcc;
     target_format = fourcc_to_vk_format(target_fourcc);
-    if (!create_vulkan_device(*this) || !create_export_images(*this, width, height, request))
+    if (device)
+        release_output();
+    else if (!create_vulkan_device(*this))
+        return false;
+
+    if (!create_export_images(*this, width, height, request))
         return false;
 
     g_message("VividVideoProducer: prepared video producer Vulkan route ring %ux%u "
@@ -1125,18 +1146,6 @@ compute_downsample_plan(uint32_t src_width,
         height = next_height;
     }
     return plan;
-}
-
-void
-destroy_downsample_chain(VividVideoVulkanBackend& backend)
-{
-    for (auto& stage : backend.downsample_chain) {
-        if (stage.image != VK_NULL_HANDLE)
-            vkDestroyImage(backend.device, stage.image, nullptr);
-        if (stage.memory != VK_NULL_HANDLE)
-            vkFreeMemory(backend.device, stage.memory, nullptr);
-    }
-    backend.downsample_chain.clear();
 }
 
 bool
