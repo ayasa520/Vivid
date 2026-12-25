@@ -8,12 +8,12 @@ G_BEGIN_DECLS
 /*
  * Wakeup gate for a renderer worker's frame-relay thread.
  *
- * Scene frames are paced by the render thread. With a zero interval the
- * relay sleeps until a slot is published, even during active playback.
- * A one-shot draw while paused follows the same notification path.
+ * The scene render thread and CEF already pace their frames. With a zero
+ * interval the relay sleeps until a slot is published, even during active
+ * playback. A one-shot draw while paused follows the same notification path.
  *
- * Video and web use a positive interval to cap publication and retry at
- * the playback cadence. When paused, they wait for an explicit event.
+ * Video uses a positive interval to cap publication and retry at the
+ * playback cadence. When paused, it waits for an explicit event.
  * Stopping always wakes the relay immediately.
  *
  * Events are a coalesced "there may be a new frame" hint, not a queue: the

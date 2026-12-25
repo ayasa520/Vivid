@@ -20,7 +20,6 @@ struct WebWorker {
     VividWebProducerBufferSet pool {};
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
-    GMutex state_lock;
     VividRendererFramePump pump;
     bool locks_initialized { false };
     bool playing { true };
@@ -113,12 +112,10 @@ bool apply_settings_json(WebWorker* worker,
             }
         }
     }
-    g_mutex_lock(&worker->state_lock);
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->remote_debugging_port =
         static_cast<guint16>(remote_debugging_port);
-    g_mutex_unlock(&worker->state_lock);
     if (allow_properties && json_object_has_member(object, "user-properties")) {
         JsonNode* properties = json_object_get_member(object, "user-properties");
         g_autofree gchar* serialized = json_to_string(properties, FALSE);
@@ -130,10 +127,6 @@ bool apply_settings_json(WebWorker* worker,
 
 bool configure_web(WebWorker* worker, GError** error)
 {
-    g_mutex_lock(&worker->state_lock);
-    const int content_fit = worker->content_fit;
-    const int fps = worker->fps;
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     const gboolean configured = vivid_web_producer_configure(
         worker->producer,
@@ -141,8 +134,8 @@ bool configure_web(WebWorker* worker, GError** error)
         worker->common.properties_json,
         worker->muted,
         worker->volume,
-        content_fit,
-        fps,
+        worker->content_fit,
+        worker->fps,
         worker->common.render_node,
         &worker->common.gpu);
     if (configured)
@@ -211,7 +204,6 @@ gboolean web_initialize(VividRendererHost* host,
 {
     auto* worker = static_cast<WebWorker*>(backend_data);
     g_mutex_init(&worker->backend_lock);
-    g_mutex_init(&worker->state_lock);
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
@@ -338,14 +330,9 @@ void web_frame_event(gpointer user_data)
 gpointer web_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<WebWorker*>(user_data);
-    for (;;) {
-        g_mutex_lock(&worker->state_lock);
-        const int fps = worker->fps;
-        g_mutex_unlock(&worker->state_lock);
-        const gint64 interval_usec = G_USEC_PER_SEC /
-            static_cast<gint64>(std::max(fps, 1));
-        if (!vivid_renderer_frame_pump_wait(&worker->pump, interval_usec))
-            break;
+    // CEF already paces paints at the configured windowless frame rate.
+    // Static pages need no polling between completed paints.
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0)) {
         VividWebProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);
@@ -372,12 +359,10 @@ gpointer web_frame_thread(gpointer user_data)
 void stop_frame_thread(WebWorker* worker)
 {
     vivid_renderer_frame_pump_stop(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
-    GThread* thread = worker->frame_thread;
-    worker->frame_thread = nullptr;
-    g_mutex_unlock(&worker->state_lock);
-    if (thread)
-        g_thread_join(thread);
+    if (worker->frame_thread) {
+        g_thread_join(worker->frame_thread);
+        worker->frame_thread = nullptr;
+    }
 }
 
 gboolean web_negotiate(VividRendererHost* host,
@@ -413,9 +398,7 @@ gboolean web_negotiate(VividRendererHost* host,
         return FALSE;
     }
     vivid_renderer_frame_pump_start(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
     worker->frame_thread = g_thread_new("vivid-web-frame", web_frame_thread, worker);
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     vivid_web_producer_request_frame(worker->producer, "worker-first-frame");
     g_mutex_unlock(&worker->backend_lock);
@@ -440,7 +423,6 @@ gboolean web_runtime(VividRendererHost* host,
         if (!apply_settings_json(worker, json, false, true, error) ||
             !configure_web(worker, error))
             return FALSE;
-        vivid_renderer_frame_pump_notify(&worker->pump);
         break;
     }
     case VIVID_RENDERER_MSG_SET_PLAYBACK: {
@@ -607,7 +589,6 @@ int main(int argc, char** argv)
     web_shutdown(nullptr, &worker);
     if (worker.locks_initialized) {
         vivid_renderer_frame_pump_clear(&worker.pump);
-        g_mutex_clear(&worker.state_lock);
         g_mutex_clear(&worker.backend_lock);
     }
     return result;
