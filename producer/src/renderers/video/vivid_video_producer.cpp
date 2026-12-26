@@ -34,7 +34,6 @@ namespace video = wallpaper::video;
 namespace
 {
 
-constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
 
 #ifdef WP_VIDEO_HAS_CUDA
@@ -1019,8 +1018,6 @@ struct _VividVideoProducer
     guint32 height { 0 };
     double render_scale { 1.0 };
     ProducerFrameRoute frame_route { "VividVideoProducer" };
-    VividRendererReleaseGate release_gate {};
-    bool release_gate_valid { false };
     bool vulkan_ready { false };
     bool logged_first_upload { false };
     VividVideoProducerFrameCallback frame_callback { nullptr };
@@ -1665,31 +1662,6 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
 #endif
 }
 
-bool
-video_wait_release_gate(VividVideoProducer* self, guint32 buffer_index)
-{
-    if (!self || !self->release_gate_valid)
-        return true;
-
-    const VividRendererReleaseGate gate = self->release_gate;
-    if (gate.abi_version != VIVID_RENDERER_RELEASE_GATE_ABI_VERSION ||
-        !gate.wait_release) {
-        return true;
-    }
-
-    if (gate.wait_release(gate.user_data,
-                          buffer_index,
-                          VIDEO_RELEASE_GATE_TIMEOUT_MSEC)) {
-        return true;
-    }
-
-    g_warning("VividVideoProducer: release gate timed out for upload slot=%u "
-              "timeout-ms=%u; dropping decoded frame",
-              buffer_index,
-              VIDEO_RELEASE_GATE_TIMEOUT_MSEC);
-    return false;
-}
-
 void
 process_pipeline_messages(VividVideoProducer* self)
 {
@@ -1890,22 +1862,6 @@ vivid_video_producer_request_frame(VividVideoProducer* self, const gchar* reason
 }
 
 void
-vivid_video_producer_set_release_gate(VividVideoProducer*          self,
-                                      const VividRendererReleaseGate* gate)
-{
-    g_return_if_fail(self != nullptr);
-
-    if (gate && gate->abi_version == VIVID_RENDERER_RELEASE_GATE_ABI_VERSION &&
-        gate->wait_release) {
-        self->release_gate = *gate;
-        self->release_gate_valid = true;
-    } else {
-        self->release_gate = {};
-        self->release_gate_valid = false;
-    }
-}
-
-void
 vivid_video_producer_set_frame_callback(VividVideoProducer*             self,
                                         VividVideoProducerFrameCallback callback,
                                         gpointer                        user_data)
@@ -2013,6 +1969,12 @@ vivid_video_producer_prepare_buffers_with_request(
         self, width, height, render_scale, video_export_request_from_abi(request), out_set);
 }
 
+guint32
+vivid_video_producer_upload_slot(const VividVideoProducer* self)
+{
+    return self->vulkan.in_progress_buffer_index();
+}
+
 gboolean
 vivid_video_producer_next_frame(VividVideoProducer*      self,
                                  VividVideoProducerFrame* out_frame)
@@ -2070,12 +2032,7 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
 
     self->logged_waiting_for_sample = false;
     self->last_playing_sample_usec = g_get_monotonic_time();
-    const guint32 upload_slot = self->vulkan.in_progress_buffer_index();
-    if (!video_wait_release_gate(self, upload_slot)) {
-        gst_sample_unref(latest_sample);
-        return FALSE;
-    }
-
+    const guint32 upload_slot = vivid_video_producer_upload_slot(self);
     int acquire_fd = -1;
     const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
     gst_sample_unref(latest_sample);

@@ -12,6 +12,8 @@
 
 namespace {
 
+constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
+
 struct VideoWorker {
     VividRendererWorkerCommon common {};
     bool common_initialized { false };
@@ -192,9 +194,6 @@ gboolean video_initialize(VividRendererHost* host,
                             "video backend allocation failed");
         return FALSE;
     }
-    const VividRendererReleaseGate gate =
-        vivid_renderer_worker_common_release_gate(&worker->common);
-    vivid_video_producer_set_release_gate(worker->producer, &gate);
     vivid_video_producer_set_frame_callback(worker->producer,
                                             video_frame_event,
                                             worker);
@@ -253,10 +252,19 @@ void video_frame_event(gpointer user_data)
 gpointer video_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<VideoWorker*>(user_data);
+    const VividRendererReleaseGate gate =
+        vivid_renderer_worker_common_release_gate(&worker->common);
     gint64 next_frame_usec = 0;
     while (vivid_renderer_frame_pump_wait(&worker->pump,
                                           next_frame_usec,
                                           VIVID_VIDEO_SAMPLE_TIMEOUT_USEC)) {
+        // Only this thread advances the ring. Pool replacement joins it
+        // first. Keep the wait outside backend_lock so the host can apply
+        // playback changes and send the queued frames that free these slots.
+        const guint32 slot = vivid_video_producer_upload_slot(worker->producer);
+        if (!gate.wait_release(gate.user_data, slot, VIDEO_RELEASE_GATE_TIMEOUT_MSEC))
+            continue;
+
         VividVideoProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);

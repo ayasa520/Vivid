@@ -9,7 +9,6 @@
 
 #include "../../graphics/vivid_gpu_devices.h"
 #include "../../renderer_api/vivid_producer_buffer.h"
-#include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
@@ -82,8 +81,6 @@ void vivid_video_producer_set_audio_state(VividVideoProducer* self,
                                            gdouble              volume);
 void vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing);
 void vivid_video_producer_set_looping(VividVideoProducer* self, gboolean looping);
-void vivid_video_producer_set_release_gate(VividVideoProducer*          self,
-                                            const VividRendererReleaseGate* gate);
 
 /*
  * Invoked by GStreamer when a sample, paused preroll or pipeline message
@@ -113,6 +110,9 @@ gboolean vivid_video_producer_prepare_buffers_with_request(
     gdouble                                render_scale,
     const VividVideoProducerDmaBufRequest* request,
     VividVideoProducerBufferSet*           out_set);
+/* The frame thread waits for this slot before pulling the latest sample.
+ * Only a successful upload advances the ring. */
+guint32 vivid_video_producer_upload_slot(const VividVideoProducer* self);
 gboolean vivid_video_producer_next_frame(VividVideoProducer*      self,
                                           VividVideoProducerFrame* out_frame);
 void vivid_video_producer_buffer_set_clear(VividVideoProducerBufferSet* set);
