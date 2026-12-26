@@ -185,7 +185,6 @@ struct _Output
     VividRenderRect dest_rect;
     guint32 window_state_flags;
     VividPolicyContribution policy;
-    VividAutoReplayState auto_replay;
     OutputBuffer buffers[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
 };
 
@@ -3614,7 +3613,6 @@ output_new(Client*   client,
     };
     output->generation = 1;
     output->sequence = 0;
-    vivid_auto_replay_state_init(&output->auto_replay);
     return output;
 }
 
@@ -3623,7 +3621,6 @@ output_free(Output* output)
 {
     if (!output)
         return;
-    vivid_auto_replay_state_clear(&output->auto_replay);
     output_release_buffers(output);
     g_free(output->desktop);
     g_free(output->display_key);
@@ -4634,6 +4631,8 @@ output_init_rebind_candidate(const Output* current, Output* candidate)
     candidate->client = current->client;
     candidate->route = current->route;
     candidate->active = current->active;
+    candidate->policy = current->policy;
+    candidate->window_state_flags = current->window_state_flags;
     candidate->consumer_output_id = current->consumer_output_id;
     candidate->monitor_index = current->monitor_index;
     candidate->output_id = current->output_id;
@@ -5889,17 +5888,6 @@ client_apply_window_facts_to_outputs(Client* client, const VividWindowFacts* fac
     }
 }
 
-static VividAutoAction
-output_effective_auto_replay_action(const Output* output)
-{
-    if (!output)
-        return VIVID_AUTO_ACTION_NONE;
-
-    return output->auto_replay.resume_source_id
-        ? output->auto_replay.raw
-        : output->auto_replay.requested;
-}
-
 static gdouble
 json_node_get_sample_value(JsonNode* node)
 {
@@ -5915,14 +5903,6 @@ json_node_get_sample_value(JsonNode* node)
     return 0.0;
 }
 
-typedef struct
-{
-    Producer* producer;
-    guint32   output_id;
-    guint32   gen;
-} AutoReplayResumeRequest;
-
-static void producer_synthesize_policy_from_outputs(Producer* producer);
 static void producer_commit_policy_state(Producer* producer,
                                          gboolean    old_mute,
                                          gboolean    old_pause,
@@ -5966,23 +5946,21 @@ producer_log_window_state_trace(Producer* producer,
                 continue;
 
             g_string_append_printf(fingerprint,
-                                   "o%u:m%u/f=0x%x/r=%d/q=%d;",
+                                   "o%u:m%u/f=0x%x/a=%d;",
                                    output->output_id,
                                    output->monitor_index,
                                    output->window_state_flags,
-                                   output->auto_replay.raw,
-                                   output->auto_replay.requested);
+                                   output->policy.action);
             g_string_append_printf(detail,
                                    " output=%u monitor=%u key=%s flags=0x%x "
-                                   "raw=%s requested=%s",
+                                   "action=%s",
                                    output->output_id,
                                    output->monitor_index,
                                    output->display_key && *output->display_key
                                        ? output->display_key
                                        : "(none)",
                                    output->window_state_flags,
-                                   vivid_auto_action_name(output->auto_replay.raw),
-                                   vivid_auto_action_name(output->auto_replay.requested));
+                                   vivid_auto_action_name(output->policy.action));
         }
     }
 
@@ -6026,75 +6004,6 @@ producer_log_window_state_trace(Producer* producer,
     }
 }
 
-static gboolean
-auto_replay_resume_timeout(gpointer user_data)
-{
-    AutoReplayResumeRequest* request = user_data;
-    Producer* producer = request ? request->producer : NULL;
-    Output* output = producer_find_output_by_id(producer, request ? request->output_id : 0);
-
-    if (output && output->auto_replay.gen == request->gen) {
-        output->auto_replay.requested = output->auto_replay.raw;
-        output->auto_replay.stop_applied =
-            output->auto_replay.requested >= VIVID_AUTO_ACTION_STOP;
-        producer_synthesize_policy_from_outputs(producer);
-    }
-
-    if (output)
-        output->auto_replay.resume_source_id = 0;
-    g_free(request);
-    return G_SOURCE_REMOVE;
-}
-
-static void
-output_update_auto_replay(Producer* producer, Output* output, VividAutoAction raw_action)
-{
-    VividAutoReplayState* state = &output->auto_replay;
-
-    if (output->window_state_flags == state->last_flags && raw_action == state->raw)
-        return;
-
-    const VividAutoAction previous_effective = state->requested;
-    const gboolean was_holding = previous_effective >= VIVID_AUTO_ACTION_PAUSE;
-    const gboolean now_holding = raw_action >= VIVID_AUTO_ACTION_PAUSE;
-
-    state->last_flags = output->window_state_flags;
-    state->raw = raw_action;
-
-    if (state->resume_source_id) {
-        g_source_remove(state->resume_source_id);
-        state->resume_source_id = 0;
-    }
-
-    if (now_holding) {
-        state->requested = raw_action;
-        state->stop_applied = raw_action >= VIVID_AUTO_ACTION_STOP;
-        return;
-    }
-
-    if (was_holding && !now_holding) {
-        if (previous_effective >= VIVID_AUTO_ACTION_STOP) {
-            state->gen++;
-            AutoReplayResumeRequest* request = g_new0(AutoReplayResumeRequest, 1);
-            request->producer = producer;
-            request->output_id = output->output_id;
-            request->gen = state->gen;
-            state->resume_source_id =
-                g_timeout_add(VIVID_AUTO_POLICY_RESUME_DELAY_MSEC,
-                              auto_replay_resume_timeout,
-                              request);
-            return;
-        }
-
-        state->requested = raw_action;
-        state->stop_applied = FALSE;
-        return;
-    }
-
-    state->requested = raw_action;
-    state->stop_applied = FALSE;
-}
-
 static void
 producer_synthesize_policy_from_outputs(Producer* producer)
 {
@@ -6113,8 +6022,7 @@ producer_synthesize_policy_from_outputs(Producer* producer)
             if (!link || !link->enabled || !output)
                 continue;
 
-            const VividAutoAction effective_action =
-                output_effective_auto_replay_action(output);
+            const VividAutoAction effective_action = output->policy.action;
 
             if (output->policy.global_mute ||
                 effective_action == VIVID_AUTO_ACTION_MUTE) {
@@ -6148,8 +6056,7 @@ producer_synthesize_policy_from_outputs(Producer* producer)
                 if (!link || !link->enabled || !output || link->route != route)
                     continue;
 
-                const VividAutoAction effective_action =
-                    output_effective_auto_replay_action(output);
+                const VividAutoAction effective_action = output->policy.action;
                 route_output_count++;
                 if (route->clone_route) {
                     route_action = route_output_count == 1
@@ -6226,9 +6133,6 @@ client_evaluate_window_policy(Client* client)
                                                     producer->config.application_rules,
                                                     &output_facts,
                                                     &facts->session);
-        output_update_auto_replay(producer,
-                                  output,
-                                  output->policy.action);
     }
 
     producer_synthesize_policy_from_outputs(producer);

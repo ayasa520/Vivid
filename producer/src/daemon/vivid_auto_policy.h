@@ -6,8 +6,6 @@
 
 #include <glib.h>
 
-#define VIVID_AUTO_POLICY_RESUME_DELAY_MSEC 500
-
 typedef enum
 {
     VIVID_AUTO_ACTION_NONE = 0,
@@ -15,16 +13,6 @@ typedef enum
     VIVID_AUTO_ACTION_PAUSE = 2,
     VIVID_AUTO_ACTION_STOP = 3,
 } VividAutoAction;
-
-typedef struct
-{
-    guint32         last_flags;
-    VividAutoAction raw;
-    VividAutoAction requested;
-    guint32         gen;
-    gboolean        stop_applied;
-    guint           resume_source_id;
-} VividAutoReplayState;
 
 typedef struct
 {
@@ -48,8 +36,5 @@ VividPolicyContribution vivid_auto_policy_evaluate(
     const GPtrArray*              app_rules,
     const VividOutputWindowFacts* output_facts,
     const VividSessionFacts*      session);
-
-void vivid_auto_replay_state_init(VividAutoReplayState* state);
-void vivid_auto_replay_state_clear(VividAutoReplayState* state);
 
 #endif

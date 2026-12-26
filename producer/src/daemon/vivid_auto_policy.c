@@ -276,26 +276,3 @@ vivid_auto_policy_evaluate(const VividAutoPolicy*        effective,
 
     return contribution;
 }
-
-void
-vivid_auto_replay_state_init(VividAutoReplayState* state)
-{
-    if (!state)
-        return;
-
-    memset(state, 0, sizeof(*state));
-}
-
-void
-vivid_auto_replay_state_clear(VividAutoReplayState* state)
-{
-    if (!state)
-        return;
-
-    if (state->resume_source_id) {
-        g_source_remove(state->resume_source_id);
-        state->resume_source_id = 0;
-    }
-
-    memset(state, 0, sizeof(*state));
-}
