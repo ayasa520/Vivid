@@ -54,7 +54,8 @@ vivid_outputs_evaluate_policy(const GPtrArray*           outputs,
         entries[i] = (VividOutputIndexEntry) {
             .monitor_index = output->monitor_index,
             .output_id = output->output_id,
-            .display_key = output->display_key,
+            .display_key = output->reported_display_key
+                ? output->reported_display_key : output->display_key,
         };
     }
 

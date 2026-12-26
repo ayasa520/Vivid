@@ -70,7 +70,7 @@ test_policy_replay(void)
     config.playback_on_maximize_or_fullscreen = VIVID_PLAYBACK_ACTION_PAUSE_PER_MONITOR;
     g_autoptr(GPtrArray) outputs = g_ptr_array_new();
     Output a = { .output_id = 8, .display_key = "DP-1" };
-    Output b = { .output_id = 2, .display_key = "DP-2" };
+    Output b = { .output_id = 2, .display_key = "plasma-instance", .reported_display_key = "DP-2" };
     g_ptr_array_add(outputs, &a);
     g_ptr_array_add(outputs, &b);
     g_autoptr(JsonNode) report = json_from_string(

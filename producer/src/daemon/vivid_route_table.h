@@ -77,6 +77,7 @@ struct _Output
     guint32 n_buffers;
     gchar* desktop;
     gchar* display_key;
+    gchar* reported_display_key;
     gchar* display_name;
     guint32 register_transform;
     VividRenderLayout layout;

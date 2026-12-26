@@ -1471,7 +1471,6 @@ void VividDisplay::componentComplete()
             &VividDisplay::onWindowChanged,
             Qt::UniqueConnection);
     refreshSocketWatcher();
-    refreshOutputSnapshot();
     onWindowChanged(window());
 }
 
@@ -1700,11 +1699,13 @@ void VividDisplay::requestReconnect()
     scheduleReconnect(100);
 }
 
-void VividDisplay::onWindowChanged(QQuickWindow*)
+void VividDisplay::onWindowChanged(QQuickWindow* currentWindow)
 {
     installOrRemoveEventFilter();
-    refreshOutputSnapshot();
     armSceneGraphReadyConnection();
+    if (!currentWindow)
+        return;
+    refreshOutputSnapshot();
     scheduleReconnect(0);
 }
 
@@ -1749,14 +1750,8 @@ VividDisplay::OutputGeometry VividDisplay::resolveOutputGeometry() const
     geometry.displayKey = m_instanceId.trimmed();
     geometry.displayName = m_displayName;
 
-    /*
-     * Registration must never synchronously enter KScreen's nested event loop:
-     * this function runs while the first Plasma wallpaper window and its scene
-     * graph are still settling. Use QScreen as an immediately available,
-     * Waywallen-compatible fallback. refreshOutputSnapshot() obtains the exact
-     * fractional KScreen scale asynchronously and caches it for this or the
-     * next connection.
-     */
+    // QScreen provides the fallback when KScreen is unavailable or has no
+    // matching output for this window.
     const QList<QScreen*> screens = QGuiApplication::screens();
     QScreen* currentScreen = window() ? window()->screen() : nullptr;
     if (!currentScreen && !m_screenName.isEmpty()) {
@@ -1866,11 +1861,16 @@ void VividDisplay::refreshOutputSnapshot()
             this,
             [this, operation](KScreen::ConfigOperation*) {
                 m_outputSnapshotRefreshPending = false;
+                // Resume a connection deferred by tryConnect(). The timer runs
+                // after this callback has installed the snapshot or decided to
+                // use the QScreen fallback.
+                if (m_fd < 0 && !m_reconnectTimer.isActive())
+                    scheduleReconnect(0);
+                operation->deleteLater();
                 if (operation->hasError() || !operation->config()) {
                     qCDebug(lcWallpaperKde,
                             "asynchronous KScreen snapshot unavailable: %s",
                             qPrintable(operation->errorString()));
-                    operation->deleteLater();
                     return;
                 }
 
@@ -1895,7 +1895,6 @@ void VividDisplay::refreshOutputSnapshot()
                 qCDebug(lcWallpaperKde,
                         "cached asynchronous KScreen snapshot outputs=%lld",
                         static_cast<long long>(m_outputSnapshots.size()));
-                operation->deleteLater();
             });
 }
 
@@ -2252,6 +2251,11 @@ void VividDisplay::onReconnectTimer()
 
 void VividDisplay::tryConnect()
 {
+    // REGISTER_OUTPUT persists wallpaper selections by display key. Racing
+    // KScreen here can alternate between a Plasma instance UUID and a monitor
+    // hash for the same screen across wallpaper changes.
+    if (m_outputSnapshotRefreshPending)
+        return;
     if (!sceneGraphReadyForProtocol()) {
         armSceneGraphReadyConnection();
         return;

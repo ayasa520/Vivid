@@ -2268,6 +2268,7 @@ output_free(Output* output)
     output_release_buffers(output);
     g_free(output->desktop);
     g_free(output->display_key);
+    g_free(output->reported_display_key);
     g_free(output->display_name);
     g_free(output);
 }
@@ -2945,6 +2946,7 @@ output_init_rebind_candidate(const Output* current, Output* candidate)
     candidate->refresh_rate_mhz = current->refresh_rate_mhz;
     candidate->desktop = current->desktop;
     candidate->display_key = current->display_key;
+    candidate->reported_display_key = current->reported_display_key;
     candidate->display_name = current->display_name;
     candidate->register_transform = current->register_transform;
     candidate->layout = current->layout;
@@ -4429,6 +4431,16 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
                                 desktop,
                                 display_key,
                                 display_name);
+    /* Plasma previously registered its instance UUID when KScreen finished
+     * after the handshake. Keep that assignment if the monitor has none of
+     * its own. WINDOW_STATE still uses the key supplied by the consumer. */
+    const gchar* instance_id = vivid_json_get_string(object, "instanceId", NULL);
+    const VividProducerConfig* config = &client->producer->config;
+    if (instance_id && !vivid_producer_config_display_prefs(config, display_key) &&
+        vivid_producer_config_display_prefs(config, instance_id)) {
+        output->reported_display_key = output->display_key;
+        output->display_key = g_strdup(instance_id);
+    }
     output->register_transform =
         vivid_render_layout_transform_from_string(
             vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_TRANSFORM, "normal"));
@@ -4660,6 +4672,8 @@ output_update_from_json(Output* output, JsonObject* object)
     output_update_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME, &output->display_name);
     const gboolean key_changed =
         output_update_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY, &output->display_key);
+    if (key_changed)
+        g_clear_pointer(&output->reported_display_key, g_free);
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM)) {
         output->register_transform = vivid_render_layout_transform_from_string(
             vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM, "normal"));
