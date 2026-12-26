@@ -910,54 +910,6 @@ build_control_state_json(Producer* producer)
     return json_to_string(root, FALSE);
 }
 
-static void
-write_u16_le(guint8* bytes, guint16 value)
-{
-    bytes[0] = (guint8)(value & 0xffu);
-    bytes[1] = (guint8)((value >> 8) & 0xffu);
-}
-
-static void
-write_u32_le(guint8* bytes, guint32 value)
-{
-    bytes[0] = (guint8)(value & 0xffu);
-    bytes[1] = (guint8)((value >> 8) & 0xffu);
-    bytes[2] = (guint8)((value >> 16) & 0xffu);
-    bytes[3] = (guint8)((value >> 24) & 0xffu);
-}
-
-static guint32
-read_u32_le(const guint8* bytes)
-{
-    return (guint32)bytes[0] |
-        ((guint32)bytes[1] << 8) |
-        ((guint32)bytes[2] << 16) |
-        ((guint32)bytes[3] << 24);
-}
-
-static guint64
-read_u64_le(const guint8* bytes)
-{
-    return (guint64)read_u32_le(bytes) |
-        ((guint64)read_u32_le(bytes + 4) << 32);
-}
-
-static gdouble
-read_f64_le(const guint8* bytes)
-{
-    const guint64 raw = read_u64_le(bytes);
-    gdouble value = 0.0;
-    memcpy(&value, &raw, sizeof(value));
-    return value;
-}
-
-static void
-write_u64_le(guint8* bytes, guint64 value)
-{
-    write_u32_le(bytes, (guint32)(value & 0xffffffffu));
-    write_u32_le(bytes + 4, (guint32)(value >> 32));
-}
-
 static guint64
 producer_next_config_generation(Producer* producer)
 {
@@ -1063,7 +1015,7 @@ client_outbox_update_write_watch(Client* client)
     GSource* source =
         g_unix_fd_source_new(client->fd,
                              G_IO_OUT | G_IO_HUP | G_IO_ERR | G_IO_NVAL);
-    g_source_set_callback(source, (GSourceFunc)client_write_ready, client, NULL);
+    g_source_set_callback(source, G_SOURCE_FUNC(client_write_ready), client, NULL);
     g_source_set_name(source, "vivid-producer-client-outbox");
     client->write_source_id = g_source_attach(source, NULL);
     g_source_unref(source);
@@ -1284,10 +1236,7 @@ send_json_frame(Client* client, guint16 opcode, const gchar* json)
 }
 
 static gboolean
-send_control_json(Client* client,
-                  guint16 control_opcode,
-                  const gchar* json,
-                  guint64 request_id)
+send_control_json(Client* client, guint16 control_opcode, const gchar* json)
 {
     const gchar* payload = json ? json : "{}";
     const gsize json_len = strlen(payload);
@@ -1323,7 +1272,7 @@ send_control_ack(Client* client,
                       request_opcode,
                       request_id,
                       saved ? "true" : "false");
-    return send_control_json(client, VIVID_DISPLAY_CONTROL_ACK, json, request_id);
+    return send_control_json(client, VIVID_DISPLAY_CONTROL_ACK, json);
 }
 
 static gboolean
@@ -1347,7 +1296,7 @@ send_control_error(Client* client,
                         code,
                         VIVID_JSON_CONTROL_ENVELOPE_MESSAGE,
                         escaped);
-    return send_control_json(client, VIVID_DISPLAY_CONTROL_ERROR, json, request_id);
+    return send_control_json(client, VIVID_DISPLAY_CONTROL_ERROR, json);
 }
 
 typedef enum
@@ -1495,7 +1444,7 @@ producer_queue_renderer_control_ack(Client* client,
     producer_evaluate_pending_control_acks(client->producer);
 }
 
-static gboolean
+static gboolean G_GNUC_PRINTF(4, 5)
 send_display_error(Client* client, guint code, gboolean fatal, const gchar* format, ...)
 {
     va_list args;
@@ -1524,7 +1473,7 @@ send_display_error(Client* client, guint code, gboolean fatal, const gchar* form
     return send_json_frame(client, VIVID_DISPLAY_EVT_ERROR, json);
 }
 
-static gboolean
+static gboolean G_GNUC_PRINTF(3, 4)
 client_protocol_error(Client* client, guint code, const gchar* format, ...)
 {
     va_list args;
@@ -1769,7 +1718,7 @@ create_output_bo(Producer* producer,
 }
 
 static gboolean
-fill_output_buffer(Producer* producer, Output* output, GError** error)
+fill_output_buffer(Output* output, GError** error)
 {
     if (!output->bo) {
         vivid_set_buffer_error(error, "cannot fill output=%u without a GBM BO", output->output_id);
@@ -2172,7 +2121,7 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
     }
 
     output->n_buffers = 1;
-    return fill_output_buffer(producer, output, error);
+    return fill_output_buffer(output, error);
 }
 
 static gboolean
@@ -2367,12 +2316,6 @@ output_free(Output* output)
     g_free(output->display_key);
     g_free(output->display_name);
     g_free(output);
-}
-
-static Output*
-producer_first_output(Producer* producer)
-{
-    return producer_first_output_by_id(producer);
 }
 
 static Output*
@@ -3573,7 +3516,7 @@ send_frame_ready(Client* client, Output* output)
 
     output->sequence++;
     g_autoptr(GError) error = NULL;
-    if (!fill_output_buffer(client->producer, output, &error)) {
+    if (!fill_output_buffer(output, &error)) {
         g_warning("VividProducer: failed to refresh output=%u: %s",
                   output->output_id, error ? error->message : "unknown frame refresh error");
         return FALSE;
@@ -3992,21 +3935,6 @@ parse_json_object(const guint8* body, gsize body_len, JsonParser** out_parser)
 
     *out_parser = g_steal_pointer(&parser);
     return json_node_get_object(root);
-}
-
-static gdouble
-json_node_get_sample_value(JsonNode* node)
-{
-    if (!node || !JSON_NODE_HOLDS_VALUE(node))
-        return 0.0;
-
-    const GType value_type = json_node_get_value_type(node);
-    if (value_type == G_TYPE_DOUBLE || value_type == G_TYPE_INT64)
-        return CLAMP(json_node_get_double(node), 0.0, 1.0);
-    if (value_type == G_TYPE_BOOLEAN)
-        return json_node_get_boolean(node) ? 1.0 : 0.0;
-
-    return 0.0;
 }
 
 static const gchar*
@@ -4428,11 +4356,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
             g_strdup_printf("{\"requestId\":%" G_GUINT64_FORMAT ",%s",
                             request_id,
                             state && state[0] == '{' ? state + 1 : state ? state : "");
-        gboolean ok = send_control_json(client,
-                                        VIVID_DISPLAY_CONTROL_STATE_SNAPSHOT,
-                                        json,
-                                        request_id);
-        return ok;
+        return send_control_json(client, VIVID_DISPLAY_CONTROL_STATE_SNAPSHOT, json);
     }
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_PLAYING) {
@@ -5453,7 +5377,7 @@ client_new(Producer* producer, gint fd)
     GSource* source = g_unix_fd_source_new(fd,
                                            G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL);
     g_source_set_priority(source, CLIENT_SOCKET_SOURCE_PRIORITY);
-    g_source_set_callback(source, (GSourceFunc)client_fd_ready, client, NULL);
+    g_source_set_callback(source, G_SOURCE_FUNC(client_fd_ready), client, NULL);
     g_source_set_name(source, "vivid-producer-client-socket");
     client->source_id = g_source_attach(source, NULL);
     g_source_unref(source);

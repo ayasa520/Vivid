@@ -32,24 +32,6 @@ write_u16_le(uint8_t bytes[2], uint16_t value)
     bytes[1] = (uint8_t)((value >> 8) & 0xffu);
 }
 
-static uint32_t
-read_u32_le(const uint8_t bytes[4])
-{
-    return (uint32_t)bytes[0] |
-        ((uint32_t)bytes[1] << 8) |
-        ((uint32_t)bytes[2] << 16) |
-        ((uint32_t)bytes[3] << 24);
-}
-
-static void
-write_u32_le(uint8_t bytes[4], uint32_t value)
-{
-    bytes[0] = (uint8_t)(value & 0xffu);
-    bytes[1] = (uint8_t)((value >> 8) & 0xffu);
-    bytes[2] = (uint8_t)((value >> 16) & 0xffu);
-    bytes[3] = (uint8_t)((value >> 24) & 0xffu);
-}
-
 void
 vivid_display_close_fds(int* fds, size_t n_fds)
 {
