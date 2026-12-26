@@ -2776,6 +2776,10 @@ function updateInspectorVisibility() {
     for (const entry of section.rows) {
       const visible = groupVisible && isVisible(entry.property);
       entry.row.classList.toggle('is-hidden', !visible);
+      if (visible && entry.conditionalOptions) {
+        for (const {option, item} of entry.conditionalOptions)
+          item.hidden = !isVisible(option);
+      }
       if (visible)
         visibleRowCount++;
     }
@@ -2861,6 +2865,7 @@ function updateProperty(property, rawValue) {
 
 function createPropertyRow(property) {
   const row = document.createElement('div');
+  const entry = {property, row};
   row.className = 'property-row';
   row.dataset.propertyName = property.name;
 
@@ -2868,7 +2873,7 @@ function createPropertyRow(property) {
     row.classList.add('is-text');
     const note = createMarkupElement(property.text, property.name, 'property-text rich-markup', app.selectedProject);
     row.append(note);
-    return row;
+    return entry;
   }
 
   const label = document.createElement('div');
@@ -2909,6 +2914,10 @@ function createPropertyRow(property) {
       const item = document.createElement('option');
       item.value = option.value;
       item.textContent = stripMarkup(option.text, option.value);
+      if (option.condition) {
+        entry.conditionalOptions ??= [];
+        entry.conditionalOptions.push({option, item});
+      }
       control.append(item);
     }
     control.value = `${currentValue}`;
@@ -2935,7 +2944,7 @@ function createPropertyRow(property) {
   }
 
   row.append(label, controlWrap);
-  return row;
+  return entry;
 }
 
 function updateInspectorPanelState() {
@@ -3008,9 +3017,9 @@ function renderInspector() {
       app.propertySections.push(currentSection);
       continue;
     }
-    const row = createPropertyRow(property);
-    currentGroup.append(row);
-    currentSection.rows.push({property, row});
+    const entry = createPropertyRow(property);
+    currentGroup.append(entry.row);
+    currentSection.rows.push(entry);
   }
   updateInspectorVisibility();
   enhanceAllSelects(dom.inspectorProperties);
@@ -3572,24 +3581,34 @@ function enhanceSelect(nativeSelect) {
 
   let isOpen = false;
   let activeIndex = -1;
+  let choices = [];
 
   function syncText() {
     text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
   }
 
+  function choose(option) {
+    if (option) {
+      nativeSelect.value = option.value;
+      nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    close();
+  }
+
   function renderOptions() {
     dropdown.replaceChildren();
-    const selIdx = nativeSelect.selectedIndex;
-    for (const option of nativeSelect.options) {
+    // Filter only the menu. A saved value remains selected while a dependent
+    // property hides its option, and becomes available again when restored.
+    choices = Array.from(nativeSelect.options).filter(option => !option.hidden && !option.disabled);
+    activeIndex = choices.indexOf(nativeSelect.selectedOptions[0]);
+    for (const option of choices) {
       const item = document.createElement('div');
       item.className = 'custom-select-option';
       item.textContent = option.textContent;
-      if (option.index === selIdx) item.classList.add('is-selected');
+      if (option.selected) item.classList.add('is-selected');
       item.addEventListener('mousedown', evt => {
         evt.preventDefault();
-        nativeSelect.value = option.value;
-        nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-        close();
+        choose(option);
       });
       dropdown.append(item);
     }
@@ -3606,7 +3625,6 @@ function enhanceSelect(nativeSelect) {
     isOpen = true;
     wrapper.classList.add('is-open');
     renderOptions();
-    activeIndex = nativeSelect.selectedIndex;
     updateActive();
   }
 
@@ -3627,11 +3645,7 @@ function enhanceSelect(nativeSelect) {
     if (evt.key === 'Escape') { close(); return; }
     if (evt.key === 'Enter' || evt.key === ' ') {
       evt.preventDefault();
-      if (activeIndex >= 0 && activeIndex < dropdown.children.length) {
-        nativeSelect.value = nativeSelect.options[activeIndex].value;
-        nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-      }
-      close();
+      choose(choices[activeIndex]);
       return;
     }
     if (evt.key === 'ArrowDown') {
