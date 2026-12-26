@@ -415,8 +415,6 @@ static gboolean json_object_get_boolean_default(const JsonObject* object,
 static const gchar* json_object_get_string_default(JsonObject* object,
                                                    const gchar* member,
                                                    const gchar* fallback);
-static JsonObject* json_object_get_object_member_or_null(JsonObject* object,
-                                                         const gchar* member);
 static gboolean json_value_to_uint64(JsonNode* node, guint64* out_value);
 
 static VividDisplayClientRole
@@ -449,17 +447,6 @@ producer_effective_render_device(const VividProducerConfig* config)
     return config && config->render_device && *config->render_device
         ? config->render_device
         : "auto";
-}
-
-static gchar*
-json_node_to_compact_string(JsonNode* node)
-{
-    JsonGenerator* generator = json_generator_new();
-    json_generator_set_root(generator, node);
-    json_generator_set_pretty(generator, FALSE);
-    gchar* text = json_generator_to_data(generator, NULL);
-    g_object_unref(generator);
-    return text;
 }
 
 static gboolean
@@ -970,7 +957,7 @@ json_member_to_compact_string(JsonObject* object,
     if (JSON_NODE_HOLDS_VALUE(node) &&
         json_node_get_value_type(node) == G_TYPE_STRING)
         return g_strdup(json_node_get_string(node));
-    return json_node_to_compact_string(node);
+    return json_to_string(node, FALSE);
 }
 
 static gboolean
@@ -981,12 +968,6 @@ json_object_has_member_alias(JsonObject* object,
     return object &&
         ((kebab_member && json_object_has_member(object, kebab_member)) ||
          (camel_member && json_object_has_member(object, camel_member)));
-}
-
-static JsonObject*
-json_node_get_object_or_null(JsonNode* node)
-{
-    return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
 }
 
 static gboolean
@@ -2377,7 +2358,7 @@ build_control_state_json(Producer* producer)
         json_object_set_string_member(object, "resolved-driver-uuid", "");
     }
 
-    return json_node_to_compact_string(root);
+    return json_to_string(root, FALSE);
 }
 
 static void
@@ -5109,7 +5090,7 @@ build_bind_buffers_json(Producer* producer, const Output* output)
     json_builder_end_object(builder);
 
     g_autoptr(JsonNode) root = json_builder_get_root(builder);
-    return json_node_to_compact_string(root);
+    return json_to_string(root, FALSE);
 }
 
 static gboolean
@@ -5214,7 +5195,7 @@ build_set_config_json(Producer* producer, const Output* output)
     json_builder_end_object(builder);
 
     g_autoptr(JsonNode) root = json_builder_get_root(builder);
-    return json_node_to_compact_string(root);
+    return json_to_string(root, FALSE);
 }
 
 static gboolean
@@ -6744,46 +6725,22 @@ json_object_get_double_default(JsonObject* object,
 static JsonObject*
 parse_json_object(const guint8* body, gsize body_len, JsonParser** out_parser)
 {
-    JsonParser* parser = json_parser_new();
+    g_autoptr(JsonParser) parser = json_parser_new();
     GError* error = NULL;
     if (!json_parser_load_from_data(parser, (const gchar*)body, (gssize)body_len, &error)) {
         g_warning("VividProducer: invalid json payload: %s", error->message);
         g_clear_error(&error);
-        g_object_unref(parser);
         return NULL;
     }
 
     JsonNode* root = json_parser_get_root(parser);
-    if (!JSON_NODE_HOLDS_OBJECT(root)) {
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
         g_warning("VividProducer: json payload root is not an object");
-        g_object_unref(parser);
         return NULL;
     }
 
-    *out_parser = parser;
+    *out_parser = g_steal_pointer(&parser);
     return json_node_get_object(root);
-}
-
-static JsonObject*
-json_object_get_object_member_or_null(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return NULL;
-    JsonNode* node = json_object_get_member(object, member);
-    if (!node || !JSON_NODE_HOLDS_OBJECT(node))
-        return NULL;
-    return json_node_get_object(node);
-}
-
-static JsonArray*
-json_object_get_array_member_or_null(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return NULL;
-    JsonNode* node = json_object_get_member(object, member);
-    if (!node || !JSON_NODE_HOLDS_ARRAY(node))
-        return NULL;
-    return json_node_get_array(node);
 }
 
 static VividOutputIndexEntry*
@@ -7478,7 +7435,7 @@ producer_apply_config_to_renderers(Producer* producer)
 static gboolean
 handle_window_state(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
@@ -7490,7 +7447,6 @@ handle_window_state(Client* client, const guint8* body, gsize body_len)
                            FALSE,
                            "window-state schema must be %s",
                            VIVID_DISPLAY_WINDOW_STATE_SCHEMA_V2);
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -7499,7 +7455,6 @@ handle_window_state(Client* client, const guint8* body, gsize body_len)
                            VIVID_DISPLAY_ERR_WINDOW_STATE_INVALID,
                            FALSE,
                            "window-state payload missing displays section");
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -7510,20 +7465,19 @@ handle_window_state(Client* client, const guint8* body, gsize body_len)
     client->cached_window_facts_json = json_object_ref(object);
     client_evaluate_window_policy(client);
 
-    g_object_unref(parser);
     return TRUE;
 }
 
 static gboolean
 handle_media_state(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
 
     JsonNode* root = json_parser_get_root(parser);
-    g_autofree gchar* compact_json = json_node_to_compact_string(root);
+    g_autofree gchar* compact_json = json_to_string(root, FALSE);
     vivid_producer_renderer_set_media_state_json(client->producer->renderer,
                                                   compact_json);
     for (guint i = 0; client->producer->routes && i < client->producer->routes->len; i++) {
@@ -7550,7 +7504,6 @@ handle_media_state(Client* client, const guint8* body, gsize body_len)
               has_thumbnail && thumbnail_path && *thumbnail_path ? thumbnail_path : "(none)",
               body_len);
 
-    g_object_unref(parser);
     return TRUE;
 }
 
@@ -7648,7 +7601,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* payload = parse_json_object(body + VIVID_DISPLAY_CONTROL_HEADER_BYTES,
                                             header.json_length,
                                             &parser);
@@ -7673,7 +7626,6 @@ handle_control(Client* client, const guint8* body, gsize body_len)
                                         VIVID_DISPLAY_CONTROL_STATE_SNAPSHOT,
                                         json,
                                         request_id);
-        g_object_unref(parser);
         return ok;
     }
 
@@ -7696,7 +7648,6 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         g_message("VividProducer: playback user state playing=%s",
                   client->producer->user_playing ? "true" : "false");
         send_control_ack(client, header.opcode, FALSE, request_id);
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -7719,7 +7670,6 @@ handle_control(Client* client, const guint8* body, gsize body_len)
                                : "unsupported or invalid control request");
         vivid_producer_config_free_display_prefs_snapshot(previous_display_prefs);
         g_clear_error(&apply_error);
-        g_object_unref(parser);
         return TRUE;
     }
     g_clear_error(&apply_error);
@@ -7773,14 +7723,13 @@ handle_control(Client* client, const guint8* body, gsize body_len)
             producer_disconnect_display_clients(client->producer, client);
     }
     vivid_producer_config_free_display_prefs_snapshot(previous_display_prefs);
-    g_object_unref(parser);
     return TRUE;
 }
 
 static gboolean
 handle_register_output(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
@@ -7826,7 +7775,6 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
                            VIVID_DISPLAY_ERR_CAPS_REQUIRED,
                            FALSE,
                            "protocol error: send valid dmabufCaps.version=3 before REGISTER_OUTPUT");
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -7939,7 +7887,6 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
                                    "%s",
                                    message);
                 g_clear_error(&error);
-                g_object_unref(parser);
                 return TRUE;
             }
         } else {
@@ -7972,11 +7919,9 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
 
     send_output_accepted(client, output);
     if (!output->active) {
-        g_object_unref(parser);
         return TRUE;
     }
     if (output->n_buffers > 0 && !send_bind_with_config(client, output)) {
-        g_object_unref(parser);
         return FALSE;
     }
 
@@ -7984,7 +7929,6 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
 
     client_evaluate_window_policy(client);
 
-    g_object_unref(parser);
     return TRUE;
 }
 
@@ -8105,7 +8049,7 @@ output_update_from_json(Output* output, JsonObject* object)
 static gboolean
 handle_update_output(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object) {
         send_display_error(client,
@@ -8133,7 +8077,6 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
                            "UPDATE_OUTPUT target not found output=%u consumer-output=%u",
                            output_id,
                            consumer_output_id);
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -8175,7 +8118,6 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
 
     client_evaluate_window_policy(client);
 
-    g_object_unref(parser);
     return TRUE;
 }
 
@@ -8295,7 +8237,7 @@ handle_pointer_event(Client* client, guint16 opcode, const guint8* body, gsize b
 static gboolean
 handle_hello(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return client_protocol_error(client,
@@ -8305,7 +8247,6 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
     const gchar* protocol =
         json_object_get_string_default(object, VIVID_JSON_HELLO_PROTOCOL, NULL);
     if (g_strcmp0(protocol, VIVID_DISPLAY_PROTOCOL_NAME) != 0) {
-        g_object_unref(parser);
         return client_protocol_error(client,
                                      VIVID_DISPLAY_ERR_PROTO_NAME_MISMATCH,
                                      "HELLO protocol mismatch got='%s' expected='%s'",
@@ -8317,7 +8258,6 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
     if (!json_value_to_uint64(json_object_get_member(object, VIVID_JSON_HELLO_VERSION), &version) ||
         version < VIVID_DISPLAY_PROTOCOL_MIN_SUPPORTED ||
         version > VIVID_DISPLAY_PROTOCOL_VERSION) {
-        g_object_unref(parser);
         send_display_error(client,
                            VIVID_DISPLAY_ERR_VERSION_UNSUPPORTED,
                            TRUE,
@@ -8333,7 +8273,6 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
         json_object_get_string_default(object, VIVID_JSON_HELLO_ROLE, NULL);
     client->role = client_role_from_text(role_text);
     if (client->role == 0) {
-        g_object_unref(parser);
         return client_protocol_error(client,
                                      VIVID_DISPLAY_ERR_HELLO_REQUIRED,
                                      "HELLO role is missing or unsupported: %s",
@@ -8352,14 +8291,13 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
               protocol,
               version,
               client->negotiated_version);
-    g_object_unref(parser);
     return send_welcome(client, client->negotiated_version);
 }
 
 static gboolean
 handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
@@ -8377,7 +8315,6 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
                            parse_error ? parse_error->message
                                        : "invalid consumer DMA-BUF caps");
         g_clear_error(&parse_error);
-        g_object_unref(parser);
         return TRUE;
     }
     const ConsumerDmaBufCaps* caps = &client->dmabuf_caps;
@@ -8414,7 +8351,6 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
             break;
     }
 
-    g_object_unref(parser);
     return TRUE;
 }
 
@@ -8431,7 +8367,7 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
@@ -8464,7 +8400,6 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
                   output_id,
                   generation,
                   message && *message ? message : "(none)");
-        g_object_unref(parser);
         send_display_error(client,
                            VIVID_DISPLAY_ERR_BIND_FAILED_INVALID,
                            FALSE,
@@ -8504,7 +8439,6 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
                   reason,
                   saw_matching_output ? "true" : "false",
                   message && *message ? message : "(none)");
-        g_object_unref(parser);
         return TRUE;
     }
 
@@ -8597,14 +8531,13 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
         }
     }
 
-    g_object_unref(parser);
     return TRUE;
 }
 
 static gboolean
 handle_unbind_done(Client* client, const guint8* body, gsize body_len)
 {
-    JsonParser* parser = NULL;
+    g_autoptr(JsonParser) parser = NULL;
     JsonObject* object = parse_json_object(body, body_len, &parser);
     if (!object)
         return TRUE;
@@ -8642,7 +8575,6 @@ handle_unbind_done(Client* client, const guint8* body, gsize body_len)
                   vivid_unbind_ack_tracker_count(&client->unbind_acks));
     }
 
-    g_object_unref(parser);
     return TRUE;
 }
 

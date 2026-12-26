@@ -174,8 +174,6 @@ replace_saved_projects(VividDisplayPrefs* prefs, JsonObject* source)
     g_list_free(project_paths);
 }
 
-static gchar* json_node_to_compact_string(JsonNode* node);
-
 static gchar*
 json_object_member_to_compact_string(JsonObject*  object,
                                      const gchar* kebab_member,
@@ -192,10 +190,7 @@ json_object_member_to_compact_string(JsonObject*  object,
     if (!node)
         return g_strdup("{}");
 
-    JsonNode* copied = json_node_copy(node);
-    gchar*    text = json_node_to_compact_string(copied);
-    json_node_unref(copied);
-    return text;
+    return json_to_string(node, FALSE);
 }
 
 static void
@@ -1001,17 +996,6 @@ load_application_rules_member(JsonObject* object,
     }
 }
 
-static gchar*
-json_node_to_compact_string(JsonNode* node)
-{
-    JsonGenerator* generator = json_generator_new();
-    json_generator_set_root(generator, node);
-    json_generator_set_pretty(generator, FALSE);
-    gchar* text = json_generator_to_data(generator, NULL);
-    g_object_unref(generator);
-    return text;
-}
-
 void
 vivid_producer_config_init(VividProducerConfig* config, const gchar* config_path)
 {
@@ -1448,7 +1432,7 @@ vivid_producer_config_to_json(const VividProducerConfig* config)
     json_builder_end_object(builder);
 
     JsonNode* root = json_builder_get_root(builder);
-    gchar* text = json_node_to_compact_string(root);
+    gchar* text = json_to_string(root, FALSE);
     json_node_unref(root);
     g_object_unref(builder);
     return text;
