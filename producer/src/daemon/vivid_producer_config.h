@@ -139,7 +139,7 @@ const gchar* vivid_display_prefs_project_path(const VividDisplayPrefs* prefs);
 gint vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs);
 gchar* vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs);
 
-gchar* vivid_producer_config_to_json(const VividProducerConfig* config);
+JsonNode* vivid_producer_config_snapshot(const VividProducerConfig* config);
 VividApplicationPlaybackRule* vivid_application_playback_rule_new(
     const gchar*                  name,
     VividApplicationRuleCondition condition,

@@ -838,23 +838,8 @@ build_outputs_json_array(Producer* producer)
 static gchar*
 build_control_state_json(Producer* producer)
 {
-    g_autofree gchar* config_json =
-        vivid_producer_config_to_json(&producer->config);
-    g_autoptr(JsonParser) parser = json_parser_new();
-    GError* error = NULL;
-    if (!json_parser_load_from_data(parser, config_json, -1, &error)) {
-        g_warning("VividProducer: failed to extend control state JSON: %s",
-                  error ? error->message : "unknown parse error");
-        g_clear_error(&error);
-        return g_strdup(config_json);
-    }
-
-    JsonNode* root = json_parser_get_root(parser);
-    JsonObject* object = root && JSON_NODE_HOLDS_OBJECT(root)
-        ? json_node_get_object(root)
-        : NULL;
-    if (!object)
-        return g_strdup(config_json);
+    g_autoptr(JsonNode) root = vivid_producer_config_snapshot(&producer->config);
+    JsonObject* object = json_node_get_object(root);
 
     /*
      * Config is the user's requested render-device value. The resolved fields
@@ -4351,11 +4336,13 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     const guint64 request_id = control_request_id_from_payload(payload);
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_GET_STATE) {
+        /* JSON-GLib only stores signed integers. Keep the full unsigned
+         * request ID on the wire when extending the snapshot object. */
         g_autofree gchar* state = build_control_state_json(client->producer);
         g_autofree gchar* json =
             g_strdup_printf("{\"requestId\":%" G_GUINT64_FORMAT ",%s",
                             request_id,
-                            state && state[0] == '{' ? state + 1 : state ? state : "");
+                            state + 1);
         return send_control_json(client, VIVID_DISPLAY_CONTROL_STATE_SNAPSHOT, json);
     }
 

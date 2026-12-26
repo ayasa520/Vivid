@@ -450,23 +450,10 @@ display_prefs_to_json_object(const VividDisplayPrefs* prefs)
     if (prefs->alias && *prefs->alias)
         json_object_set_string_member(entry, "alias", prefs->alias);
 
-    if (prefs->saved_projects && json_object_get_size(prefs->saved_projects) > 0) {
-        JsonObject* saved_projects = json_object_new();
-        GList*      project_paths = json_object_get_members(prefs->saved_projects);
-        for (GList* iter = project_paths; iter; iter = iter->next) {
-            const gchar* project_path = iter->data;
-            JsonNode*    node =
-                json_object_get_member(prefs->saved_projects, project_path);
-            if (!project_path || !*project_path || !node)
-                continue;
-
-            json_object_set_member(saved_projects,
-                                   project_path,
-                                   json_node_copy(node));
-        }
-        g_list_free(project_paths);
-        json_object_set_object_member(entry, "saved-projects", saved_projects);
-    }
+    /* Saved projects are normalized on input and replaced as a whole.
+     * Snapshots can retain that object until serialization is complete. */
+    if (prefs->saved_projects && json_object_get_size(prefs->saved_projects) > 0)
+        json_object_set_object_member(entry, "saved-projects", json_object_ref(prefs->saved_projects));
 
     vivid_auto_policy_save(entry, &prefs->auto_policy);
     return entry;
@@ -1307,19 +1294,15 @@ vivid_producer_config_apply_control(VividProducerConfig* config,
     }
 }
 
-gchar*
-vivid_producer_config_to_json(const VividProducerConfig* config)
+JsonNode*
+vivid_producer_config_snapshot(const VividProducerConfig* config)
 {
-    JsonBuilder* builder = json_builder_new();
+    g_autoptr(JsonBuilder) builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "configPath");
     json_builder_add_string_value(builder, config->config_path);
     builder_add_config_global(builder, config);
     json_builder_end_object(builder);
 
-    JsonNode* root = json_builder_get_root(builder);
-    gchar* text = json_to_string(root, FALSE);
-    json_node_unref(root);
-    g_object_unref(builder);
-    return text;
+    return json_builder_get_root(builder);
 }

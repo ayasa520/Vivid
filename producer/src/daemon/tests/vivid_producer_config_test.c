@@ -14,7 +14,8 @@ test_display_policy_round_trip(void)
     g_assert_true(vivid_producer_config_apply_control(
         &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
 
-    g_autofree gchar* saved = vivid_producer_config_to_json(&config);
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
+    g_autofree gchar* saved = json_to_string(snapshot, FALSE);
     g_autoptr(JsonNode) root = json_from_string(saved, NULL);
     JsonObject* global = json_object_get_object_member(json_node_get_object(root), "global");
     JsonObject* projects = json_object_get_object_member(global, "per-output-projects");
@@ -56,7 +57,17 @@ test_display_project(void)
     g_assert_cmpstr(properties, ==, "{\"speed\":4}");
     g_assert_null(vivid_display_prefs_user_properties_json(second));
     g_assert_cmpint(vivid_display_prefs_content_fit(second), ==, VIVID_DISPLAY_PREFS_UNSET);
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
     vivid_producer_config_clear(&config);
+
+    JsonObject* global = json_object_get_object_member(json_node_get_object(snapshot), "global");
+    JsonObject* projects = json_object_get_object_member(global, "per-output-projects");
+    JsonObject* display = json_object_get_object_member(projects, "DP-1");
+    JsonObject* saved = json_object_get_object_member(display, "saved-projects");
+    g_assert_cmpuint(json_object_get_size(saved), ==, 2);
+    JsonObject* other = json_object_get_object_member(saved, "two");
+    JsonObject* values = json_object_get_object_member(other, "user-properties");
+    g_assert_cmpint(json_object_get_int_member(values, "speed"), ==, 5);
 }
 
 static void
