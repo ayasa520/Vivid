@@ -3049,7 +3049,8 @@ class DisplayConnection {
         if (!this._output || this._writePending || this._writeQueue.length === 0)
             return;
 
-        const item = this._writeQueue[0];
+        // Leave only unsent frames in the queue for pointer coalescing.
+        const item = this._writeQueue.shift();
         this._writePending = true;
         const writeStartUsec = GLib.get_monotonic_time();
         this._output.write_all_async(item.bytes, GLib.PRIORITY_DEFAULT, this._cancellable, (stream, result) => {
@@ -3058,7 +3059,6 @@ class DisplayConnection {
 
             try {
                 stream.write_all_finish(result);
-                this._writeQueue.shift();
             } catch (error) {
                 log(`socket write failed: ${error}`);
                 this._closeConnection(true);

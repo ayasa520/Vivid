@@ -380,19 +380,9 @@ export class DisplayHelperService {
             return false;
 
         const bytes = encoder.encode(`${JSON.stringify(message)}\n`);
-        if (queueKey) {
-            for (let i = this._writeQueue.length - 1; i >= 0; i--) {
-                if (this._writeQueue[i]?.queueKey !== queueKey)
-                    continue;
-                this._writeQueue[i] = {
-                    bytes,
-                    queueKey,
-                    queuedAtUsec: GLib.get_monotonic_time(),
-                };
-                this._flushWriteQueue();
-                return true;
-            }
-        }
+        // Never move a motion event ahead of an intervening button or wheel event.
+        if (queueKey && this._writeQueue.at(-1)?.queueKey === queueKey)
+            this._writeQueue.pop();
 
         this._writeQueue.push({
             bytes,
@@ -407,7 +397,8 @@ export class DisplayHelperService {
         if (!this._stdin || this._writePending || this._writeQueue.length === 0)
             return;
 
-        const item = this._writeQueue[0];
+        // An asynchronous write owns its bytes. Only unsent items can be replaced.
+        const item = this._writeQueue.shift();
         const writeStartUsec = GLib.get_monotonic_time();
         this._writePending = true;
         this._stdin.write_all_async(
@@ -420,7 +411,6 @@ export class DisplayHelperService {
 
                 try {
                     stream.write_all_finish(result);
-                    this._writeQueue.shift();
                 } catch (error) {
                     if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
                         logger.warn(`display helper stdin write failed: ${error}`);
