@@ -8064,27 +8064,13 @@ main(int argc, char** argv)
         return 1;
     }
 
-    Producer producer = {
-        .lock_fd = -1,
-        .listen_fd = -1,
-        .render_fd = -1,
-        .fps = DEFAULT_FPS,
-        .next_output_id = 1,
-        .user_playing = TRUE,
-    };
-    producer.socket_path = default_socket_path();
-    producer.clients = g_ptr_array_new();
-    producer.release_gate_contexts =
-        g_ptr_array_new_with_free_func(render_route_release_gate_context_free);
-    producer.routes = g_ptr_array_new_with_free_func((GDestroyNotify)render_route_free);
-    vivid_route_table_init(&producer.route_table);
-    g_mutex_init(&producer.release_lock);
-    gchar* config_path = NULL;
-    gchar* renderer_registry_root = NULL;
+    g_autofree gchar* socket_path = NULL;
+    g_autofree gchar* config_path = NULL;
+    g_autofree gchar* renderer_registry_root = NULL;
     gint cli_fps = 0;
 
     GOptionEntry entries[] = {
-        {"socket", 0, 0, G_OPTION_ARG_FILENAME, &producer.socket_path,
+        {"socket", 0, 0, G_OPTION_ARG_FILENAME, &socket_path,
          "Unix socket path", "PATH"},
         {"config", 0, 0, G_OPTION_ARG_FILENAME, &config_path,
          "Producer JSON config path", "PATH"},
@@ -8093,30 +8079,48 @@ main(int argc, char** argv)
         {"renderer-registry", 0, 0, G_OPTION_ARG_FILENAME,
          &renderer_registry_root,
          "Renderer manifest root", "PATH"},
-        {NULL},
+        {0},
     };
 
-    GError* error = NULL;
-    GOptionContext* context = g_option_context_new("- Vivid display producer");
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GOptionContext) context = g_option_context_new("- Vivid display producer");
     g_option_context_add_main_entries(context, entries, NULL);
     if (!g_option_context_parse(context, &argc, &argv, &error)) {
         g_printerr("VividProducer: %s\n", error->message);
-        g_clear_error(&error);
-        g_option_context_free(context);
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        g_ptr_array_unref(producer.clients);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_mutex_clear(&producer.release_lock);
-        g_free(producer.socket_path);
-        g_free(renderer_registry_root);
         return 1;
     }
-    g_option_context_free(context);
+    if (!renderer_registry_root || !*renderer_registry_root) {
+        g_printerr("VividProducer: --renderer-registry is required\n");
+        return 1;
+    }
 
-    producer.fps = DEFAULT_FPS;
+    VividRendererRegistry* registry = vivid_renderer_registry_load(renderer_registry_root, &error);
+    if (!registry) {
+        g_printerr("VividProducer: renderer registry load failed: %s\n", error->message);
+        return 1;
+    }
+
+    if (!socket_path)
+        socket_path = default_socket_path();
+    Producer producer = {
+        .socket_path = socket_path,
+        .renderer_registry = registry,
+        .lock_fd = -1,
+        .listen_fd = -1,
+        .render_fd = -1,
+        .fps = DEFAULT_FPS,
+        .next_output_id = 1,
+        .user_playing = TRUE,
+    };
+
+    producer.clients = g_ptr_array_new();
+    producer.release_gate_contexts =
+        g_ptr_array_new_with_free_func(render_route_release_gate_context_free);
+    producer.routes = g_ptr_array_new_with_free_func((GDestroyNotify)render_route_free);
+    vivid_route_table_init(&producer.route_table);
+    g_mutex_init(&producer.release_lock);
+
     vivid_producer_config_init(&producer.config, config_path);
-    g_free(config_path);
     vivid_producer_config_load(&producer.config);
     vivid_producer_config_save(&producer.config);
     if (cli_fps > 0)
@@ -8125,36 +8129,6 @@ main(int argc, char** argv)
         producer_sync_frame_rate_from_config(&producer, "config");
     g_message("VividProducer: config path %s", producer.config.config_path);
 
-    if (!renderer_registry_root || !*renderer_registry_root) {
-        g_printerr("VividProducer: --renderer-registry is required\n");
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        g_ptr_array_unref(producer.clients);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_mutex_clear(&producer.release_lock);
-        vivid_producer_config_clear(&producer.config);
-        g_free(producer.socket_path);
-        g_free(renderer_registry_root);
-        return 1;
-    }
-    producer.renderer_registry = vivid_renderer_registry_load(
-        renderer_registry_root,
-        &error);
-    if (!producer.renderer_registry) {
-        g_printerr("VividProducer: renderer registry load failed: %s\n",
-                   error->message);
-        g_clear_error(&error);
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        g_ptr_array_unref(producer.clients);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_mutex_clear(&producer.release_lock);
-        vivid_producer_config_clear(&producer.config);
-        g_free(producer.socket_path);
-        g_free(renderer_registry_root);
-        return 1;
-    }
-    g_free(renderer_registry_root);
     producer.renderer = vivid_producer_renderer_new(producer.renderer_registry,
                                                     "root");
     const VividGpuDeviceList* devices = vivid_producer_renderer_gpu_devices(producer.renderer);
@@ -8172,56 +8146,14 @@ main(int argc, char** argv)
 
     producer.loop = g_main_loop_new(NULL, FALSE);
 
-    if (!producer_open_dmabuf_allocator(&producer)) {
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        vivid_producer_renderer_free(producer.renderer);
-        vivid_renderer_registry_free(producer.renderer_registry);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_main_loop_unref(producer.loop);
-        g_ptr_array_unref(producer.clients);
-        g_mutex_clear(&producer.release_lock);
-        vivid_producer_config_clear(&producer.config);
-        g_free(producer.socket_path);
-        return 1;
+    const gboolean started = producer_open_dmabuf_allocator(&producer) &&
+        producer_release_coordinator_start(&producer) &&
+        producer_start(&producer);
+    if (started) {
+        g_unix_signal_add(SIGINT, quit_on_signal, &producer);
+        g_unix_signal_add(SIGTERM, quit_on_signal, &producer);
+        g_main_loop_run(producer.loop);
     }
-
-    if (!producer_release_coordinator_start(&producer)) {
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        producer_close_dmabuf_allocator(&producer);
-        vivid_producer_renderer_free(producer.renderer);
-        vivid_renderer_registry_free(producer.renderer_registry);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_main_loop_unref(producer.loop);
-        g_ptr_array_unref(producer.clients);
-        g_mutex_clear(&producer.release_lock);
-        vivid_producer_config_clear(&producer.config);
-        g_free(producer.socket_path);
-        return 1;
-    }
-
-    if (!producer_start(&producer)) {
-        producer_stop(&producer);
-        vivid_route_table_clear(&producer.route_table);
-        g_ptr_array_unref(producer.routes);
-        producer_release_coordinator_stop(&producer);
-        producer_close_dmabuf_allocator(&producer);
-        vivid_producer_renderer_free(producer.renderer);
-        vivid_renderer_registry_free(producer.renderer_registry);
-        g_ptr_array_unref(producer.release_gate_contexts);
-        g_main_loop_unref(producer.loop);
-        g_ptr_array_unref(producer.clients);
-        g_mutex_clear(&producer.release_lock);
-        vivid_producer_config_clear(&producer.config);
-        g_free(producer.socket_path);
-        return 1;
-    }
-
-    g_unix_signal_add(SIGINT, quit_on_signal, &producer);
-    g_unix_signal_add(SIGTERM, quit_on_signal, &producer);
-
-    g_main_loop_run(producer.loop);
 
     producer_stop(&producer);
     vivid_route_table_clear(&producer.route_table);
@@ -8235,6 +8167,5 @@ main(int argc, char** argv)
     g_clear_pointer(&producer.clients, g_ptr_array_unref);
     g_mutex_clear(&producer.release_lock);
     vivid_producer_config_clear(&producer.config);
-    g_free(producer.socket_path);
-    return 0;
+    return started ? 0 : 1;
 }
