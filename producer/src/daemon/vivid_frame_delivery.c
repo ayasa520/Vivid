@@ -180,15 +180,16 @@ vivid_frame_queue_new(gint render_fd)
 }
 
 void
-vivid_frame_queue_free(VividFrameQueue* queue)
+vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending)
 {
     if (!queue)
         return;
 
-    /* Called on the producer loop after disconnecting all clients. The FIFO
-     * marker follows every submitted delivery, so the borrowed DRM descriptor
-     * can close as soon as the reaper joins. */
-    g_atomic_int_set(&queue->stopping, TRUE);
+    /* Device switches drain previously submitted fences on their original
+     * DRM descriptor. Only shutdown can abandon waits on disconnected clients.
+     * The FIFO marker keeps the descriptor valid through the final release. */
+    if (cancel_pending)
+        g_atomic_int_set(&queue->stopping, TRUE);
     g_async_queue_push(queue->pending, &shutdown_marker);
     g_thread_join(queue->thread);
     g_async_queue_unref(queue->pending);

@@ -7,7 +7,7 @@ typedef struct _VividFrameQueue VividFrameQueue;
 typedef struct _VividFrameDelivery VividFrameDelivery;
 
 VividFrameQueue* vivid_frame_queue_new(gint render_fd);
-void vivid_frame_queue_free(VividFrameQueue* queue);
+void vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending);
 
 /* Return an unpublished frame directly to the worker's ordered timeline. */
 void vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame* frame);

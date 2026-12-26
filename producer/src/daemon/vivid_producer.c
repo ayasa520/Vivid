@@ -1497,9 +1497,31 @@ send_output_accepted(Client* client, const Output* output)
     return send_json_frame(client, VIVID_DISPLAY_EVT_OUTPUT_ACCEPTED, json);
 }
 
+static void
+producer_close_frame_queue(Producer* producer, gboolean cancel_pending)
+{
+    vivid_frame_queue_free(producer->frame_queue, cancel_pending);
+    producer->frame_queue = NULL;
+
+    if (producer->gbm_device) {
+        gbm_device_destroy(producer->gbm_device);
+        producer->gbm_device = NULL;
+    }
+
+    if (producer->render_fd >= 0) {
+        close(producer->render_fd);
+        producer->render_fd = -1;
+    }
+
+    g_clear_pointer(&producer->render_node_path, g_free);
+}
+
 static gboolean
 producer_try_frame_queue(Producer* producer, const gchar* path)
 {
+    if (g_strcmp0(producer->render_node_path, path) == 0)
+        return TRUE;
+
     const gint fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         g_debug("VividProducer: cannot open DRM render node %s: %s",
@@ -1507,12 +1529,15 @@ producer_try_frame_queue(Producer* producer, const gchar* path)
         return FALSE;
     }
 
-    producer->frame_queue = vivid_frame_queue_new(fd);
-    if (!producer->frame_queue) {
+    VividFrameQueue* queue = vivid_frame_queue_new(fd);
+    if (!queue) {
         close(fd);
         return FALSE;
     }
 
+    if (producer->frame_queue)
+        producer_close_frame_queue(producer, FALSE);
+    producer->frame_queue = queue;
     producer->render_fd = fd;
     producer->render_node_path = g_strdup(path);
     g_message("VividProducer: using DRM render node %s for frame synchronization", path);
@@ -1538,6 +1563,8 @@ producer_open_frame_queue(Producer* producer)
         ? gpu.render_node : NULL;
     if (preferred && *preferred && producer_try_frame_queue(producer, preferred))
         return TRUE;
+    if (producer->frame_queue)
+        return TRUE;
 
     g_autoptr(GDir) directory = g_dir_open("/dev/dri", 0, NULL);
     const gchar* entry;
@@ -1552,24 +1579,6 @@ producer_open_frame_queue(Producer* producer)
     g_warning("VividProducer: no DRM render node supporting sync objects under /dev/dri. "
               "Set VIVID_DRM_RENDER_NODE if the device is exposed elsewhere.");
     return FALSE;
-}
-
-static void
-producer_close_frame_queue(Producer* producer)
-{
-    vivid_frame_queue_free(producer->frame_queue);
-
-    if (producer->gbm_device) {
-        gbm_device_destroy(producer->gbm_device);
-        producer->gbm_device = NULL;
-    }
-
-    if (producer->render_fd >= 0) {
-        close(producer->render_fd);
-        producer->render_fd = -1;
-    }
-
-    g_clear_pointer(&producer->render_node_path, g_free);
 }
 
 static struct gbm_bo*
@@ -4318,6 +4327,11 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     const gboolean resume = header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE &&
         producer_reapply_window_policy(client->producer, payload);
     producer_apply_config_to_renderers(client->producer);
+    /* The diagnostic GBM allocator borrows its original descriptor. Normal
+     * wallpaper buffers belong to the workers, so the release queue can
+     * follow the selected GPU without keeping the previous one open. */
+    if (changes.render_device_changed && !client->producer->gbm_device)
+        producer_open_frame_queue(client->producer);
     producer_sync_frame_rate_from_config(client->producer, "control");
     producer_apply_playback_policy(client->producer);
 
@@ -5661,7 +5675,7 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
-    producer_close_frame_queue(&producer);
+    producer_close_frame_queue(&producer, TRUE);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);
     vivid_producer_renderer_free(producer.renderer);
     vivid_renderer_registry_free(producer.renderer_registry);
