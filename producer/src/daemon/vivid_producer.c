@@ -72,10 +72,8 @@ typedef struct
 typedef struct
 {
     Client* client;
-    guint16 request_opcode;
     guint64 request_id;
-    gboolean config_saved;
-} PendingControlAck;
+} PendingSetState;
 
 typedef enum
 {
@@ -138,7 +136,7 @@ struct _Producer
     gboolean policy_stopped;
     guint64 media_state_received;
     guint32 renderer_rebind_barrier_output_id;
-    GQueue pending_control_acks;
+    PendingSetState pending_set_state;
     gboolean shutdown_requested;
     gint64 shutdown_started_usec;
 };
@@ -168,7 +166,7 @@ static void route_renderer_progress(VividProducerRenderer* renderer,
                                     gpointer user_data);
 static void route_schedule_orphan_reap(RenderRoute* route);
 static void producer_sync_route_frame_sources(Producer* producer);
-static void producer_evaluate_pending_control_acks(Producer* producer);
+static void producer_evaluate_pending_set_state(Producer* producer);
 static void producer_maybe_finish_shutdown(Producer* producer);
 static Output* producer_primary_output(Producer* producer);
 static Output* producer_output_for_display_key(Producer* producer, const gchar* display_key);
@@ -1308,21 +1306,18 @@ producer_renderer_startup_state(Producer* producer, gchar** out_error)
 }
 
 static void
-producer_cancel_pending_control_acks(Producer* producer, const gchar* message)
+producer_supersede_pending_set_state(Producer* producer)
 {
-    while (producer && !g_queue_is_empty(&producer->pending_control_acks)) {
-        PendingControlAck* pending =
-            g_queue_pop_head(&producer->pending_control_acks);
-        if (pending->client && pending->client->fd >= 0) {
-            send_control_error(pending->client,
-                               pending->request_opcode,
-                               VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED,
-                               pending->request_id,
-                               message ? message
-                                       : "renderer startup was superseded by a newer control request");
-        }
-        g_free(pending);
-    }
+    const PendingSetState pending = producer->pending_set_state;
+    if (!pending.client)
+        return;
+
+    producer->pending_set_state.client = NULL;
+    send_control_error(pending.client,
+                       VIVID_DISPLAY_CONTROL_SET_STATE,
+                       VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED,
+                       pending.request_id,
+                       "renderer startup was superseded by a newer SET_STATE request");
 }
 
 static void
@@ -1339,9 +1334,10 @@ producer_clear_renderer_startup_errors(Producer* producer)
 }
 
 static void
-producer_evaluate_pending_control_acks(Producer* producer)
+producer_evaluate_pending_set_state(Producer* producer)
 {
-    if (!producer || g_queue_is_empty(&producer->pending_control_acks))
+    const PendingSetState pending = producer->pending_set_state;
+    if (!pending.client)
         return;
 
     g_autofree gchar* startup_error = NULL;
@@ -1350,50 +1346,25 @@ producer_evaluate_pending_control_acks(Producer* producer)
     if (state == PRODUCER_RENDERER_STARTUP_PENDING)
         return;
 
-    while (!g_queue_is_empty(&producer->pending_control_acks)) {
-        PendingControlAck* pending =
-            g_queue_pop_head(&producer->pending_control_acks);
-        Client* client = pending->client;
-        if (client && client->fd >= 0) {
-            if (state == PRODUCER_RENDERER_STARTUP_FAILED) {
-                g_warning("VividProducer: control request=%" G_GUINT64_FORMAT
-                          " renderer startup failed: %s",
-                          pending->request_id,
-                          startup_error ? startup_error : "unknown renderer startup error");
-                send_control_error(client,
-                                   pending->request_opcode,
-                                   VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED,
-                                   pending->request_id,
-                                   startup_error
-                                       ? startup_error
-                                       : "renderer worker failed before its first frame");
-            } else {
-                g_message("VividProducer: control request=%" G_GUINT64_FORMAT
-                          " completed after all required renderer workers became ACTIVE",
-                          pending->request_id);
-                send_control_ack(client,
-                                 pending->request_opcode,
-                                 pending->config_saved,
-                                 pending->request_id);
-            }
-        }
-        g_free(pending);
+    producer->pending_set_state.client = NULL;
+    if (state == PRODUCER_RENDERER_STARTUP_FAILED) {
+        g_warning("VividProducer: control request=%" G_GUINT64_FORMAT
+                  " renderer startup failed: %s",
+                  pending.request_id,
+                  startup_error ? startup_error : "unknown renderer startup error");
+        send_control_error(pending.client,
+                           VIVID_DISPLAY_CONTROL_SET_STATE,
+                           VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED,
+                           pending.request_id,
+                           startup_error ? startup_error
+                                         : "renderer worker failed before its first frame");
+        return;
     }
-}
 
-static void
-producer_queue_renderer_control_ack(Client* client,
-                                    guint16 request_opcode,
-                                    guint64 request_id,
-                                    gboolean config_saved)
-{
-    PendingControlAck* pending = g_new0(PendingControlAck, 1);
-    pending->client = client;
-    pending->request_opcode = request_opcode;
-    pending->request_id = request_id;
-    pending->config_saved = config_saved;
-    g_queue_push_tail(&client->producer->pending_control_acks, pending);
-    producer_evaluate_pending_control_acks(client->producer);
+    g_message("VividProducer: control request=%" G_GUINT64_FORMAT
+              " completed after all required renderer workers became ACTIVE",
+              pending.request_id);
+    send_control_ack(pending.client, VIVID_DISPLAY_CONTROL_SET_STATE, TRUE, pending.request_id);
 }
 
 static gboolean G_GNUC_PRINTF(4, 5)
@@ -3802,7 +3773,7 @@ route_renderer_progress(VividProducerRenderer* renderer, gpointer user_data)
     if (route->frame_source_id != 0 && !route->frame_source_is_worker_event)
         route_stop_frame_source(route);
     route_schedule_worker_progress(route);
-    producer_evaluate_pending_control_acks(route->producer);
+    producer_evaluate_pending_set_state(route->producer);
     producer_maybe_finish_shutdown(route->producer);
 }
 
@@ -4312,9 +4283,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     }
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE) {
-        producer_cancel_pending_control_acks(
-            client->producer,
-            "renderer startup was superseded by a newer SET_STATE request");
+        producer_supersede_pending_set_state(client->producer);
         producer_clear_renderer_startup_errors(client->producer);
     }
 
@@ -4347,10 +4316,8 @@ handle_control(Client* client, const guint8* body, gsize body_len)
          * every required route has accepted a first frame and entered ACTIVE.
          * Startup failures are reported through the same pending transaction.
          */
-        producer_queue_renderer_control_ack(client,
-                                            header.opcode,
-                                            request_id,
-                                            TRUE);
+        client->producer->pending_set_state = (PendingSetState) { client, request_id };
+        producer_evaluate_pending_set_state(client->producer);
     } else {
         send_control_ack(client, header.opcode, TRUE, request_id);
     }
@@ -5335,16 +5302,8 @@ client_free(Client* client)
 
     Producer* producer = client->producer;
     if (producer) {
-        GList* link = producer->pending_control_acks.head;
-        while (link) {
-            GList* next = link->next;
-            PendingControlAck* pending = link->data;
-            if (pending && pending->client == client) {
-                g_queue_delete_link(&producer->pending_control_acks, link);
-                g_free(pending);
-            }
-            link = next;
-        }
+        if (producer->pending_set_state.client == client)
+            producer->pending_set_state.client = NULL;
         for (guint i = 0; i < producer->clients->len; i++) {
             if (g_ptr_array_index(producer->clients, i) == client) {
                 g_ptr_array_remove_index_fast(producer->clients, i);
