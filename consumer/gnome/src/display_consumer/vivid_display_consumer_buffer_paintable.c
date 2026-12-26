@@ -1128,11 +1128,6 @@ vivid_display_consumer_buffer_paintable_finalize(GObject* object)
 
     clear_state(self, FALSE);
     g_clear_pointer(&self->generations, g_ptr_array_unref);
-    if (self->vk_relay_ready) {
-        ww_vk_blitter_shutdown(&self->vk_blitter);
-        ww_vk_destroy_owned(&self->vk_owned);
-        self->vk_relay_ready = FALSE;
-    }
 
     G_OBJECT_CLASS(vivid_display_consumer_buffer_paintable_parent_class)->finalize(object);
 }
@@ -1398,6 +1393,14 @@ clear_state(VividDisplayConsumerBufferPaintable* self,
                                                  g_ptr_array_index(self->generations, i));
         }
         g_ptr_array_set_size(self->generations, 0);
+    }
+    /* Unlike UNBIND, a full clear ends presentation. Drop the device after
+     * its imports so a disconnected monitor does not hold GPU resources
+     * until the next GJS collection. A later bind can select a new GPU. */
+    if (self->vk_relay_ready) {
+        ww_vk_blitter_shutdown(&self->vk_blitter);
+        ww_vk_destroy_owned(&self->vk_owned);
+        self->vk_relay_ready = FALSE;
     }
     self->current_generation = 0;
     self->current_buffer_index = 0;
