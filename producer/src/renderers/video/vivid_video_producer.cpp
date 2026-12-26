@@ -1462,11 +1462,12 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
     }
 
     if (decoder.transfer == video::Transfer::VaBgra) {
-        auto imported = self->vulkan.import_video_frame(self->format, buffer);
-        if (!imported.has_value()) {
+        const auto* imported = self->vulkan.submit_va_frame(
+            self->format, buffer, self->fill_mode, acquire_fd);
+        if (!imported) {
             if (!self->logged_unexpected_caps) {
                 gchar* caps_text = gst_caps_to_string(caps);
-                g_warning("VividVideoProducer: VA surface export/import failed caps=%s "
+                g_warning("VividVideoProducer: VA surface upload failed caps=%s "
                           "memories=%u; expected RGBA/BGRA VAMemory or DMA-BUF",
                           caps_text ? caps_text : "(none)",
                           gst_buffer_n_memory(buffer));
@@ -1476,16 +1477,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
             return false;
         }
 
-        const auto width = imported->width;
-        const auto height = imported->height;
-        const bool linear = imported->supports_linear_filter();
-        if (!self->vulkan.submit_imported_image(std::move(*imported), self->fill_mode, acquire_fd)) {
-            g_warning("VividVideoProducer: failed to submit VA frame into DMA-BUF ring");
-            return false;
-        }
-
         self->uploaded_samples++;
         if (!self->logged_first_upload) {
+            const auto width = imported->width;
+            const auto height = imported->height;
             const VideoFitParameters fit =
                 compute_video_fit_parameters(self->fill_mode,
                                              width,
@@ -1506,7 +1501,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
                       fit.dst_y,
                       fit.step_x_fp / 65536.0,
                       fit.step_y_fp / 65536.0,
-                      linear ? "linear" : "nearest",
+                      imported->supports_linear_filter() ? "linear" : "nearest",
                       self->vulkan.last_downsample_steps,
                       decoder.factory.c_str(),
                       self->uploaded_samples);

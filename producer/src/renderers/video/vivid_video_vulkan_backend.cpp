@@ -300,58 +300,13 @@ VividVideoCudaExternalBuffer::reset()
 }
 #endif
 
-VividVideoVulkanImportedImage::VividVideoVulkanImportedImage(
-    VividVideoVulkanImportedImage&& other) noexcept
-{
-    *this = std::move(other);
-}
-
-VividVideoVulkanImportedImage&
-VividVideoVulkanImportedImage::operator=(VividVideoVulkanImportedImage&& other) noexcept
-{
-    if (this == &other)
-        return *this;
-    reset();
-    buffer = std::exchange(other.buffer, nullptr);
-    device = std::exchange(other.device, VK_NULL_HANDLE);
-    image = std::exchange(other.image, VK_NULL_HANDLE);
-    memory = std::exchange(other.memory, VK_NULL_HANDLE);
-    format = std::exchange(other.format, VK_FORMAT_UNDEFINED);
-    width = std::exchange(other.width, 0);
-    height = std::exchange(other.height, 0);
-    features = std::exchange(other.features, 0);
-    return *this;
-}
-
 VividVideoVulkanImportedImage::~VividVideoVulkanImportedImage()
 {
-    reset();
-}
-
-VividVideoVulkanImportedImage::operator bool() const
-{
-    return image != VK_NULL_HANDLE;
-}
-
-void
-VividVideoVulkanImportedImage::reset()
-{
-    if (device != VK_NULL_HANDLE) {
-        if (image != VK_NULL_HANDLE) {
-            vkDestroyImage(device, image, nullptr);
-            image = VK_NULL_HANDLE;
-        }
-        if (memory != VK_NULL_HANDLE) {
-            vkFreeMemory(device, memory, nullptr);
-            memory = VK_NULL_HANDLE;
-        }
-    }
+    if (image)
+        vkDestroyImage(device, image, nullptr);
+    if (memory)
+        vkFreeMemory(device, memory, nullptr);
     gst_clear_buffer(&buffer);
-    device = VK_NULL_HANDLE;
-    format = VK_FORMAT_UNDEFINED;
-    width = 0;
-    height = 0;
-    features = 0;
 }
 
 VividVideoVulkanBackend::~VividVideoVulkanBackend()
@@ -1557,25 +1512,28 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_f
     return true;
 }
 
-std::optional<VividVideoVulkanImportedImage>
-VividVideoVulkanBackend::import_video_frame(const wallpaper::video::FrameFormat& format,
-                                             GstBuffer* buffer)
+const VividVideoVulkanImportedImage*
+VividVideoVulkanBackend::submit_va_frame(const wallpaper::video::FrameFormat& format,
+                                         GstBuffer* buffer, VideoFillMode fill_mode,
+                                         int& acquire_fd)
 {
-    const wallpaper::video::DmaBufFrame frame(format, buffer);
+    wallpaper::video::DmaBufFrame frame(format, buffer);
     if (!frame)
-        return std::nullopt;
-
+        return nullptr;
     const VkFormat vk_format = fourcc_to_vk_format(frame.fourcc);
     if (vk_format == VK_FORMAT_UNDEFINED)
-        return std::nullopt;
+        return nullptr;
     const uint64_t modifier = frame.modifier == DRM_FORMAT_MOD_INVALID
         ? DRM_FORMAT_MOD_LINEAR : frame.modifier;
     const auto features = transfer.import_features(
         vk_format, modifier, frame.width, frame.height);
     if (!(features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
-        return std::nullopt;
+        return nullptr;
 
-    VividVideoVulkanImportedImage result;
+    auto& upload = uploads.front();
+    if (!upload.command || !upload.wait(device))
+        return nullptr;
+    auto& result = pending_import.emplace();
     result.device = device;
     result.format = vk_format;
     result.width = frame.width;
@@ -1587,34 +1545,35 @@ VividVideoVulkanBackend::import_video_frame(const wallpaper::video::FrameFormat&
         .width = frame.width,
         .height = frame.height,
         .modifier = modifier,
-        .fd = frame.fd,
+        .fd = frame.release_fd(),
         .size = frame.size,
         .offset = frame.offset,
         .stride = frame.stride,
     };
-    const auto status = vivid_vulkan_import_dmabuf(
+    const auto status = vivid_vulkan_import_dmabuf_take_fd(
         device, &importer, &source, &result.image, &result.memory);
     if (status != VK_SUCCESS) {
         g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
                   "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
                   frame.width, frame.height, frame.stride,
                   static_cast<guint64>(modifier), vk_result_name(status));
-        return std::nullopt;
+        return nullptr;
     }
-    result.buffer = gst_buffer_ref(buffer);
-    return result;
+    if (!submit_imported_image(result, fill_mode, acquire_fd)) {
+        g_warning("VividVideoProducer: failed to submit VA frame into DMA-BUF ring");
+        return nullptr;
+    }
+    if (upload.pending)
+        result.buffer = gst_buffer_ref(buffer);
+    return &result;
 }
 
 bool
-VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& source,
-                                                VideoFillMode fill_mode, int& acquire_fd)
+VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedImage& source,
+                                               VideoFillMode fill_mode, int& acquire_fd)
 {
     auto& upload = uploads.front();
     const VkCommandBuffer command_buffer = upload.command;
-    if (!command_buffer || !source || !upload.wait(device))
-        return false;
-    pending_import.reset();
-
     VividVideoVulkanExportImage& target = in_progress_image();
     if (!target)
         return false;
@@ -1791,8 +1750,6 @@ VividVideoVulkanBackend::submit_imported_image(VividVideoVulkanImportedImage&& s
 
     if (!submit_upload(upload, false, acquire_fd))
         return false;
-    if (upload.pending)
-        pending_import = std::move(source);
     mark_frame_ready();
     return true;
 }

@@ -184,12 +184,7 @@ struct VividVideoVulkanImportedImage
     VividVideoVulkanImportedImage() = default;
     VividVideoVulkanImportedImage(const VividVideoVulkanImportedImage&) = delete;
     VividVideoVulkanImportedImage& operator=(const VividVideoVulkanImportedImage&) = delete;
-    VividVideoVulkanImportedImage(VividVideoVulkanImportedImage&& other) noexcept;
-    VividVideoVulkanImportedImage& operator=(VividVideoVulkanImportedImage&& other) noexcept;
     ~VividVideoVulkanImportedImage();
-
-    explicit operator bool() const;
-    void reset();
 };
 
 struct VividVideoVulkanBackend
@@ -224,9 +219,8 @@ struct VividVideoVulkanBackend
     VividVideoCudaExternalBuffer cuda_rgba_buffer;
 #endif
 
-    // An imported fd keeps the allocation alive. The GstBuffer also
-    // reserves its decoder surface until the GPU has finished reading it.
-    VividVideoVulkanImportedImage pending_import;
+    // The import and the decoder slot share the upload fence lifetime.
+    std::optional<VividVideoVulkanImportedImage> pending_import;
 
     // Allocated only for software decoding, shared across export slots.
     VkBuffer staging_buffer { VK_NULL_HANDLE };
@@ -301,8 +295,11 @@ struct VividVideoVulkanBackend
     bool submit_software_frame(wallpaper::video::FrameFormat& format,
                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);
 
-    std::optional<VividVideoVulkanImportedImage>
-    import_video_frame(const wallpaper::video::FrameFormat& format, GstBuffer* buffer);
-    bool submit_imported_image(VividVideoVulkanImportedImage&& source,
+    const VividVideoVulkanImportedImage*
+    submit_va_frame(const wallpaper::video::FrameFormat& format,
+                    GstBuffer* buffer, VideoFillMode fill_mode, int& acquire_fd);
+
+private:
+    bool submit_imported_image(const VividVideoVulkanImportedImage& source,
                                VideoFillMode fill_mode, int& acquire_fd);
 };

@@ -539,12 +539,12 @@ VividWebVulkanRoute::import_dmabuf_image(uint32_t width,
         .width = width,
         .height = height,
         .modifier = modifier,
-        .fd = fd,
+        .fd = fcntl(fd, F_DUPFD_CLOEXEC, 0),
         .size = object_size,
         .offset = plane_offset,
         .stride = plane_stride,
     };
-    const auto status = vivid_vulkan_import_dmabuf(
+    const auto status = vivid_vulkan_import_dmabuf_take_fd(
         device, &importer, &source, &result_image.image, &result_image.memory);
     if (status != VK_SUCCESS) {
         g_warning("VividWebProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "

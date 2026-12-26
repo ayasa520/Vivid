@@ -47,11 +47,11 @@ typedef struct {
     guint next;
 } VividVulkanDmaBufImporter;
 
-/* The source fd is borrowed. The caller owns both handles on success. */
-VkResult vivid_vulkan_import_dmabuf(VkDevice                   device,
-                                    VividVulkanDmaBufImporter* importer,
-                                    const VividVulkanDmaBuf*   source,
-                                    VkImage*                   image,
-                                    VkDeviceMemory*            memory);
+/* Consumes the source fd on every path. The caller owns both handles on success. */
+VkResult vivid_vulkan_import_dmabuf_take_fd(VkDevice                   device,
+                                            VividVulkanDmaBufImporter* importer,
+                                            const VividVulkanDmaBuf*   source,
+                                            VkImage*                   image,
+                                            VkDeviceMemory*            memory);
 
 G_END_DECLS

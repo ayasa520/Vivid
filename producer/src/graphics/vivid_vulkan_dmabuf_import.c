@@ -43,16 +43,20 @@ dmabuf_memory_types(VkDevice device, VividVulkanDmaBufImporter* importer, int fd
 }
 
 VkResult
-vivid_vulkan_import_dmabuf(VkDevice                   device,
-                           VividVulkanDmaBufImporter* importer,
-                           const VividVulkanDmaBuf*   source,
-                           VkImage*                   image,
-                           VkDeviceMemory*            memory)
+vivid_vulkan_import_dmabuf_take_fd(VkDevice                   device,
+                                   VividVulkanDmaBufImporter* importer,
+                                   const VividVulkanDmaBuf*   source,
+                                   VkImage*                   image,
+                                   VkDeviceMemory*            memory)
 {
+    int fd = source->fd;
+    if (fd < 0)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+
     guint32 memory_types;
-    VkResult result = dmabuf_memory_types(device, importer, source->fd, &memory_types);
+    VkResult result = dmabuf_memory_types(device, importer, fd, &memory_types);
     if (result != VK_SUCCESS)
-        return result;
+        goto close_fd;
 
     const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     /* An explicit 2D modifier layout takes only the plane offset and row
@@ -89,7 +93,7 @@ vivid_vulkan_import_dmabuf(VkDevice                   device,
     VkImage imported;
     result = vkCreateImage(device, &info, NULL, &imported);
     if (result != VK_SUCCESS)
-        return result;
+        goto close_fd;
 
     VkMemoryRequirements requirements;
     vkGetImageMemoryRequirements(device, imported, &requirements);
@@ -99,13 +103,6 @@ vivid_vulkan_import_dmabuf(VkDevice                   device,
         goto fail;
     }
 
-    /* CEF and GStreamer retain the input fd. Vulkan takes ownership of the
-     * duplicate only when the import allocation succeeds. */
-    const int fd = dup(source->fd);
-    if (fd < 0) {
-        result = VK_ERROR_TOO_MANY_OBJECTS;
-        goto fail;
-    }
     const VkMemoryDedicatedAllocateInfo dedicated = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
         .image = imported,
@@ -124,10 +121,10 @@ vivid_vulkan_import_dmabuf(VkDevice                   device,
     };
     VkDeviceMemory backing;
     result = vkAllocateMemory(device, &allocation, NULL, &backing);
-    if (result != VK_SUCCESS) {
-        close(fd);
+    if (result != VK_SUCCESS)
         goto fail;
-    }
+    /* A successful allocation transfers fd ownership to Vulkan. */
+    fd = -1;
     result = vkBindImageMemory(device, imported, backing, 0);
     if (result != VK_SUCCESS) {
         vkFreeMemory(device, backing, NULL);
@@ -139,5 +136,8 @@ vivid_vulkan_import_dmabuf(VkDevice                   device,
 
 fail:
     vkDestroyImage(device, imported, NULL);
+close_fd:
+    if (fd >= 0)
+        close(fd);
     return result;
 }
