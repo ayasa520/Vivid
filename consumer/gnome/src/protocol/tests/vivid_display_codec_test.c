@@ -10,6 +10,7 @@
 #include "vivid_display_protocol.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
@@ -104,6 +105,27 @@ test_nonblocking_frame(void)
 }
 
 static void
+test_nonblocking_eof(void)
+{
+    const uint8_t frame[] = {VIVID_DISPLAY_REQ_HELLO, 0, 6, 0, '{', '}'};
+    for (size_t n = 0; n < sizeof(frame); n++) {
+        int sockets[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+        assert(write(sockets[0], frame, n) == (ssize_t)n);
+
+        VividDisplayRecvState state;
+        vivid_display_recv_state_init(&state);
+        assert(vivid_display_recv_frame_nonblocking(sockets[1], &state) ==
+               VIVID_DISPLAY_CODEC_FRAME_NEED_IO);
+        close(sockets[0]);
+        assert(vivid_display_recv_frame_nonblocking(sockets[1], &state) ==
+               (n ? -EBADMSG : -ECONNRESET));
+        vivid_display_recv_state_clear(&state);
+        close(sockets[1]);
+    }
+}
+
+static void
 test_frame_ready_carries_exact_sync_fds(void)
 {
     int sockets[2] = {-1, -1};
@@ -187,6 +209,7 @@ main(void)
 {
     test_blocking_frame_with_fd();
     test_nonblocking_frame();
+    test_nonblocking_eof();
     test_frame_ready_carries_exact_sync_fds();
     test_control_header();
     test_protocol_constants();

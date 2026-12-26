@@ -366,8 +366,9 @@ recv_header_nonblocking(int fd, VividDisplayRecvState* state)
         }
 
         if (n == 0) {
+            const int result = state->header_filled ? -EBADMSG : -ECONNRESET;
             vivid_display_recv_state_clear(state);
-            return -ECONNRESET;
+            return result;
         }
 
         state->header_filled += (size_t)n;
@@ -416,7 +417,7 @@ vivid_display_recv_frame_nonblocking(int fd, VividDisplayRecvState* state)
         }
         if (n == 0) {
             vivid_display_recv_state_clear(state);
-            return -ECONNRESET;
+            return -EBADMSG;
         }
 
         state->body_filled += (size_t)n;

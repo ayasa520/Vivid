@@ -1439,6 +1439,8 @@ client_send_frame(Client* client,
         return TRUE;
     if (sent < 0) {
         const gint error = (gint)-sent;
+        if (error == EPIPE || error == ECONNRESET)
+            return FALSE;
         if (error != EAGAIN && error != EWOULDBLOCK) {
             g_warning("VividProducer: frame opcode=%u send failed: %s",
                       opcode,
@@ -5765,32 +5767,27 @@ client_fd_ready(gint fd, GIOCondition condition, gpointer user_data)
 {
     Client* client = user_data;
 
-    if ((condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) != 0)
-        goto closed;
-
-    for (;;) {
+    /* A controller can close immediately after its last request. Read all
+     * complete frames even when the socket reports IN and HUP together. */
+    while ((condition & G_IO_IN) && !(condition & G_IO_NVAL)) {
         const gint result = vivid_display_recv_frame_nonblocking(fd, &client->recv_state);
         if (result == VIVID_DISPLAY_CODEC_FRAME_NEED_IO)
             return G_SOURCE_CONTINUE;
-
-        if (result == VIVID_DISPLAY_CODEC_FRAME_DONE) {
-            const gboolean keep =
-                handle_frame(client,
-                             client->recv_state.opcode,
-                             client->recv_state.body,
-                             client->recv_state.body_len);
-            vivid_display_recv_state_clear(&client->recv_state);
-            if (!keep)
-                goto closed;
-            continue;
+        if (result != VIVID_DISPLAY_CODEC_FRAME_DONE) {
+            if (result != -ECONNRESET)
+                g_warning("VividProducer: client protocol error: %s", g_strerror(-result));
+            break;
         }
 
-        g_warning("VividProducer: client protocol error: %s",
-                  g_strerror(result < 0 ? -result : result));
-        goto closed;
+        const gboolean keep = handle_frame(client,
+                                           client->recv_state.opcode,
+                                           client->recv_state.body,
+                                           client->recv_state.body_len);
+        vivid_display_recv_state_clear(&client->recv_state);
+        if (!keep)
+            break;
     }
 
-closed:
     client->source_id = 0;
     client_free(client);
     return G_SOURCE_REMOVE;
