@@ -21,6 +21,12 @@
 
 typedef struct _VividProducerRenderer VividProducerRenderer;
 
+typedef struct
+{
+    guint64 time_usec;
+    gfloat values[VIVID_RENDERER_MAX_AUDIO_SAMPLES];
+} VividProducerAudioSamples;
+
 typedef void (*VividProducerRendererProgressFunc)(
     VividProducerRenderer* renderer,
     gpointer user_data);
@@ -137,7 +143,7 @@ void vivid_producer_renderer_set_playback_stopped(VividProducerRenderer* rendere
 void vivid_producer_renderer_set_media_state_json(VividProducerRenderer* renderer,
                                                    const gchar*            media_state_json);
 void vivid_producer_renderer_set_audio_samples(VividProducerRenderer* renderer,
-                                                GVariant*               audio_samples);
+                                                const VividProducerAudioSamples* samples);
 guint64 vivid_producer_renderer_generation(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_project_path(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_user_properties_json(VividProducerRenderer* renderer);

@@ -46,7 +46,6 @@
 #define DRM_RENDER_NODE_LAST 191
 #define OUTPUT_MAX_DIMENSION 8192u
 #define RENDERER_DMABUF_RETRY_INTERVAL_USEC G_USEC_PER_SEC
-#define MEDIA_AUDIO_SAMPLE_MAX_VALUES 512u
 #define CLIENT_SOCKET_SOURCE_PRIORITY G_PRIORITY_HIGH
 #define CLIENT_OUTBOX_MAX_BYTES (256u * 1024u)
 #ifndef DRM_FORMAT_MOD_INVALID
@@ -4340,47 +4339,27 @@ handle_audio_samples_bin(Client* client, const guint8* body, gsize body_len)
     if (client->negotiated_version < VIVID_DISPLAY_PROTOCOL_MIN_SUPPORTED + 1)
         return TRUE;
 
-    if (body_len < 12)
+    /* The display sends one fixed-size spectrum. Sanitize it once before
+     * distributing the same timestamped values to every renderer. */
+    G_STATIC_ASSERT(VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT == VIVID_RENDERER_MAX_AUDIO_SAMPLES);
+    VividProducerAudioSamples samples;
+    guint32 count;
+    const int length = vivid_display_audio_samples_bin_body_read(
+        body, body_len, &count, &samples.time_usec, samples.values, G_N_ELEMENTS(samples.values));
+    if (length < 0 || (gsize)length != body_len || count != G_N_ELEMENTS(samples.values))
         return TRUE;
 
-    const guint32 count = vivid_display_codec_read_u32(body);
-    if (count != VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT)
-        return TRUE;
-
-    const gsize expected = vivid_display_audio_samples_bin_body_bytes(count);
-    if (body_len != expected)
-        return TRUE;
-
-    g_autofree float* samples = g_new(float, count);
-    uint64_t time_usec = 0;
-    uint32_t decoded_count = 0;
-    if (vivid_display_audio_samples_bin_body_read(body,
-                                                   body_len,
-                                                   &decoded_count,
-                                                   &time_usec,
-                                                   samples,
-                                                   count) < 0)
-        return TRUE;
-
-    GVariantBuilder builder;
-    g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-    for (guint32 i = 0; i < decoded_count; i++) {
-        gfloat sample = samples[i];
-        if (!isfinite(sample) || sample <= 0.f)
-            sample = 0.f;
-        g_variant_builder_add(&builder, "d", (gdouble)sample);
+    for (guint i = 0; i < count; i++) {
+        if (!isfinite(samples.values[i]) || samples.values[i] <= 0.0f)
+            samples.values[i] = 0.0f;
     }
 
-    GVariant* audio_samples = g_variant_ref_sink(g_variant_builder_end(&builder));
-    vivid_producer_renderer_set_audio_samples(client->producer->renderer, audio_samples);
-    for (guint i = 0; client->producer->routes && i < client->producer->routes->len; i++) {
+    vivid_producer_renderer_set_audio_samples(client->producer->renderer, &samples);
+    for (guint i = 0; i < client->producer->routes->len; i++) {
         RenderRoute* route = g_ptr_array_index(client->producer->routes, i);
-        if (!route || !route->owns_renderer || !route->renderer)
-            continue;
-        vivid_producer_renderer_set_audio_samples(route->renderer, audio_samples);
+        if (route->owns_renderer)
+            vivid_producer_renderer_set_audio_samples(route->renderer, &samples);
     }
-    g_variant_unref(audio_samples);
-
     return TRUE;
 }
 

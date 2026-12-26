@@ -41,7 +41,7 @@ struct _VividProducerRenderer
     gchar* resource_path;
     gchar* user_properties_json;
     gchar* media_state_json;
-    GVariant* audio_samples;
+    VividProducerAudioSamples audio_samples;
     gchar* render_device;
     VividProjectKind project_kind;
     const VividRendererDescriptor* descriptor;
@@ -119,16 +119,6 @@ default_media_state_json(void)
            "\"secondaryColor\":[1,1,1],\"tertiaryColor\":[1,1,1],"
            "\"textColor\":[1,1,1],\"highContrastColor\":[1,1,1],"
            "\"thumbnailPath\":\"\"}";
-}
-
-static GVariant*
-new_silent_audio_samples(void)
-{
-    GVariantBuilder builder;
-    g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-    for (guint32 i = 0; i < VIVID_RENDERER_MAX_AUDIO_SAMPLES; i++)
-        g_variant_builder_add(&builder, "d", 0.0);
-    return g_variant_ref_sink(g_variant_builder_end(&builder));
 }
 
 static gboolean
@@ -734,7 +724,8 @@ renderer_new_internal(const VividRendererRegistry* registry,
     /* A monitor may appear after the last media notification. Start with
      * the desktop's current state even if the track never changes again. */
     renderer->media_state_json = g_strdup(root ? root->media_state_json : default_media_state_json());
-    renderer->audio_samples = root ? g_variant_ref(root->audio_samples) : new_silent_audio_samples();
+    if (root)
+        renderer->audio_samples = root->audio_samples;
     renderer->volume = 50;
     renderer->content_fit = 1;
     renderer->fps = 30;
@@ -809,7 +800,6 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_clear_pointer(&renderer->manager, vivid_renderer_manager_free);
     g_clear_pointer(&renderer->completed_release_points, g_hash_table_unref);
     g_mutex_clear(&renderer->release_lock);
-    g_clear_pointer(&renderer->audio_samples, g_variant_unref);
     g_free(renderer->desired_identity_hash);
     g_free(renderer->startup_error);
     g_free(renderer->render_device);
@@ -988,26 +978,21 @@ renderer_send_audio(VividProducerRenderer* renderer)
         !vivid_renderer_descriptor_supports_event(renderer->descriptor,
                                                   "audio-samples"))
         return;
-    const gsize count = MIN(g_variant_n_children(renderer->audio_samples),
-                            (gsize)VIVID_RENDERER_MAX_AUDIO_SAMPLES);
-    const gsize payload_length = VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-        count * sizeof(float);
-    g_autofree guint8* payload = g_malloc0(payload_length);
-    vivid_renderer_wire_write_u32(
-        payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET,
-        (guint32)count);
-    for (gsize i = 0; i < count; i++) {
-        gdouble sample = 0.0;
-        g_variant_get_child(renderer->audio_samples, i, "d", &sample);
+    const VividProducerAudioSamples* samples = &renderer->audio_samples;
+    guint8 payload[VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES + sizeof(samples->values)];
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET,
+                                  G_N_ELEMENTS(samples->values));
+    vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_TIME_USEC_OFFSET,
+                                  samples->time_usec);
+    for (gsize i = 0; i < G_N_ELEMENTS(samples->values); i++) {
         vivid_renderer_wire_write_f32(
-            payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-                i * sizeof(float),
-            (gfloat)MAX(sample, 0.0));
+            payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES + i * sizeof(float),
+            samples->values[i]);
     }
     (void)vivid_renderer_process_send_runtime(renderer->process,
                                               VIVID_RENDERER_MSG_SET_AUDIO_SAMPLES,
                                               payload,
-                                              payload_length,
+                                              sizeof(payload),
                                               NULL,
                                               NULL);
 }
@@ -1097,14 +1082,9 @@ vivid_producer_renderer_set_media_state_json(VividProducerRenderer* renderer,
 
 void
 vivid_producer_renderer_set_audio_samples(VividProducerRenderer* renderer,
-                                          GVariant* audio_samples)
+                                          const VividProducerAudioSamples* samples)
 {
-    if (!renderer)
-        return;
-    g_clear_pointer(&renderer->audio_samples, g_variant_unref);
-    renderer->audio_samples = audio_samples
-        ? g_variant_ref(audio_samples)
-        : new_silent_audio_samples();
+    renderer->audio_samples = *samples;
     renderer_send_audio(renderer);
 }
 
