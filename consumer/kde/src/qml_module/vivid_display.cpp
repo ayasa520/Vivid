@@ -699,21 +699,6 @@ void populateIdentityFromRenderNode(GpuIdentity& identity)
         identity.vendor = vendorFromIdText(readSysfsText(devicePath + QStringLiteral("/vendor")));
 }
 
-QString renderNodeForDrmIds(qint64 renderMajor, qint64 renderMinor)
-{
-    for (quint32 minorId = 128; minorId <= 192; minorId++) {
-        const QString path = QStringLiteral("/dev/dri/renderD%1").arg(minorId);
-        struct stat st {};
-        if (::stat(path.toLocal8Bit().constData(), &st) != 0 || !S_ISCHR(st.st_mode))
-            continue;
-        if (static_cast<qint64>(major(st.st_rdev)) == renderMajor &&
-            static_cast<qint64>(minor(st.st_rdev)) == renderMinor) {
-            return normalizedRenderNode(path);
-        }
-    }
-    return {};
-}
-
 GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
 {
     GpuIdentity identity;
@@ -1218,7 +1203,9 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
     QString renderNode;
     const int drmRc = ww_vk_query_drm_render_node(backend, &renderMajor, &renderMinor);
     if (drmRc == 0) {
-        renderNode = renderNodeForDrmIds(renderMajor, renderMinor);
+        char node[64];
+        vivid_drm_render_node(renderMajor, renderMinor, node, sizeof(node));
+        renderNode = normalizedRenderNode(QString::fromLocal8Bit(node));
         if (renderNode.isEmpty()) {
             diagnostics += QStringLiteral(" Vulkan DRM identity %1:%2 did not map to a render node;")
                                .arg(renderMajor)

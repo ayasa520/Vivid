@@ -12,8 +12,6 @@
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -50,30 +48,6 @@ uuid_bytes_to_hex(const guint8 uuid[16])
     for (guint i = 0; i < 16; i++)
         g_string_append_printf(text, "%02x", uuid[i]);
     return g_string_free(text, FALSE);
-}
-
-static void
-find_render_node_for_drm_ids(gint64 render_major,
-                             gint64 render_minor,
-                             gchar* out_node,
-                             gsize  out_size)
-{
-    out_node[0] = '\0';
-
-    for (guint minor_id = 128; minor_id <= 192; minor_id++) {
-        gchar path[64];
-        g_snprintf(path, sizeof(path), "/dev/dri/renderD%u", minor_id);
-
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode))
-            continue;
-
-        if ((gint64)major(st.st_rdev) == render_major &&
-            (gint64)minor(st.st_rdev) == render_minor) {
-            g_strlcpy(out_node, path, out_size);
-            return;
-        }
-    }
 }
 
 static void
@@ -180,7 +154,7 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
     guint32 render_minor = 0;
     gchar render_node[64] = "";
     if (ww_vk_query_drm_render_node(&backend, &render_major, &render_minor) == 0)
-        find_render_node_for_drm_ids(render_major, render_minor, render_node, sizeof(render_node));
+        vivid_drm_render_node(render_major, render_minor, render_node, sizeof(render_node));
 
     guint8 device_uuid[16] = {0};
     guint8 driver_uuid[16] = {0};

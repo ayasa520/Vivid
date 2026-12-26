@@ -5,9 +5,25 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <xf86drm.h>
+
+/* Linux uses the minor number in the render node name. Check the device
+ * exposed to this consumer before advertising it alongside the Vulkan UUID. */
+void
+vivid_drm_render_node(uint32_t render_major, uint32_t render_minor,
+                      char* node, size_t size)
+{
+    snprintf(node, size, DRM_DIR_NAME "/" DRM_RENDER_MINOR_NAME "%u", render_minor);
+    struct stat st;
+    if (stat(node, &st) != 0 || !S_ISCHR(st.st_mode) ||
+        major(st.st_rdev) != render_major || minor(st.st_rdev) != render_minor)
+        node[0] = '\0';
+}
 
 /* Keep the DRM file open for the lifetime of the imported pool. Every frame
  * gets a distinct syncobj, but its handle only needs a live DRM file. */
