@@ -2195,10 +2195,7 @@ class OutputWindow {
         this._windowRealizeId = 0;
     }
 
-    ensureWindow() {
-        if (this.window)
-            return;
-
+    _createWindow() {
         this.picture = new Gtk.Picture({
             can_shrink: true,
             content_fit: Gtk.ContentFit.FILL,
@@ -2298,7 +2295,6 @@ class OutputWindow {
     }
 
     bindBuffers(payload, bindJson, fdList) {
-        this.ensureWindow();
         this.unbindGeneration(payload.generation, {logMissing: false});
 
         const generation = {
@@ -2354,7 +2350,6 @@ class OutputWindow {
             this.deactivate();
             return;
         }
-        this.ensureWindow();
         const source = payload.source ?? {};
         const destination = payload.destination ?? {};
         const clear = Array.isArray(payload.clearColor) ? payload.clearColor : [0, 0, 0, 1];
@@ -2495,6 +2490,12 @@ class OutputWindow {
         closeDisplayConsumerFd(acquireFd);
         closeDisplayConsumerFd(releaseFd);
         this._lastFrameUsec = frameStartUsec;
+
+        // Shell clones a mapped window immediately. Keep the desktop visible
+        // until the first successful copy gives the paintable a texture. A
+        // dropped frame can complete the sync handshake without publishing one.
+        if (!this.window && this.paintable.get_intrinsic_width() > 0)
+            this._createWindow();
 
         this._maybeLogFrameTiming(frame, {
             frameStartUsec,
