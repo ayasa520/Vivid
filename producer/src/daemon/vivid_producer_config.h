@@ -118,9 +118,16 @@ void vivid_producer_config_effective_auto_policy(const VividProducerConfig* conf
                                                const gchar*               display_key,
                                                VividAutoPolicy*           out);
 
-gboolean vivid_producer_config_apply_control(VividProducerConfig* config,
+typedef struct
+{
+    gboolean rebind_outputs;
+    gboolean render_device_changed;
+} VividConfigChanges;
+
+gboolean vivid_producer_config_apply_control(VividProducerConfig*  config,
                                               guint16               control_opcode,
                                               JsonObject*           payload,
+                                              VividConfigChanges*   changes,
                                               GError**              error);
 
 const VividDisplayPrefs* vivid_producer_config_display_prefs(
@@ -134,13 +141,6 @@ gchar* vivid_producer_config_stored_user_properties_json(
     const VividProducerConfig* config,
     const gchar*               display_key,
     const gchar*               project_path);
-
-GHashTable* vivid_producer_config_snapshot_display_prefs(
-    const VividProducerConfig* config);
-void vivid_producer_config_free_display_prefs_snapshot(GHashTable* snapshot);
-gboolean vivid_producer_config_display_prefs_render_contract_changed(
-    GHashTable*                previous_snapshot,
-    const VividProducerConfig* config);
 
 gchar* vivid_producer_config_to_json(const VividProducerConfig* config);
 VividApplicationPlaybackRule* vivid_application_playback_rule_new(

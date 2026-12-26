@@ -5,13 +5,14 @@ static void
 test_display_policy_round_trip(void)
 {
     VividProducerConfig config;
+    VividConfigChanges changes;
     vivid_producer_config_init(&config, NULL);
     g_autoptr(JsonNode) patch = json_from_string(
         "{\"playback-on-focus\":1,\"per-output-projects\":{"
         "\"DP-1\":{\"auto-policy\":{\"playback-on-maximize-or-fullscreen\":0,"
         "\"playback-on-battery\":4}},\"DP-2\":{\"mute\":true}}}", NULL);
     g_assert_true(vivid_producer_config_apply_control(
-        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), NULL));
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
 
     g_autofree gchar* saved = vivid_producer_config_to_json(&config);
     g_autoptr(JsonNode) root = json_from_string(saved, NULL);
@@ -25,7 +26,7 @@ test_display_policy_round_trip(void)
 
     vivid_producer_config_reset_defaults(&config);
     g_assert_true(vivid_producer_config_apply_control(
-        &config, VIVID_DISPLAY_CONTROL_SET_STATE, global, NULL));
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, global, &changes, NULL));
     VividAutoPolicy effective;
     vivid_producer_config_effective_auto_policy(&config, "DP-1", &effective);
     g_assert_cmpint(effective.playback_on_focus, ==, VIVID_PLAYBACK_ACTION_MUTE);
@@ -35,10 +36,45 @@ test_display_policy_round_trip(void)
     vivid_producer_config_clear(&config);
 }
 
+static void
+test_output_changes(void)
+{
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, NULL);
+    const struct {
+        const gchar* patch;
+        gboolean rebind;
+        gboolean device;
+    } steps[] = {
+        {"{\"perOutputProjects\":{\"DP-1\":{\"projectPath\":\"a\"}}}", TRUE, FALSE},
+        {"{\"per-output-projects\":{\"DP-1\":{\"project-path\":\"a\",\"rotation\":1}}}", FALSE, FALSE},
+        {"{\"perOutputProjects\":{\"DP-1\":{\"projectPath\":\"a\",\"contentFit\":2}}}", TRUE, FALSE},
+        {"{\"perOutputProjects\":{}}", TRUE, FALSE},
+        {"{\"perOutputProjects\":{\"DP-2\":{\"mute\":true}}}", FALSE, FALSE},
+        {"{\"multiDisplayMode\":\"independent\",\"primaryDisplayKey\":\"DP-2\"}", TRUE, FALSE},
+        {"{\"primary-display-key\":\"DP-2\",\"currentConfigDisplayKey\":\"DP-1\"}", FALSE, FALSE},
+        {"{\"primary-display-key\":\"DP-1\"}", TRUE, FALSE},
+        {"{\"contentFit\":3}", TRUE, FALSE},
+        {"{\"renderDevice\":\"\"}", FALSE, FALSE},
+        {"{\"renderDevice\":\"gpu\"}", FALSE, TRUE},
+        {"{\"resetDefaults\":true}", TRUE, TRUE},
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(steps); i++) {
+        g_autoptr(JsonNode) patch = json_from_string(steps[i].patch, NULL);
+        VividConfigChanges changes;
+        g_assert_true(vivid_producer_config_apply_control(
+            &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+        g_assert_cmpint(changes.rebind_outputs, ==, steps[i].rebind);
+        g_assert_cmpint(changes.render_device_changed, ==, steps[i].device);
+    }
+    vivid_producer_config_clear(&config);
+}
+
 int
 main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
+    g_test_add_func("/config/output-changes", test_output_changes);
     return g_test_run();
 }

@@ -207,14 +207,6 @@ client_role_includes_consumer(const Client* client)
         client->role == VIVID_DISPLAY_CLIENT_CONSUMER_AND_CONTROLLER;
 }
 
-static const gchar*
-producer_effective_render_device(const VividProducerConfig* config)
-{
-    return config && config->render_device && *config->render_device
-        ? config->render_device
-        : "auto";
-}
-
 static gboolean
 producer_uses_clone_routes(const Producer* producer)
 {
@@ -502,88 +494,6 @@ output_apply_layout(Output* output, const RenderRoute* route)
                                    (VividRenderSize) { output->target_width, output->target_height },
                                    params.transform);
     return resized || changed;
-}
-
-static gchar*
-json_member_to_compact_string(JsonObject* object,
-                              const gchar* kebab_member,
-                              const gchar* camel_member)
-{
-    JsonNode* node = json_object_get_member_alias(object, kebab_member, camel_member);
-    if (!node)
-        return NULL;
-    if (JSON_NODE_HOLDS_VALUE(node) &&
-        json_node_get_value_type(node) == G_TYPE_STRING)
-        return g_strdup(json_node_get_string(node));
-    return json_to_string(node, FALSE);
-}
-
-static gboolean
-json_object_has_member_alias(JsonObject* object,
-                             const gchar* kebab_member,
-                             const gchar* camel_member)
-{
-    return object &&
-        ((kebab_member && json_object_has_member(object, kebab_member)) ||
-         (camel_member && json_object_has_member(object, camel_member)));
-}
-
-static gboolean
-control_set_state_target_only_changed(JsonObject* payload)
-{
-    return payload &&
-        json_object_get_size(payload) == 1 &&
-        json_object_has_member_alias(payload,
-                                     "current-config-display-key",
-                                     "currentConfigDisplayKey");
-}
-
-static gboolean
-control_set_state_requires_output_rebind(const Producer* producer,
-                                         JsonObject*      payload,
-                                         GHashTable*      previous_display_prefs,
-                                         const gchar*     previous_multi_display_mode,
-                                         const gchar*     previous_primary_display_key,
-                                         gint             previous_content_fit)
-{
-    if (!producer || !payload)
-        return FALSE;
-
-    if (control_set_state_target_only_changed(payload))
-        return FALSE;
-
-    if (vivid_json_get_boolean(
-            payload,
-            "reset-defaults",
-            vivid_json_get_boolean(payload, "resetDefaults", FALSE))) {
-        return TRUE;
-    }
-
-    const gchar* current_multi_display_mode = producer->config.multi_display_mode
-        ? producer->config.multi_display_mode
-        : "clone";
-    if (g_strcmp0(previous_multi_display_mode, current_multi_display_mode) != 0 ||
-        g_strcmp0(previous_primary_display_key ? previous_primary_display_key : "",
-                  producer->config.primary_display_key
-                      ? producer->config.primary_display_key
-                      : "") != 0) {
-        return TRUE;
-    }
-
-    if (previous_content_fit != producer->config.content_fit &&
-        json_object_has_member_alias(payload, "content-fit", "contentFit")) {
-        return TRUE;
-    }
-
-    if (json_object_has_member_alias(payload,
-                                     "per-output-projects",
-                                     "perOutputProjects")) {
-        return vivid_producer_config_display_prefs_render_contract_changed(
-            previous_display_prefs,
-            &producer->config);
-    }
-
-    return FALSE;
 }
 
 static gboolean
@@ -4768,18 +4678,6 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         return ok;
     }
 
-    g_autofree gchar* previous_render_device =
-        g_strdup(producer_effective_render_device(&client->producer->config));
-    g_autofree gchar* previous_multi_display_mode =
-        g_strdup(client->producer->config.multi_display_mode
-                     ? client->producer->config.multi_display_mode
-                     : "clone");
-    const g_autofree gchar* previous_primary_display_key =
-        g_strdup(client->producer->config.primary_display_key
-                     ? client->producer->config.primary_display_key
-                     : "");
-    const gint previous_content_fit = client->producer->config.content_fit;
-
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_PLAYING) {
         client->producer->user_playing =
             vivid_json_get_boolean(payload, "playing", client->producer->user_playing);
@@ -4790,16 +4688,13 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    GHashTable* previous_display_prefs =
-        vivid_producer_config_snapshot_display_prefs(&client->producer->config);
-
-    GError* apply_error = NULL;
-    const gboolean changed =
-        vivid_producer_config_apply_control(&client->producer->config,
+    VividConfigChanges changes;
+    g_autoptr(GError) apply_error = NULL;
+    if (!vivid_producer_config_apply_control(&client->producer->config,
                                              header.opcode,
                                              payload,
-                                             &apply_error);
-    if (!changed) {
+                                             &changes,
+                                             &apply_error)) {
         send_control_error(client,
                            header.opcode,
                            VIVID_DISPLAY_ERR_CONTROL_INVALID,
@@ -4807,11 +4702,8 @@ handle_control(Client* client, const guint8* body, gsize body_len)
                            apply_error
                                ? apply_error->message
                                : "unsupported or invalid control request");
-        vivid_producer_config_free_display_prefs_snapshot(previous_display_prefs);
-        g_clear_error(&apply_error);
         return TRUE;
     }
-    g_clear_error(&apply_error);
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE) {
         producer_cancel_pending_control_acks(
@@ -4828,23 +4720,10 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     producer_sync_frame_rate_from_config(client->producer, "control");
     producer_apply_playback_policy(client->producer);
 
-    const gboolean render_device_changed =
-        g_strcmp0(previous_render_device,
-                  producer_effective_render_device(&client->producer->config)) != 0;
-    const gboolean state_requires_rebind =
-        header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE &&
-        control_set_state_requires_output_rebind(client->producer,
-                                                 payload,
-                                                 previous_display_prefs,
-                                                 previous_multi_display_mode,
-                                                 previous_primary_display_key,
-                                                 previous_content_fit);
-    if ((state_requires_rebind || resume) && !render_device_changed)
+    if ((changes.rebind_outputs || resume) && !changes.render_device_changed)
         producer_rebind_all_outputs(client->producer);
 
-    g_message("VividProducer: control opcode=%u changed=%s save=scheduled",
-              header.opcode,
-              changed ? "true" : "false");
+    g_message("VividProducer: control opcode=%u save=scheduled", header.opcode);
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE) {
         /*
@@ -4857,13 +4736,12 @@ handle_control(Client* client, const guint8* body, gsize body_len)
                                             header.opcode,
                                             request_id,
                                             TRUE,
-                                            render_device_changed);
+                                            changes.render_device_changed);
     } else {
         send_control_ack(client, header.opcode, TRUE, request_id);
-        if (render_device_changed)
+        if (changes.render_device_changed)
             producer_disconnect_display_clients(client->producer, client);
     }
-    vivid_producer_config_free_display_prefs_snapshot(previous_display_prefs);
     return TRUE;
 }
 
