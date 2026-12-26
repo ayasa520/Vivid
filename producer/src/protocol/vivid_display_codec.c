@@ -281,9 +281,14 @@ vivid_display_recv_state_init(VividDisplayRecvState* state)
     if (!state)
         return;
 
-    memset(state, 0, sizeof(*state));
-    for (size_t i = 0; i < VIVID_DISPLAY_CODEC_MAX_FDS_PER_MESSAGE; i++)
-        state->fds[i] = -1;
+    /* The receiver overwrites the header and the advertised body before
+     * dispatch. Only the first n_fds entries are owned. Reset the cursors
+     * without writing the entire 64 KiB buffer for each FRAME_READY. */
+    state->header_filled = 0;
+    state->opcode = 0;
+    state->body_len = 0;
+    state->body_filled = 0;
+    state->n_fds = 0;
 }
 
 void
