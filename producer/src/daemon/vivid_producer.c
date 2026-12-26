@@ -3188,31 +3188,6 @@ output_memory_kind_name(OutputMemoryKind kind)
     return kind == OUTPUT_MEMORY_RENDERER_DMABUF ? "renderer" : "gbm";
 }
 
-static void
-complete_unsent_worker_frame(Output* output,
-                             guint64 renderer_instance_id,
-                             guint64 renderer_release_point,
-                             const gchar* reason)
-{
-    if (!output || renderer_release_point == 0)
-        return;
-    g_autoptr(GError) error = NULL;
-    if (!vivid_producer_renderer_complete_frame_release(
-            output_renderer(output),
-            renderer_instance_id,
-            renderer_release_point,
-            &error)) {
-        g_warning("VividProducer: unsent worker frame release failed output=%u "
-                  "instance=%" G_GUINT64_FORMAT " point=%" G_GUINT64_FORMAT
-                  " reason=%s: %s",
-                  output->output_id,
-                  renderer_instance_id,
-                  renderer_release_point,
-                  reason,
-                  error ? error->message : "unknown release error");
-    }
-}
-
 static gboolean
 deliver_to_output(VividFrameDelivery* delivery, Output* output)
 {
@@ -3465,14 +3440,7 @@ client_rebind_output(Client* client, Output* output)
                   output->output_id,
                   vivid_producer_renderer_generation(output_renderer(output)),
                   error ? error->message : "unknown rebind preparation error");
-        if (first_frame.acquire_sync_fd >= 0) {
-            close(first_frame.acquire_sync_fd);
-            first_frame.acquire_sync_fd = -1;
-        }
-        complete_unsent_worker_frame(output,
-                                     first_frame.renderer_instance_id,
-                                     first_frame.release_point,
-                                     "rebind-prepare-failed");
+        vivid_frame_discard(output_renderer(output), &first_frame);
         output_release_buffers(&candidate);
         g_clear_error(&error);
         return prepare_state == OUTPUT_REBIND_PREPARE_NOT_READY
@@ -3499,14 +3467,7 @@ client_rebind_output(Client* client, Output* output)
 
     if (!send_bind_with_config(client, &candidate)) {
         output->needs_renderer_rebind = TRUE;
-        if (first_frame.acquire_sync_fd >= 0) {
-            close(first_frame.acquire_sync_fd);
-            first_frame.acquire_sync_fd = -1;
-        }
-        complete_unsent_worker_frame(output,
-                                     first_frame.renderer_instance_id,
-                                     first_frame.release_point,
-                                     "bind-config-send-failed");
+        vivid_frame_discard(output_renderer(output), &first_frame);
         output_release_buffers(&candidate);
         return OUTPUT_REBIND_RESULT_FAILED;
     }
@@ -3534,14 +3495,7 @@ client_rebind_output(Client* client, Output* output)
         output->n_buffers == 0 &&
         candidate.memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF;
     if (defer_cold_first_frame) {
-        if (first_frame.acquire_sync_fd >= 0) {
-            close(first_frame.acquire_sync_fd);
-            first_frame.acquire_sync_fd = -1;
-        }
-        complete_unsent_worker_frame(output,
-                                     first_frame.renderer_instance_id,
-                                     first_frame.release_point,
-                                     "cold-bind-defers-first-frame");
+        vivid_frame_discard(output_renderer(output), &first_frame);
 
         output_release_buffers(output);
         *output = candidate;
@@ -3888,12 +3842,7 @@ route_send_frame(RenderRoute* route)
     for (guint i = 0; i < outputs->len; i++) {
         Output* output = g_ptr_array_index(outputs, i);
         if (!output_has_buffer_index(output, frame.buffer_index)) {
-            if (frame.acquire_sync_fd >= 0)
-                close(frame.acquire_sync_fd);
-            complete_unsent_worker_frame(output,
-                                         frame.renderer_instance_id,
-                                         frame.release_point,
-                                         "route-buffer-mismatch");
+            vivid_frame_discard(route->renderer, &frame);
             return FALSE;
         }
     }
@@ -4092,6 +4041,13 @@ route_frame_tick(RenderRoute* route)
                  output->memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF))
                 return route_send_frame(route);
         }
+
+        /* Frames produced before the worker receives PAUSE still own pool
+         * slots. Return them without disturbing the last presented image,
+         * or the worker can block on a full pool before it handles RESUME. */
+        VividProducerRendererFrame frame;
+        while (vivid_producer_renderer_next_dmabuf_frame(route->renderer, &frame))
+            vivid_frame_discard(route->renderer, &frame);
     }
     return G_SOURCE_CONTINUE;
 }

@@ -112,19 +112,35 @@ wait_for_release(VividFrameDelivery* delivery, ConsumerRelease* release)
 }
 
 static void
+complete_worker_frame(VividProducerRenderer* renderer, const VividProducerRendererFrame* frame)
+{
+    g_autoptr(GError) error = NULL;
+    if (!vivid_producer_renderer_complete_frame_release(renderer,
+                                                        frame->renderer_instance_id,
+                                                        frame->release_point,
+                                                        &error)) {
+        g_warning("VividProducer: worker release failed instance=%" G_GUINT64_FORMAT
+                  " point=%" G_GUINT64_FORMAT ": %s",
+                  frame->renderer_instance_id, frame->release_point, error->message);
+    }
+}
+
+void
+vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame* frame)
+{
+    if (frame->acquire_sync_fd >= 0) {
+        close(frame->acquire_sync_fd);
+        frame->acquire_sync_fd = -1;
+    }
+    if (frame->release_point)
+        complete_worker_frame(renderer, frame);
+}
+
+static void
 complete_delivery(VividFrameDelivery* delivery)
 {
     if (delivery->renderer) {
-        const VividProducerRendererFrame* frame = &delivery->frame;
-        g_autoptr(GError) error = NULL;
-        if (!vivid_producer_renderer_complete_frame_release(delivery->renderer,
-                                                            frame->renderer_instance_id,
-                                                            frame->release_point,
-                                                            &error)) {
-            g_warning("VividProducer: worker release failed instance=%" G_GUINT64_FORMAT
-                      " point=%" G_GUINT64_FORMAT ": %s",
-                      frame->renderer_instance_id, frame->release_point, error->message);
-        }
+        complete_worker_frame(delivery->renderer, &delivery->frame);
         vivid_producer_renderer_free(delivery->renderer);
     }
     g_free(delivery);
