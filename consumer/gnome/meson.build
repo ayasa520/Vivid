@@ -2,6 +2,7 @@ project(
   'vivid-consumer',
   version: '1.0.0',
   license: 'GPL-3.0-or-later',
+  default_options: ['buildtype=debugoptimized'],
   meson_version: '>= 0.57.0'
 )
 
