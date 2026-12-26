@@ -61,6 +61,7 @@ typedef struct {
     bool retired;
     bool has_config;
     VividWaylandLayout layout;
+    GLenum texture_target;
     uint32_t n_buffers;
     VividWaylandBoundBuffer buffers[VIVID_WAYLAND_MAX_BUFFERS];
 } VividWaylandGeneration;

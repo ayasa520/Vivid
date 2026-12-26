@@ -63,9 +63,7 @@ typedef struct {
     bool native_fence_export_logged;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;
     GLuint program;
-    GLint loc_pos;
-    GLint loc_uv;
-    GLint loc_tex;
+    GLuint external_program;
     bool ready;
     VividWaylandGpuIdentity identity;
 } VividWaylandEgl;
@@ -85,6 +83,7 @@ EGLImageKHR vivid_wayland_egl_import_image(VividWaylandEgl* egl,
                                            size_t error_size);
 GLuint vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
                                         EGLImageKHR image,
+                                        GLenum* texture_target,
                                         char* error,
                                         size_t error_size);
 void vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image);
@@ -96,6 +95,7 @@ void vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image);
  */
 bool vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
                                   GLuint texture,
+                                  GLenum texture_target,
                                   int surface_w,
                                   int surface_h,
                                   int buffer_w,

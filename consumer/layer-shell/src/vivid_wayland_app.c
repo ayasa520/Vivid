@@ -527,8 +527,8 @@ vivid_wayland_output_present(VividWaylandOutput* output)
         for (uint32_t p = 0; p < buffer->n_planes; p++)
             vivid_wayland_close_fd(&buffer->planes[p].fd);
         buffer->gl_texture =
-            vivid_wayland_egl_create_texture(&output->app->egl, buffer->egl_image, error,
-                                             sizeof(error));
+            vivid_wayland_egl_create_texture(&output->app->egl, buffer->egl_image,
+                                             &generation->texture_target, error, sizeof(error));
         if (!buffer->gl_texture) {
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
             vivid_wayland_signal_release_syncobj(generation->render_node,
@@ -545,6 +545,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
     bool drawn = vivid_wayland_egl_draw_frame(&output->app->egl,
                                               buffer->gl_texture,
+                                              generation->texture_target,
                                               surface_w,
                                               surface_h,
                                               generation->width,
@@ -605,7 +606,8 @@ draw_clear_placeholder(VividWaylandOutput* output)
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
     const VividWaylandLayout placeholder = { 0 };
-    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, &placeholder);
+    vivid_wayland_egl_draw_frame(&output->app->egl, 0, GL_TEXTURE_2D,
+                                  surface_w, surface_h, 1, 1, &placeholder);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
 }

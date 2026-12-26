@@ -76,7 +76,7 @@ static const char* k_vert_src =
 static const char* k_frag_src =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
-    "uniform sampler2D u_tex;\n"
+    "uniform VIVID_SAMPLER u_tex;\n"
     "void main() {\n"
     "  gl_FragColor = texture2D(u_tex, v_uv);\n"
     "}\n";
@@ -100,10 +100,11 @@ has_ext(const char* haystack, const char* needle)
 }
 
 static GLuint
-compile_shader(GLenum type, const char* src)
+compile_shader(GLenum type, const char* prefix, const char* src)
 {
     GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &src, NULL);
+    const char* sources[] = { prefix, src };
+    glShaderSource(shader, 2, sources, NULL);
     glCompileShader(shader);
     GLint ok = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -118,10 +119,13 @@ compile_shader(GLenum type, const char* src)
 }
 
 static GLuint
-link_program(void)
+link_program(GLenum target)
 {
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, k_vert_src);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, k_frag_src);
+    const char* prefix = target == GL_TEXTURE_EXTERNAL_OES
+        ? "#extension GL_OES_EGL_image_external : require\n#define VIVID_SAMPLER samplerExternalOES\n"
+        : "#define VIVID_SAMPLER sampler2D\n";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, "", k_vert_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, prefix, k_frag_src);
     if (!vs || !fs) {
         if (vs)
             glDeleteShader(vs);
@@ -146,6 +150,9 @@ link_program(void)
         glDeleteProgram(program);
         return 0;
     }
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "u_tex"), 0);
+    glUseProgram(0);
     return program;
 }
 
@@ -234,6 +241,15 @@ fill_gpu_identity(VividWaylandEgl* egl)
     }
 }
 
+static void
+init_gl_resources(VividWaylandEgl* egl)
+{
+    egl->program = link_program(GL_TEXTURE_2D);
+    egl->image_target_texture =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    fill_gpu_identity(egl);
+}
+
 bool
 vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
 {
@@ -317,15 +333,7 @@ vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
         vivid_wayland_warn("surfaceless eglMakeCurrent failed egl=0x%x; caps probe will retry after the first window surface",
                            eglGetError());
     } else {
-        egl->program = link_program();
-        egl->image_target_texture =
-            (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-        fill_gpu_identity(egl);
-        if (egl->program) {
-            egl->loc_pos = 0;
-            egl->loc_uv = 1;
-            egl->loc_tex = glGetUniformLocation(egl->program, "u_tex");
-        }
+        init_gl_resources(egl);
     }
 
     egl->ready = true;
@@ -346,6 +354,8 @@ vivid_wayland_egl_finish(VividWaylandEgl* egl)
         if (egl->display != EGL_NO_DISPLAY && egl->context != EGL_NO_CONTEXT)
             eglMakeCurrent(egl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl->context);
         glDeleteProgram(egl->program);
+        glDeleteProgram(egl->external_program);
+        egl->external_program = 0;
         egl->program = 0;
     }
     if (egl->display != EGL_NO_DISPLAY) {
@@ -376,18 +386,8 @@ vivid_wayland_egl_make_current(VividWaylandEgl* egl, EGLSurface surface)
         vivid_wayland_warn("eglMakeCurrent failed egl=0x%x", eglGetError());
         return false;
     }
-    if (!egl->program) {
-        egl->program = link_program();
-        egl->image_target_texture =
-            (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-        if (!egl->identity.render_node[0])
-            fill_gpu_identity(egl);
-        if (egl->program) {
-            egl->loc_pos = 0;
-            egl->loc_uv = 1;
-            egl->loc_tex = glGetUniformLocation(egl->program, "u_tex");
-        }
-    }
+    if (!egl->program)
+        init_gl_resources(egl);
     return egl->program != 0;
 }
 
@@ -794,9 +794,27 @@ vivid_wayland_egl_import_image(VividWaylandEgl* egl,
     return image;
 }
 
+static GLenum
+bind_image(VividWaylandEgl* egl, EGLImageKHR image, GLenum target, GLuint* texture)
+{
+    glGenTextures(1, texture);
+    glBindTexture(target, *texture);
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    egl->image_target_texture(target, image);
+    const GLenum result = glGetError();
+    glBindTexture(target, 0);
+    if (result != GL_NO_ERROR)
+        glDeleteTextures(1, texture);
+    return result;
+}
+
 GLuint
 vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
                                  EGLImageKHR image,
+                                 GLenum* texture_target,
                                  char* error,
                                  size_t error_size)
 {
@@ -805,25 +823,28 @@ vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
             snprintf(error, error_size, "glEGLImageTargetTexture2DOES unavailable");
         return 0;
     }
+
+    /* A foreign buffer may require external sampling even when the same
+     * format works as a 2D texture locally. All slots in a generation have
+     * the same layout. Keep the sampler choice local to that generation. */
+    GLenum target = *texture_target ? *texture_target : GL_TEXTURE_2D;
     GLuint texture = 0;
-    glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    egl->image_target_texture(GL_TEXTURE_2D, image);
-    GLenum gl_error = glGetError();
-    glBindTexture(GL_TEXTURE_2D, 0);
-    if (gl_error != GL_NO_ERROR) {
+    GLenum result = bind_image(egl, image, target, &texture);
+    if (result == GL_INVALID_OPERATION && !*texture_target &&
+        has_ext((const char*)glGetString(GL_EXTENSIONS), "GL_OES_EGL_image_external")) {
+        target = GL_TEXTURE_EXTERNAL_OES;
+        if (!egl->external_program)
+            egl->external_program = link_program(target);
+        if (egl->external_program)
+            result = bind_image(egl, image, target, &texture);
+    }
+    if (result != GL_NO_ERROR) {
         if (error && error_size)
-            snprintf(error,
-                     error_size,
-                     "glEGLImageTargetTexture2DOES failed with GL error 0x%x",
-                     gl_error);
-        glDeleteTextures(1, &texture);
+            snprintf(error, error_size, "glEGLImageTargetTexture2DOES failed with GL error 0x%x",
+                     result);
         return 0;
     }
+    *texture_target = target;
     return texture;
 }
 
@@ -840,6 +861,7 @@ vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image)
 bool
 vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
                              GLuint texture,
+                             GLenum texture_target,
                              int surface_w,
                              int surface_h,
                              int buffer_w,
@@ -912,10 +934,9 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
         u0, v1, u1, v1, u0, v0, u1, v0,
     };
 
-    glUseProgram(egl->program);
+    glUseProgram(texture_target == GL_TEXTURE_EXTERNAL_OES ? egl->external_program : egl->program);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glUniform1i(egl->loc_tex, 0);
+    glBindTexture(texture_target, texture);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
@@ -923,7 +944,7 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(texture_target, 0);
     glUseProgram(0);
     /*
      * Deliberately no glFinish() here. The draw is queued behind the
