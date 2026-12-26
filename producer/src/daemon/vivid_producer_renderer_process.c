@@ -1675,18 +1675,20 @@ vivid_producer_renderer_complete_frame_release(
         g_mutex_unlock(&renderer->release_lock);
         return TRUE;
     }
-    guint64* completed = g_new(guint64, 1);
-    *completed = release_point;
-    g_hash_table_add(renderer->completed_release_points, completed);
-    guint64 next = renderer->last_signaled_release_point + 1;
-    guint64 highest = renderer->last_signaled_release_point;
-    while (g_hash_table_contains(renderer->completed_release_points, &next)) {
-        g_hash_table_remove(renderer->completed_release_points, &next);
-        highest = next++;
-    }
-    if (highest == renderer->last_signaled_release_point) {
+    /* The reaper completes frames in order. An unsent frame can finish on
+     * the producer loop ahead of it and must wait for the missing point. */
+    if (release_point != renderer->last_signaled_release_point + 1) {
+        guint64* completed = g_new(guint64, 1);
+        *completed = release_point;
+        g_hash_table_add(renderer->completed_release_points, completed);
         g_mutex_unlock(&renderer->release_lock);
         return TRUE;
+    }
+    guint64 highest = release_point;
+    if (g_hash_table_size(renderer->completed_release_points)) {
+        guint64 next = highest + 1;
+        while (g_hash_table_remove(renderer->completed_release_points, &next))
+            highest = next++;
     }
     if (!renderer_signal_point(renderer, highest, error)) {
         g_mutex_unlock(&renderer->release_lock);

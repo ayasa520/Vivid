@@ -19,11 +19,6 @@ typedef struct
     size_t payload_length;
 } VividRendererOutboxItem;
 
-typedef struct
-{
-    VividRendererProcessFrame frame;
-} VividRendererQueuedFrame;
-
 struct _VividRendererProcess
 {
     const VividRendererDescriptor* descriptor;
@@ -68,7 +63,9 @@ struct _VividRendererProcess
     gint timeline_fd;
     gint timeline_drm_fd;
     guint32 timeline_handle;
-    GQueue frames;
+    VividRendererProcessFrame frames[VIVID_RENDERER_MAX_POOL_BUFFERS];
+    guint frame_head;
+    guint frame_count;
     guint64 last_frame_sequence;
     guint64 last_release_point;
     GMutex timeline_lock;
@@ -611,32 +608,17 @@ vivid_renderer_process_frame_clear(VividRendererProcessFrame* frame)
     frame->acquire_sync_fd = -1;
 }
 
-static void
-queued_frame_free(VividRendererQueuedFrame* queued)
-{
-    if (!queued)
-        return;
-    vivid_renderer_process_frame_clear(&queued->frame);
-    g_free(queued);
-}
-
 static gboolean
 store_frame(VividRendererProcess* process, VividRendererPacket* packet)
 {
-    /*
-     * A correct worker cannot have more unpublished frames than negotiated
-     * pool slots because each slot remains timeline-owned until the consumer
-     * releases it. Enforce that invariant before stealing the acquire fence so
-     * a malformed or compromised worker cannot turn the daemon queue into
-     * unbounded memory and FD growth.
-     */
-    if (process->pool.n_buffers == 0 ||
-        g_queue_get_length(&process->frames) >= process->pool.n_buffers) {
+    /* Each outstanding frame owns a pool slot until release. The pool size
+     * bounds the FIFO even if a worker publishes faster than we consume. */
+    if (process->frame_count >= process->pool.n_buffers)
         return FALSE;
-    }
 
-    VividRendererQueuedFrame* queued = g_new0(VividRendererQueuedFrame, 1);
-    queued->frame = (VividRendererProcessFrame) {
+    const guint tail = (process->frame_head + process->frame_count) % G_N_ELEMENTS(process->frames);
+    VividRendererProcessFrame* frame = &process->frames[tail];
+    *frame = (VividRendererProcessFrame) {
         .pool_generation = vivid_renderer_wire_read_u64(
             packet->payload + VIVID_RENDERER_FRAME_READY_POOL_GENERATION_OFFSET),
         .buffer_index = vivid_renderer_wire_read_u32(
@@ -651,18 +633,17 @@ store_frame(VividRendererProcess* process, VividRendererPacket* packet)
             packet->payload + VIVID_RENDERER_FRAME_READY_RELEASE_POINT_OFFSET),
         .acquire_sync_fd = vivid_renderer_packet_steal_fd(packet, 0),
     };
-    if (queued->frame.pool_generation != process->pool.generation ||
-        queued->frame.buffer_index >= process->pool.n_buffers ||
-        queued->frame.sequence == 0 || queued->frame.release_point == 0 ||
-        queued->frame.acquire_sync_fd < 0 ||
-        queued->frame.sequence <= process->last_frame_sequence ||
-        queued->frame.release_point <= process->last_release_point) {
-        queued_frame_free(queued);
+    if (frame->pool_generation != process->pool.generation ||
+        frame->buffer_index >= process->pool.n_buffers ||
+        frame->acquire_sync_fd < 0 ||
+        frame->sequence <= process->last_frame_sequence ||
+        frame->release_point <= process->last_release_point) {
+        vivid_renderer_process_frame_clear(frame);
         return FALSE;
     }
-    process->last_frame_sequence = queued->frame.sequence;
-    process->last_release_point = queued->frame.release_point;
-    g_queue_push_tail(&process->frames, queued);
+    process->last_frame_sequence = frame->sequence;
+    process->last_release_point = frame->release_point;
+    process->frame_count++;
     return TRUE;
 }
 
@@ -765,7 +746,7 @@ process_accept_packet(VividRendererProcess* process, VividRendererPacket* packet
                     process->pool.generation,
                     process->last_frame_sequence,
                     process->last_release_point,
-                    g_queue_get_length(&process->frames));
+                    process->frame_count);
         }
         if (!process->first_frame_seen) {
             process->first_frame_seen = TRUE;
@@ -1100,8 +1081,9 @@ process_group_exists(const VividRendererProcess* process)
 static void
 process_clear_pool(VividRendererProcess* process)
 {
-    while (!g_queue_is_empty(&process->frames))
-        queued_frame_free(g_queue_pop_head(&process->frames));
+    VividRendererProcessFrame frame;
+    while (vivid_renderer_process_take_frame(process, &frame))
+        vivid_renderer_process_frame_clear(&frame);
     vivid_renderer_process_pool_clear(&process->pool);
 }
 
@@ -1317,7 +1299,6 @@ vivid_renderer_process_new_spawned(
         process->observer = *observer;
     process->observer_data = observer_data;
     g_queue_init(&process->outbox);
-    g_queue_init(&process->frames);
     g_mutex_init(&process->timeline_lock);
     process_pool_init(&process->pool);
     process->partial_log_line = g_string_new(NULL);
@@ -1730,21 +1711,20 @@ gboolean
 vivid_renderer_process_take_frame(VividRendererProcess* process,
                                   VividRendererProcessFrame* out_frame)
 {
-    if (!process || !out_frame)
+    if (!process || !out_frame || process->frame_count == 0)
         return FALSE;
-    VividRendererQueuedFrame* queued = g_queue_pop_head(&process->frames);
-    if (!queued)
-        return FALSE;
-    *out_frame = queued->frame;
-    queued->frame.acquire_sync_fd = -1;
-    g_free(queued);
+    VividRendererProcessFrame* frame = &process->frames[process->frame_head];
+    *out_frame = *frame;
+    frame->acquire_sync_fd = -1;
+    process->frame_head = (process->frame_head + 1) % G_N_ELEMENTS(process->frames);
+    process->frame_count--;
     return TRUE;
 }
 
 guint
 vivid_renderer_process_pending_frame_count(const VividRendererProcess* process)
 {
-    return process ? process->frames.length : 0;
+    return process ? process->frame_count : 0;
 }
 
 guint64
