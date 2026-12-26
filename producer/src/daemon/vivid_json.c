@@ -3,6 +3,16 @@
 #include <errno.h>
 #include <math.h>
 
+gchar*
+vivid_json_quote_string(const gchar* text)
+{
+    /* Diagnostics can contain filenames and byte-limited worker messages.
+     * C string escapes for those bytes are not valid in a JSON response. */
+    g_autofree gchar* valid = g_utf8_make_valid(text, -1);
+    g_autoptr(JsonNode) node = json_node_init_string(json_node_alloc(), valid);
+    return json_to_string(node, FALSE);
+}
+
 static JsonNode*
 value_member(const JsonObject* object, const gchar* key)
 {

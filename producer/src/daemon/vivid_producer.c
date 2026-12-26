@@ -1282,11 +1282,11 @@ send_control_error(Client* client,
                    guint64 request_id,
                    const gchar* message)
 {
-    g_autofree gchar* escaped =
-        g_strescape(message ? message : "invalid control request", NULL);
+    g_autofree gchar* quoted =
+        vivid_json_quote_string(message ? message : "invalid control request");
     g_autofree gchar* json =
         g_strdup_printf("{\"%s\":false,\"%s\":%u,\"%s\":%"
-                        G_GUINT64_FORMAT ",\"%s\":%u,\"%s\":\"%s\"}",
+                        G_GUINT64_FORMAT ",\"%s\":%u,\"%s\":%s}",
                         VIVID_JSON_CONTROL_ENVELOPE_OK,
                         VIVID_JSON_CONTROL_ENVELOPE_REQUEST_OPCODE,
                         request_opcode,
@@ -1295,7 +1295,7 @@ send_control_error(Client* client,
                         VIVID_JSON_CONTROL_ENVELOPE_CODE,
                         code,
                         VIVID_JSON_CONTROL_ENVELOPE_MESSAGE,
-                        escaped);
+                        quoted);
     return send_control_json(client, VIVID_DISPLAY_CONTROL_ERROR, json);
 }
 
@@ -1460,16 +1460,16 @@ send_display_error(Client* client, guint code, gboolean fatal, const gchar* form
               fatal ? "true" : "false",
               message ? message : "(none)");
 
-    g_autofree gchar* escaped =
-        g_strescape(message ? message : "display producer error", NULL);
+    g_autofree gchar* quoted =
+        vivid_json_quote_string(message ? message : "display producer error");
     g_autofree gchar* json =
-        g_strdup_printf("{\"%s\":%u,\"%s\":%s,\"%s\":\"%s\"}",
+        g_strdup_printf("{\"%s\":%u,\"%s\":%s,\"%s\":%s}",
                         VIVID_JSON_EVT_ERROR_CODE,
                         code,
                         VIVID_JSON_EVT_ERROR_FATAL,
                         fatal ? "true" : "false",
                         VIVID_JSON_EVT_ERROR_MESSAGE,
-                        escaped);
+                        quoted);
     return send_json_frame(client, VIVID_DISPLAY_EVT_ERROR, json);
 }
 

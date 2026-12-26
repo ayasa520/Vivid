@@ -1,6 +1,19 @@
 #include "../vivid_json.h"
 
 static void
+test_quoted_diagnostics(void)
+{
+    const gchar* message = "Could not load \"雪山/Ångström\".\n\tC:\\media\x01";
+    g_autofree gchar* quoted = vivid_json_quote_string(message);
+    g_autoptr(JsonNode) decoded = json_from_string(quoted, NULL);
+    g_assert_nonnull(decoded);
+    g_assert_cmpstr(json_node_get_string(decoded), ==, message);
+
+    g_autofree gchar* truncated = vivid_json_quote_string("scene: \xe9");
+    g_assert_cmpstr(truncated, ==, "\"scene: \ufffd\"");
+}
+
+static void
 test_optional_members(void)
 {
     g_autoptr(JsonNode) root = json_from_string(
@@ -38,6 +51,7 @@ int
 main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/json/quoted-diagnostics", test_quoted_diagnostics);
     g_test_add_func("/json/optional-members", test_optional_members);
     g_test_add_func("/json/unsigned-values", test_unsigned_values);
     return g_test_run();
