@@ -15,6 +15,7 @@ typedef struct
 {
     GMainLoop* loop;
     gboolean saw_frame;
+    gboolean closed;
 } TestContext;
 
 static void
@@ -52,6 +53,15 @@ on_frame(VividDisplayConsumerReceiver* receiver,
     close(fd);
 
     ctx->saw_frame = TRUE;
+}
+
+static void
+on_closed(VividDisplayConsumerReceiver* receiver, gpointer user_data)
+{
+    TestContext* ctx = user_data;
+    assert(ctx->saw_frame);
+    assert(!vivid_display_consumer_receiver_get_running(receiver));
+    ctx->closed = TRUE;
     g_main_loop_quit(ctx->loop);
 }
 
@@ -106,6 +116,7 @@ main(void)
     ctx.loop = g_main_loop_new(NULL, FALSE);
 
     g_signal_connect(receiver, "frame", G_CALLBACK(on_frame), &ctx);
+    g_signal_connect(receiver, "closed", G_CALLBACK(on_closed), &ctx);
     g_signal_connect(receiver, "protocol-error", G_CALLBACK(on_protocol_error), &ctx);
     assert(vivid_display_consumer_receiver_start(receiver));
 
@@ -118,10 +129,14 @@ main(void)
                                      send_fds,
                                      1) == 0);
 
-    g_timeout_add(1000, on_timeout, &ctx);
+    /* Make the final frame and hangup visible in the same poll cycle. */
+    close(sockets[0]);
+    const guint timeout_id = g_timeout_add(1000, on_timeout, &ctx);
     g_main_loop_run(ctx.loop);
 
     assert(ctx.saw_frame);
+    assert(ctx.closed);
+    g_source_remove(timeout_id);
 
     vivid_display_consumer_receiver_stop(receiver);
     g_object_unref(receiver);
@@ -130,7 +145,6 @@ main(void)
     g_main_loop_unref(ctx.loop);
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    close(sockets[0]);
     if (sockets[1] >= 0)
         close(sockets[1]);
 

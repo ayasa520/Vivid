@@ -150,33 +150,28 @@ receiver_fd_ready(gint         fd,
 {
     VividDisplayConsumerReceiver* self = VIVID_DISPLAY_CONSUMER_RECEIVER(user_data);
 
-    if ((condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) != 0) {
-        self->source_id = 0;
-        receiver_clear_recv_state(self);
-        g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
-        return G_SOURCE_REMOVE;
-    }
-
-    for (;;) {
-        const int result = vivid_display_recv_frame_nonblocking(fd, self->recv_state);
-
+    /* A peer can close after writing its last FRAME_READY. Drain readable
+     * messages even on hangup so their release objects reach the consumer. */
+    int result = 0;
+    while ((condition & G_IO_IN) && !(condition & G_IO_NVAL)) {
+        result = vivid_display_recv_frame_nonblocking(fd, self->recv_state);
         if (result == VIVID_DISPLAY_CODEC_FRAME_NEED_IO)
             return G_SOURCE_CONTINUE;
+        if (result != VIVID_DISPLAY_CODEC_FRAME_DONE)
+            break;
 
-        if (result == VIVID_DISPLAY_CODEC_FRAME_DONE) {
-            emit_complete_frame(self);
-            receiver_clear_recv_state(self);
-            continue;
-        }
-
-        self->source_id = 0;
+        emit_complete_frame(self);
         receiver_clear_recv_state(self);
-        emit_protocol_error(self,
-                            result,
-                            g_strerror(result < 0 ? -result : result));
-        g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
-        return G_SOURCE_REMOVE;
+        if (self->source_id == 0)
+            return G_SOURCE_REMOVE;
     }
+
+    self->source_id = 0;
+    receiver_clear_recv_state(self);
+    if (result < 0 && result != -ECONNRESET)
+        emit_protocol_error(self, result, g_strerror(-result));
+    g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
+    return G_SOURCE_REMOVE;
 }
 
 static void
