@@ -2853,7 +2853,7 @@ function createPropertyRow(property) {
   row.className = 'property-row';
   row.dataset.propertyName = property.name;
 
-  if (property.type === 'text') {
+  if (property.type === 'text' || property.type === 'label') {
     row.classList.add('is-text');
     const note = createMarkupElement(property.text, property.name, 'property-text rich-markup', app.selectedProject);
     row.append(note);
