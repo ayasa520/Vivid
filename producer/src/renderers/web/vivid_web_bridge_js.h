@@ -112,11 +112,12 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
 
     /* ---- wallpaperPropertyListener bridge ---- */
     var bridgeState = {
-        userProperties: {},
+        userProperties: null,
         generalProperties: {},
         paused: false,
     };
     var wallpaperPropertyListenerValue = window.wallpaperPropertyListener;
+    var deliveredUserProperties = null;
     var bridgeCallbacksReady = document.readyState === 'complete';
     var bridgeReplayPending = false;
     var bridgeReplayScheduled = false;
@@ -139,7 +140,31 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
     }
 
     function flushUserProperties() {
-        safeInvokeListener(getPropertyListener(), 'applyUserProperties', [bridgeState.userProperties]);
+        var listener = getPropertyListener();
+        var current = bridgeState.userProperties;
+        if (!current || current === deliveredUserProperties ||
+            !listener || typeof listener.applyUserProperties !== 'function')
+            return;
+
+        // The controller sends snapshots. Listeners expect a full snapshot
+        // once, then just the edits; reapplying a setting can reload media
+        // or rebuild a canvas. Keep a private copy as pages annotate entries.
+        var previous = deliveredUserProperties;
+        var changes = {};
+        // Projects can initialize dependent components in enumeration order.
+        var keys = Object.keys(current).sort();
+        for (var i = 0; i < keys.length; i++) {
+            var name = keys[i];
+            var entry = current[name];
+            var old = previous && previous[name];
+            if (previous && (old === entry || (old && entry && typeof entry === 'object' &&
+                old.value === entry.value && old.text === entry.text)))
+                continue;
+            changes[name] = entry && typeof entry === 'object' ? Object.assign({}, entry) : entry;
+        }
+        deliveredUserProperties = current;
+        if (!previous || Object.keys(changes).length)
+            safeInvokeListener(listener, 'applyUserProperties', [changes]);
     }
 
     function flushGeneralProperties() {
@@ -208,20 +233,15 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
             return wallpaperPropertyListenerValue;
         },
         set: function(value) {
+            if (wallpaperPropertyListenerValue !== value)
+                deliveredUserProperties = null;
             wallpaperPropertyListenerValue = value;
             scheduleBridgeReplay();
         },
     });
 
     window.__vividApplyUserProperties = function(payload) {
-        // Some listeners initialize dependent components as they enumerate
-        // the settings. Keep that order stable across inspector sorting,
-        // configuration reloads and edits from other controllers.
-        var properties = {};
-        var keys = payload && typeof payload === 'object' ? Object.keys(payload).sort() : [];
-        for (var i = 0; i < keys.length; i++)
-            properties[keys[i]] = payload[keys[i]];
-        bridgeState.userProperties = properties;
+        bridgeState.userProperties = payload && typeof payload === 'object' ? payload : {};
         if (!bridgeCallbacksReady) {
             scheduleBridgeReplay();
             return;
