@@ -492,20 +492,31 @@ consumer_dmabuf_caps_parse_modifiers(VividConsumerDmaBufCaps* caps, JsonObject* 
         }
         VividDmaBufModifierCap cap = {
             .fourcc = (guint32)fourcc,
-            .modifier = modifier,
+            .modifier = vivid_dmabuf_modifier_is_linear(modifier) ? DRM_FORMAT_MOD_LINEAR : modifier,
             .plane_count = (guint32)plane_count,
         };
         g_array_append_val(caps->modifiers, cap);
         uint32_array_append_unique(caps->fourccs, cap.fourcc);
-        vivid_dmabuf_peer_caps_add_modifier(
-            &caps->peer_caps,
-            cap.fourcc,
-            vivid_dmabuf_modifier_is_linear(cap.modifier) ? DRM_FORMAT_MOD_LINEAR : cap.modifier,
-            cap.plane_count);
-        if (vivid_dmabuf_modifier_is_linear(cap.modifier))
+        if (cap.modifier == DRM_FORMAT_MOD_LINEAR)
             uint32_array_append_unique(caps->implicit_linear_fourccs, cap.fourcc);
     }
     return TRUE;
+}
+
+static void
+add_implicit_linear_format(GArray* modifiers, guint32 fourcc)
+{
+    for (guint i = 0; i < modifiers->len; i++) {
+        const VividDmaBufModifierCap* cap = &g_array_index(modifiers, VividDmaBufModifierCap, i);
+        if (cap->fourcc == fourcc && cap->modifier == DRM_FORMAT_MOD_LINEAR && cap->plane_count == 1)
+            return;
+    }
+    const VividDmaBufModifierCap linear = {
+        .fourcc = fourcc,
+        .modifier = DRM_FORMAT_MOD_LINEAR,
+        .plane_count = 1,
+    };
+    g_array_append_val(modifiers, linear);
 }
 
 VividConsumerDmaBufCaps*
@@ -576,11 +587,6 @@ vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error)
     if (caps->peer_caps.color_caps == 0)
         caps->peer_caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
 
-    /*
-     * v2/v3 caps are authoritative. Empty format sets are logged and rejected
-     * instead of upgraded into a synthetic LINEAR path: CompatLinear is a
-     * negotiated scheme, not an old-client fallback.
-     */
     consumer_dmabuf_caps_parse_render_node_identity(caps);
 
     for (guint i = 0; i < caps->implicit_linear_fourccs->len; i++) {
@@ -594,10 +600,10 @@ vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error)
                 VIVID_JSON_DMABUF_CAPS_FOURCCS);
             return NULL;
         }
-        vivid_dmabuf_peer_caps_add_modifier(&caps->peer_caps, fourcc, DRM_FORMAT_MOD_LINEAR, 1);
+        add_implicit_linear_format(caps->modifiers, fourcc);
     }
 
-    if (caps->peer_caps.formats.n_modifiers == 0) {
+    if (caps->modifiers->len == 0) {
         vivid_set_buffer_error(error,
                                "consumer backend=%s sent dmabufCaps.version=%u but no importable "
                                "(fourcc, modifier, planeCount) tuples",
@@ -621,6 +627,10 @@ vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error)
         return NULL;
     }
 
+    /* Publish the view only after the last possible GArray reallocation.
+     * A consumer may advertise many more formats than any one renderer. */
+    caps->peer_caps.formats.modifiers = (const VividDmaBufModifierCap*)caps->modifiers->data;
+    caps->peer_caps.formats.n_modifiers = caps->modifiers->len;
     return g_steal_pointer(&caps);
 }
 

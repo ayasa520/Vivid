@@ -1095,45 +1095,14 @@ renderer_memory_preference_to_dmabuf_hints(VividProducerDmaBufMemoryPreference p
 }
 
 static void
-renderer_caps_to_peer_caps(const VividProducerRendererDmaBufCaps* renderer_caps,
-                           const VividGpuDevice*                  resolved_gpu,
-                           VividDmaBufPeerCaps*                   out_caps)
+dmabuf_log_peer_caps(const gchar*               label,
+                     const VividDmaBufPeerCaps* caps,
+                     gboolean                   details)
 {
-    vivid_dmabuf_peer_caps_init(out_caps);
-    if (!renderer_caps || !out_caps)
-        return;
-
-    if (resolved_gpu)
-        vivid_dmabuf_identity_from_gpu(&out_caps->identity, resolved_gpu);
-    out_caps->memory_hints =
-        renderer_memory_preference_to_dmabuf_hints(renderer_caps->memory_preference);
-    out_caps->sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
-    out_caps->color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
-
-    for (guint32 i = 0; i < renderer_caps->n_caps; i++) {
-        const VividProducerRendererDmaBufFormatCap* cap = &renderer_caps->caps[i];
-        if (cap->plane_count == 0 || cap->plane_count > VIVID_DISPLAY_DMABUF_MAX_PLANES)
-            continue;
-        vivid_dmabuf_peer_caps_add_modifier(out_caps,
-                                            cap->fourcc,
-                                            cap->modifier == DRM_FORMAT_MOD_INVALID
-                                                ? DRM_FORMAT_MOD_LINEAR
-                                                : cap->modifier,
-                                            cap->plane_count);
-    }
-}
-
-static void
-dmabuf_log_peer_caps(const gchar*              label,
-                     const VividDmaBufPeerCaps* caps)
-{
-    if (!caps)
-        return;
-
     g_message("VividProducer: %s DMA-BUF caps summary modifiers=%u relay=0x%x "
               "memory-hints=0x%x sync=0x%x color=0x%x drm=%u:%u render-node=%s "
               "blacklist=%u",
-              label ? label : "peer",
+              label,
               caps->formats.n_modifiers,
               caps->relay_modes,
               caps->memory_hints,
@@ -1143,11 +1112,14 @@ dmabuf_log_peer_caps(const gchar*              label,
               caps->identity.drm_render_minor,
               caps->identity.render_node[0] ? caps->identity.render_node : "(unknown)",
               caps->n_blacklist);
+    if (!details)
+        return;
+
     for (guint32 i = 0; i < caps->formats.n_modifiers; i++) {
         const VividDmaBufModifierCap* cap = &caps->formats.modifiers[i];
         g_message("VividProducer: %s DMA-BUF caps[%u] fourcc=0x%08x "
                   "modifier=0x%016" G_GINT64_MODIFIER "x planes=%u linear=%s",
-                  label ? label : "peer",
+                  label,
                   i,
                   cap->fourcc,
                   (guint64)cap->modifier,
@@ -1182,43 +1154,41 @@ output_negotiate_linear_dmabuf(Output*                                output,
         return FALSE;
     }
 
-    VividDmaBufPeerCaps producer_caps;
     VividProducerRendererDmaBufCaps renderer_caps = {0};
-    gboolean have_renderer_caps = FALSE;
+    VividDmaBufModifierCap formats[VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS];
+    VividDmaBufPeerCaps producer_caps = {
+        .formats.modifiers = formats,
+        .sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS,
+        .color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS,
+        .memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE,
+    };
+    vivid_dmabuf_identity_from_gpu(&producer_caps.identity, &resolved_gpu);
     if (request) {
-        have_renderer_caps =
-            vivid_producer_renderer_query_dmabuf_caps(output_renderer(output), &renderer_caps);
-        if (!have_renderer_caps) {
+        if (!vivid_producer_renderer_query_dmabuf_caps(output_renderer(output), &renderer_caps)) {
             vivid_set_buffer_error(error, "renderer did not publish DMA-BUF format caps");
             return FALSE;
         }
-        renderer_caps_to_peer_caps(&renderer_caps, &resolved_gpu, &producer_caps);
-    } else {
-        vivid_dmabuf_peer_caps_init(&producer_caps);
-        vivid_dmabuf_identity_from_gpu(&producer_caps.identity, &resolved_gpu);
-        producer_caps.memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
-        producer_caps.sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
-        producer_caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
-        vivid_dmabuf_peer_caps_add_modifier(&producer_caps,
-                                            fixed_fourcc,
-                                            DRM_FORMAT_MOD_LINEAR,
-                                            1);
-    }
-
-    if (restrict_fourcc && request) {
-        VividDmaBufPeerCaps restricted_caps;
-        restricted_caps = producer_caps;
-        restricted_caps.formats.n_modifiers = 0;
-        for (guint32 i = 0; i < producer_caps.formats.n_modifiers; i++) {
-            const VividDmaBufModifierCap* cap = &producer_caps.formats.modifiers[i];
-            if (cap->fourcc == fixed_fourcc) {
-                vivid_dmabuf_peer_caps_add_modifier(&restricted_caps,
-                                                    cap->fourcc,
-                                                    cap->modifier,
-                                                    cap->plane_count);
-            }
+        producer_caps.memory_hints =
+            renderer_memory_preference_to_dmabuf_hints(renderer_caps.memory_preference);
+        for (guint32 i = 0; i < renderer_caps.n_caps; i++) {
+            const VividProducerRendererDmaBufFormatCap* cap = &renderer_caps.caps[i];
+            if (cap->plane_count == 0 || cap->plane_count > VIVID_DISPLAY_DMABUF_MAX_PLANES ||
+                (restrict_fourcc && cap->fourcc != fixed_fourcc))
+                continue;
+            formats[producer_caps.formats.n_modifiers++] = (VividDmaBufModifierCap) {
+                .fourcc = cap->fourcc,
+                .modifier = vivid_dmabuf_modifier_is_linear(cap->modifier)
+                    ? DRM_FORMAT_MOD_LINEAR : cap->modifier,
+                .plane_count = cap->plane_count,
+            };
         }
-        producer_caps = restricted_caps;
+    } else {
+        formats[0] = (VividDmaBufModifierCap) {
+            .fourcc = fixed_fourcc,
+            .modifier = DRM_FORMAT_MOD_LINEAR,
+            .plane_count = 1,
+        };
+        producer_caps.formats.n_modifiers = 1;
     }
 
     if (!allow_optimized_modifier) {
@@ -1238,8 +1208,8 @@ output_negotiate_linear_dmabuf(Output*                                output,
                                                   entry->modifier);
     }
 
-    dmabuf_log_peer_caps("producer", &producer_caps);
-    dmabuf_log_peer_caps("consumer", &caps->peer_caps);
+    dmabuf_log_peer_caps("producer", &producer_caps, producer->config.debug_mode);
+    dmabuf_log_peer_caps("consumer", &caps->peer_caps, producer->config.debug_mode);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     VividDmaBufNegotiateError negotiate_error = VIVID_DMABUF_NEGOTIATE_ERROR_NONE;
@@ -1302,7 +1272,7 @@ output_negotiate_linear_dmabuf(Output*                                output,
               caps && caps->device_uuid && *caps->device_uuid
                   ? caps->device_uuid
                   : (consumer_uuid && *consumer_uuid ? consumer_uuid : "(unknown)"),
-              have_renderer_caps ? renderer_caps.n_caps : 0,
+              renderer_caps.n_caps,
               request ? request->n_allowed_fourccs : (restrict_fourcc ? 1u : 0u),
               scheme.fourcc,
               (guint64)scheme.modifier,

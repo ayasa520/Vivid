@@ -12,10 +12,11 @@
 #include <string.h>
 
 static VividDmaBufPeerCaps
-make_caps(guint8 uuid_byte)
+make_caps(guint8 uuid_byte, const VividDmaBufModifierCap* formats, guint32 count)
 {
-    VividDmaBufPeerCaps caps;
-    vivid_dmabuf_peer_caps_init(&caps);
+    VividDmaBufPeerCaps caps = {
+        .formats = {.modifiers = formats, .n_modifiers = count},
+    };
     memset(caps.identity.device_uuid, uuid_byte, sizeof(caps.identity.device_uuid));
     caps.memory_hints =
         VIVID_DMABUF_MEMORY_HINT_DEVICE_LOCAL | VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
@@ -36,12 +37,12 @@ static void
 test_same_device_prefers_non_linear(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
+    const VividDmaBufModifierCap formats[] = {
+        {DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1},
+        {DRM_FORMAT_ABGR8888, tiled, 1},
+    };
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -54,10 +55,10 @@ static void
 test_cross_device_forces_compat_linear(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0xaa);
-    VividDmaBufPeerCaps consumer = make_caps(0xbb);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0xaa, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0xbb, consumer_formats, G_N_ELEMENTS(consumer_formats));
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -72,10 +73,10 @@ test_cross_device_ignores_modifier_intersection(void)
 {
     const guint64 producer_tiled = 0x0100000000000001ull;
     const guint64 consumer_tiled = 0x0200000000000002ull;
-    VividDmaBufPeerCaps producer = make_caps(0xaa);
-    VividDmaBufPeerCaps consumer = make_caps(0xbb);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, producer_tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, consumer_tiled, 1);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, producer_tiled, 1}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, consumer_tiled, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0xaa, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0xbb, consumer_formats, G_N_ELEMENTS(consumer_formats));
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -90,12 +91,12 @@ static void
 test_blacklist_retries_to_linear(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
+    const VividDmaBufModifierCap formats[] = {
+        {DRM_FORMAT_ABGR8888, tiled, 1},
+        {DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1},
+    };
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     vivid_dmabuf_peer_caps_blacklist_modifier(&producer, DRM_FORMAT_ABGR8888, tiled);
 
     VividDmaBufNegotiatedScheme scheme = {0};
@@ -108,10 +109,10 @@ static void
 test_plane_count_mismatch_is_no_intersection(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 2);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 2}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, consumer_formats, G_N_ELEMENTS(consumer_formats));
 
     VividDmaBufNegotiateError error = VIVID_DMABUF_NEGOTIATE_ERROR_NONE;
     VividDmaBufNegotiatedScheme scheme = {0};
@@ -123,12 +124,11 @@ static void
 test_unknown_uuid_same_drm_identity_prefers_non_linear(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x00);
-    VividDmaBufPeerCaps consumer = make_caps(0x00);
+    const VividDmaBufModifierCap formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x00, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x00, formats, G_N_ELEMENTS(formats));
     set_drm_identity(&producer, 226, 128);
     set_drm_identity(&consumer, 226, 128);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -141,12 +141,12 @@ static void
 test_uuid_mismatch_overrides_same_drm_identity(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x99);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x99, consumer_formats, G_N_ELEMENTS(consumer_formats));
     set_drm_identity(&producer, 226, 128);
     set_drm_identity(&consumer, 226, 128);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -159,16 +159,16 @@ static void
 test_unknown_uuid_without_drm_identity_is_cross_device(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x00);
-    VividDmaBufPeerCaps consumer = make_caps(0x00);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x00, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x00, consumer_formats, G_N_ELEMENTS(consumer_formats));
     g_strlcpy(producer.identity.render_node,
               "/dev/dri/renderD128",
               sizeof(producer.identity.render_node));
     g_strlcpy(consumer.identity.render_node,
               "/dev/dri/renderD128",
               sizeof(consumer.identity.render_node));
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -181,11 +181,11 @@ static void
 test_missing_shadow_copy_rejects(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0xaa);
-    VividDmaBufPeerCaps consumer = make_caps(0xbb);
+    const VividDmaBufModifierCap producer_formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    const VividDmaBufModifierCap consumer_formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0xaa, producer_formats, G_N_ELEMENTS(producer_formats));
+    VividDmaBufPeerCaps consumer = make_caps(0xbb, consumer_formats, G_N_ELEMENTS(consumer_formats));
     consumer.relay_modes = 0;
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
 
     VividDmaBufNegotiateError error = VIVID_DMABUF_NEGOTIATE_ERROR_NONE;
     VividDmaBufNegotiatedScheme scheme = {0};
@@ -197,13 +197,13 @@ static void
 test_same_device_shadow_copy_prefers_non_linear(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
+    const VividDmaBufModifierCap formats[] = {
+        {DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1},
+        {DRM_FORMAT_ABGR8888, tiled, 1},
+    };
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     consumer.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -217,17 +217,10 @@ test_same_device_shadow_copy_prefers_non_linear(void)
 static void
 test_same_device_shadow_copy_allows_linear(void)
 {
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
+    const VividDmaBufModifierCap formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     consumer.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
-    vivid_dmabuf_peer_caps_add_modifier(&producer,
-                                        DRM_FORMAT_ABGR8888,
-                                        DRM_FORMAT_MOD_LINEAR,
-                                        1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer,
-                                        DRM_FORMAT_ABGR8888,
-                                        DRM_FORMAT_MOD_LINEAR,
-                                        1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -242,12 +235,11 @@ static void
 test_kde_egl_shadow_copy_caps_remain_host_visible(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
+    const VividDmaBufModifierCap formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     consumer.memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
     consumer.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -259,12 +251,11 @@ static void
 test_kde_vulkan_shadow_copy_uses_device_local_only_when_both_advertise(void)
 {
     const guint64 tiled = 0x0100000000000001ull;
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
+    const VividDmaBufModifierCap formats[] = {{DRM_FORMAT_ABGR8888, tiled, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     consumer.memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
     consumer.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
-    vivid_dmabuf_peer_caps_add_modifier(&producer, DRM_FORMAT_ABGR8888, tiled, 1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer, DRM_FORMAT_ABGR8888, tiled, 1);
 
     VividDmaBufNegotiatedScheme scheme = {0};
     assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
@@ -283,17 +274,10 @@ test_kde_vulkan_shadow_copy_uses_device_local_only_when_both_advertise(void)
 static void
 test_missing_sync_caps_rejects(void)
 {
-    VividDmaBufPeerCaps producer = make_caps(0x42);
-    VividDmaBufPeerCaps consumer = make_caps(0x42);
+    const VividDmaBufModifierCap formats[] = {{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1}};
+    VividDmaBufPeerCaps producer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(0x42, formats, G_N_ELEMENTS(formats));
     consumer.sync_caps = 0;
-    vivid_dmabuf_peer_caps_add_modifier(&producer,
-                                        DRM_FORMAT_ABGR8888,
-                                        DRM_FORMAT_MOD_LINEAR,
-                                        1);
-    vivid_dmabuf_peer_caps_add_modifier(&consumer,
-                                        DRM_FORMAT_ABGR8888,
-                                        DRM_FORMAT_MOD_LINEAR,
-                                        1);
 
     VividDmaBufNegotiateError error = VIVID_DMABUF_NEGOTIATE_ERROR_NONE;
     VividDmaBufNegotiatedScheme scheme = {0};
@@ -304,7 +288,7 @@ test_missing_sync_caps_rejects(void)
 static void
 test_extent_zero_is_unbounded(void)
 {
-    VividDmaBufPeerCaps caps = make_caps(0x42);
+    VividDmaBufPeerCaps caps = make_caps(0x42, NULL, 0);
 
     caps.extent_max_w = 0;
     caps.extent_max_h = 0;
@@ -315,7 +299,7 @@ test_extent_zero_is_unbounded(void)
 static void
 test_extent_limit_rejects_oversized_buffer(void)
 {
-    VividDmaBufPeerCaps caps = make_caps(0x42);
+    VividDmaBufPeerCaps caps = make_caps(0x42, NULL, 0);
 
     caps.extent_max_w = 1920;
     caps.extent_max_h = 1080;

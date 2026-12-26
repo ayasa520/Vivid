@@ -50,43 +50,6 @@ vivid_dmabuf_modifier_is_linear(guint64 modifier)
     return modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID;
 }
 
-void
-vivid_dmabuf_peer_caps_init(VividDmaBufPeerCaps* caps)
-{
-    if (caps)
-        memset(caps, 0, sizeof(*caps));
-}
-
-gboolean
-vivid_dmabuf_peer_caps_add_modifier(VividDmaBufPeerCaps* caps,
-                                    guint32               fourcc,
-                                    guint64               modifier,
-                                    guint32               plane_count)
-{
-    if (!caps || plane_count == 0)
-        return FALSE;
-
-    if (caps->formats.n_modifiers >= VIVID_DMABUF_NEGOTIATION_MAX_FORMAT_CAPS)
-        return FALSE;
-
-    for (guint32 i = 0; i < caps->formats.n_modifiers; i++) {
-        const VividDmaBufModifierCap* existing = &caps->formats.modifiers[i];
-        if (existing->fourcc == fourcc &&
-            existing->modifier == modifier &&
-            existing->plane_count == plane_count) {
-            return TRUE;
-        }
-    }
-
-    caps->formats.modifiers[caps->formats.n_modifiers++] =
-        (VividDmaBufModifierCap) {
-            .fourcc = fourcc,
-            .modifier = modifier,
-            .plane_count = plane_count,
-        };
-    return TRUE;
-}
-
 gboolean
 vivid_dmabuf_peer_caps_blacklist_modifier(VividDmaBufPeerCaps* caps,
                                           guint32               fourcc,

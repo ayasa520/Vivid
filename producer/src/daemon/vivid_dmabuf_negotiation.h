@@ -10,7 +10,6 @@
 
 #include <glib.h>
 
-#define VIVID_DMABUF_NEGOTIATION_MAX_FORMAT_CAPS 128u
 #define VIVID_DMABUF_NEGOTIATION_MAX_BLACKLIST 64u
 #define VIVID_DMABUF_DEVICE_UUID_BYTES 16u
 
@@ -24,7 +23,8 @@ typedef struct
 typedef struct
 {
     guint32 n_modifiers;
-    VividDmaBufModifierCap modifiers[VIVID_DMABUF_NEGOTIATION_MAX_FORMAT_CAPS];
+    /* Borrowed from the renderer query or the parsed consumer capabilities. */
+    const VividDmaBufModifierCap* modifiers;
 } VividDmaBufFormatCaps;
 
 typedef struct
@@ -128,11 +128,6 @@ typedef enum
 
 gboolean vivid_dmabuf_uuid_is_known(const guint8 uuid[VIVID_DMABUF_DEVICE_UUID_BYTES]);
 gboolean vivid_dmabuf_modifier_is_linear(guint64 modifier);
-void vivid_dmabuf_peer_caps_init(VividDmaBufPeerCaps* caps);
-gboolean vivid_dmabuf_peer_caps_add_modifier(VividDmaBufPeerCaps* caps,
-                                             guint32               fourcc,
-                                             guint64               modifier,
-                                             guint32               plane_count);
 gboolean vivid_dmabuf_peer_caps_blacklist_modifier(VividDmaBufPeerCaps* caps,
                                                    guint32               fourcc,
                                                    guint64               modifier);

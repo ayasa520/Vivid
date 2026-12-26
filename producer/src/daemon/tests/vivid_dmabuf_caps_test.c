@@ -58,6 +58,38 @@ test_explicit_modifier(void)
 }
 
 static void
+test_large_format_list(void)
+{
+    g_autoptr(GString) fields = g_string_new(
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"drm-syncobj-release\"],"
+        "\"implicitLinearFourccs\":[875713112],\"modifiers\":[");
+    for (guint i = 1; i <= 144; i++) {
+        g_string_append_printf(fields,
+                               "%s{\"fourcc\":875713112,\"modifier\":\"%u\",\"planeCount\":1}",
+                               i == 1 ? "" : ",", i);
+    }
+    g_string_append_c(fields, ']');
+
+    g_autoptr(GError) error = NULL;
+    g_autoptr(VividConsumerDmaBufCaps) caps = parse_caps(fields->str, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(caps);
+    const VividDmaBufModifierCap linear = {DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR, 1};
+    VividDmaBufPeerCaps producer = {
+        .formats = {.modifiers = &linear, .n_modifiers = 1},
+        .sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS,
+    };
+    producer.identity.device_uuid[0] = 1;
+    caps->peer_caps.identity = producer.identity;
+
+    VividDmaBufNegotiatedScheme scheme = {0};
+    g_assert_true(vivid_dmabuf_negotiate_pick(&producer, &caps->peer_caps, &scheme, NULL));
+    g_assert_cmpuint(scheme.modifier, ==, DRM_FORMAT_MOD_LINEAR);
+    g_assert_true(scheme.same_device);
+}
+
+static void
 test_reject_incomplete_caps(void)
 {
     const gchar* cases[] = {
@@ -83,6 +115,7 @@ main(int argc, char** argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/dmabuf-caps/linear", test_linear_import);
     g_test_add_func("/dmabuf-caps/explicit", test_explicit_modifier);
+    g_test_add_func("/dmabuf-caps/large-formats", test_large_format_list);
     g_test_add_func("/dmabuf-caps/incomplete", test_reject_incomplete_caps);
     return g_test_run();
 }
