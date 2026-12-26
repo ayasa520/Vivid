@@ -159,6 +159,11 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_json_test PRIVATE PkgConfig::JSON_GLIB m)
   add_test(NAME vivid_json COMMAND vivid_json_test)
 
+  add_executable(vivid_producer_config_test
+    tests/vivid_producer_config_test.c vivid_producer_config.c vivid_json.c)
+  target_link_libraries(vivid_producer_config_test PRIVATE PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_producer_config COMMAND vivid_producer_config_test)
+
   add_executable(vivid_frame_clock_test tests/vivid_frame_clock_test.c vivid_frame_clock.c)
   target_link_libraries(vivid_frame_clock_test PRIVATE PkgConfig::GLIB)
   add_test(NAME vivid_frame_clock COMMAND vivid_frame_clock_test)

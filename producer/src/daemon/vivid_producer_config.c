@@ -292,31 +292,22 @@ vivid_auto_policy_load(VividAutoPolicy* policy, JsonObject* object)
 }
 
 static void
-vivid_auto_policy_save(JsonBuilder* builder, const VividAutoPolicy* policy)
+vivid_auto_policy_save(JsonObject* entry, const VividAutoPolicy* policy)
 {
-    if (!builder || vivid_auto_policy_is_empty(policy))
+    if (vivid_auto_policy_is_empty(policy))
         return;
 
-    json_builder_set_member_name(builder, "auto-policy");
-    json_builder_begin_object(builder);
-    if (policy->has_playback_on_focus) {
-        json_builder_set_member_name(builder, "playback-on-focus");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_focus);
-    }
-    if (policy->has_playback_on_maximize_or_fullscreen) {
-        json_builder_set_member_name(builder, "playback-on-maximize-or-fullscreen");
-        json_builder_add_int_value(builder,
-                                   (gint)policy->playback_on_maximize_or_fullscreen);
-    }
-    if (policy->has_playback_on_audio) {
-        json_builder_set_member_name(builder, "playback-on-audio");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_audio);
-    }
-    if (policy->has_playback_on_battery) {
-        json_builder_set_member_name(builder, "playback-on-battery");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_battery);
-    }
-    json_builder_end_object(builder);
+    JsonObject* overrides = json_object_new();
+    if (policy->has_playback_on_focus)
+        json_object_set_int_member(overrides, "playback-on-focus", policy->playback_on_focus);
+    if (policy->has_playback_on_maximize_or_fullscreen)
+        json_object_set_int_member(overrides, "playback-on-maximize-or-fullscreen",
+                                   policy->playback_on_maximize_or_fullscreen);
+    if (policy->has_playback_on_audio)
+        json_object_set_int_member(overrides, "playback-on-audio", policy->playback_on_audio);
+    if (policy->has_playback_on_battery)
+        json_object_set_int_member(overrides, "playback-on-battery", policy->playback_on_battery);
+    json_object_set_object_member(entry, "auto-policy", overrides);
 }
 
 VividDisplayPrefs*
@@ -493,19 +484,7 @@ display_prefs_to_json_object(const VividDisplayPrefs* prefs)
         json_object_set_object_member(entry, "saved-projects", saved_projects);
     }
 
-    if (!vivid_auto_policy_is_empty(&prefs->auto_policy)) {
-        JsonBuilder* builder = json_builder_new();
-        vivid_auto_policy_save(builder, &prefs->auto_policy);
-        JsonNode* node = json_builder_get_root(builder);
-        if (node && JSON_NODE_HOLDS_OBJECT(node))
-            json_object_set_member(entry,
-                                   "auto-policy",
-                                   json_node_copy(node));
-        if (node)
-            json_node_unref(node);
-        g_object_unref(builder);
-    }
-
+    vivid_auto_policy_save(entry, &prefs->auto_policy);
     return entry;
 }
 
