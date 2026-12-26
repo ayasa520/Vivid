@@ -2573,19 +2573,6 @@ function syncSelectedProjectFromState() {
   renderInspector();
 }
 
-function buildValueMap(project, overrides = {}) {
-  const valueMap = {};
-  /*
-   * Conditions are evaluated against effective user-visible values, not the raw
-   * defaults from project.json. Persisted per-wallpaper overrides therefore win
-   * whenever a property condition references another property, matching the old
-   * Vivid Browse inspector semantics.
-   */
-  for (const property of project?.sceneProperties ?? [])
-    valueMap[property.name] = resolvePropertyValue(property, overrides);
-  return valueMap;
-}
-
 function isTruthy(value) {
   if (typeof value === 'boolean')
     return value;
@@ -2611,14 +2598,10 @@ function parseExpressionNumber(value) {
 }
 
 class SceneConditionParser {
-  constructor(project, expression, valueMap, enabledMap, stack) {
-    this.project = project;
-    this.expression = expression ?? '';
-    this.valueMap = valueMap;
-    this.enabledMap = enabledMap;
-    this.stack = stack;
+  constructor(expression, readProperty) {
+    this.expression = expression;
+    this.readProperty = readProperty;
     this.index = 0;
-    this.propertyMap = new Map((project?.sceneProperties ?? []).map(property => [property.name, property]));
   }
 
   parse() {
@@ -2723,12 +2706,8 @@ class SceneConditionParser {
         return true;
       if (identifier === 'false')
         return false;
-      const propertyName = this.consume('.value') ? identifier : identifier;
-      if (!this.isPropertyEnabled(propertyName))
-        return undefined;
-      return Object.prototype.hasOwnProperty.call(this.valueMap, propertyName)
-        ? this.valueMap[propertyName]
-        : undefined;
+      this.consume('.value');
+      return this.readProperty(identifier);
     }
 
     return this.parseNumber();
@@ -2799,55 +2778,44 @@ class SceneConditionParser {
       return left.trim() === right.trim();
     return isTruthy(left) === isTruthy(right);
   }
-
-  isPropertyEnabled(propertyName) {
-    if (!this.propertyMap.has(propertyName))
-      return false;
-    if (this.enabledMap.has(propertyName))
-      return this.enabledMap.get(propertyName);
-    if (this.stack.includes(propertyName))
-      return false;
-    const property = this.propertyMap.get(propertyName);
-    if (!property.condition) {
-      this.enabledMap.set(propertyName, true);
-      return true;
-    }
-    this.stack.push(propertyName);
-    const parser = new SceneConditionParser(
-      this.project,
-      property.condition,
-      this.valueMap,
-      this.enabledMap,
-      this.stack,
-    );
-    const result = parser.parse();
-    this.stack.pop();
-    this.enabledMap.set(propertyName, result);
-    return result;
-  }
 }
 
-function isPropertyVisible(project, property, valueMap, enabledMap = new Map()) {
-  if (!property)
-    return false;
-  if (!property.condition)
-    return true;
-  return new SceneConditionParser(project, property.condition, valueMap, enabledMap, []).parse();
+function createPropertyVisibility(project, overrides) {
+  const properties = new Map(project.sceneProperties.map(property => [property.name, property]));
+  const results = new Map();
+
+  function readProperty(name) {
+    const property = properties.get(name);
+    return property && isVisible(property) ? resolvePropertyValue(property, overrides) : undefined;
+  }
+
+  function isVisible(property) {
+    const condition = property.condition;
+    if (!condition)
+      return true;
+    if (results.has(condition))
+      return results.get(condition);
+
+    // A group and its controls often share an expression. Evaluate it once per
+    // edit, treating recursive references as disabled until evaluation finishes.
+    results.set(condition, false);
+    const visible = new SceneConditionParser(condition, readProperty).parse();
+    results.set(condition, visible);
+    return visible;
+  }
+  return isVisible;
 }
 
 function updateInspectorVisibility() {
   if (!app.selectedProject)
     return;
-  const valueMap = buildValueMap(app.selectedProject, app.selectedOverrides);
-  const enabledMap = new Map();
+  const isVisible = createPropertyVisibility(app.selectedProject, app.selectedOverrides);
   for (const section of app.propertySections) {
-    const groupVisible = section.groupProperty
-      ? isPropertyVisible(app.selectedProject, section.groupProperty, valueMap, enabledMap)
-      : true;
+    const groupVisible = !section.groupProperty || isVisible(section.groupProperty);
     let visibleRowCount = 0;
 
     for (const entry of section.rows) {
-      const visible = groupVisible && isPropertyVisible(app.selectedProject, entry.property, valueMap, enabledMap);
+      const visible = groupVisible && isVisible(entry.property);
       entry.row.classList.toggle('is-hidden', !visible);
       if (visible)
         visibleRowCount++;
