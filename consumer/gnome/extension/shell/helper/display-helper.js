@@ -627,6 +627,8 @@ const WEB_AUDIO_UPDATE_INTERVAL_MS = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INT
 const WEB_AUDIO_CAPTURE_POLL_INTERVAL_MS = 5;
 const WEB_AUDIO_CAPTURE_LATENCY_US = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INTERVAL_NS / 1000));
 const WEB_AUDIO_CAPTURE_BUFFER_US = WEB_AUDIO_CAPTURE_LATENCY_US * 2;
+// Allow two capture buffers of jitter before retiring the last spectrum.
+const WEB_AUDIO_CAPTURE_TIMEOUT_US = WEB_AUDIO_CAPTURE_BUFFER_US * 2;
 const WEB_AUDIO_CAPTURE_QUEUE_BUFFERS = Math.ceil(
     WEB_AUDIO_CAPTURE_BUFFER_US / WEB_AUDIO_CAPTURE_LATENCY_US
 );
@@ -1416,6 +1418,7 @@ class WebAudioVisualizerCapture {
         this._shouldRun = false;
         this._isAvailable = true;
         this._lastFrame = buildSilentWebAudioFrame();
+        this._lastSpectrumAtUs = null;
         this._spectrum = null;
         this._sampleRate = 0;
     }
@@ -1440,6 +1443,8 @@ class WebAudioVisualizerCapture {
 
         if (emitSilence)
             this._emitFrame(buildSilentWebAudioFrame());
+        else
+            this._lastFrame = buildSilentWebAudioFrame();
     }
 
     destroy() {
@@ -1539,8 +1544,17 @@ class WebAudioVisualizerCapture {
                 WEB_AUDIO_UPDATE_INTERVAL_MS,
                 () => {
                     const frame = this._spectrum.read();
-                    if (frame)
+                    if (frame) {
+                        this._lastSpectrumAtUs = GLib.get_monotonic_time();
                         this._emitFrame(frame);
+                    } else if (this._lastSpectrumAtUs !== null &&
+                        GLib.get_monotonic_time() - this._lastSpectrumAtUs >= WEB_AUDIO_CAPTURE_TIMEOUT_US) {
+                        // The renderer keeps analyzing its last snapshot until we replace it.
+                        // Retire it once and discard the PCM tail before a short packet resumes.
+                        this._lastSpectrumAtUs = null;
+                        this._spectrum = DisplayConsumer.AudioSpectrum.new(this._sampleRate);
+                        this._emitFrame(buildSilentWebAudioFrame());
+                    }
                     return GLib.SOURCE_CONTINUE;
                 }
             );
@@ -1591,6 +1605,8 @@ class WebAudioVisualizerCapture {
     }
 
     _scheduleRestart() {
+        if (this._lastSpectrumAtUs !== null)
+            this._emitFrame(buildSilentWebAudioFrame());
         this._teardownPipeline();
         if (!this._shouldRun || this._restartSourceId)
             return;
@@ -1627,6 +1643,7 @@ class WebAudioVisualizerCapture {
         }
 
         this._spectrum = null;
+        this._lastSpectrumAtUs = null;
 
         if (this._bus) {
             this._busSignalIds.forEach(signalId => {
