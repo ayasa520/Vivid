@@ -19,6 +19,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRectF>
+#include <QRunnable>
 #include <QSize>
 #include <QSharedPointer>
 #include <QSocketNotifier>
@@ -28,6 +29,8 @@
 #include <QVector>
 #include <QVulkanInstance>
 #include <qqml.h>
+
+#include <memory>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -195,6 +198,7 @@ signals:
 
 protected:
     void     componentComplete() override;
+    void     releaseResources() override;
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 
 private slots:
@@ -257,7 +261,9 @@ private:
         QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
     };
 
-    struct FinalGpuCleanup {
+    struct FinalGpuCleanup final : QRunnable {
+        void run() override;
+
         QVector<Generation> generations;
         ww_vk_backend_t vkBackend {};
         ww_vk_blitter_t vkBlitter {};
@@ -362,17 +368,15 @@ private:
     void retireGenerationsForOutput(quint32 outputId, const QString& reason);
     void retireAllGenerations(const QString& reason);
     void queueGenerationResources(Generation& generation, const QString& reason);
-    void clearGenerations(bool destroyGlResources);
     void closeGenerationFds(Generation& generation);
     void destroyImportedResources(Generation& generation);
     static void destroyImportedResourcesWithBackend(Generation& generation,
                                                      ww_vk_backend_t* backend,
                                                      bool backendReady);
-    int drainPendingGenerationResources();
+    void drainPendingGenerationResources();
     void destroyRetiredResources();
     void destroyEglShadowResources();
-    FinalGpuCleanup* takeFinalGpuCleanup();
-    static bool destroyFinalGpuCleanup(FinalGpuCleanup* cleanup);
+    std::unique_ptr<FinalGpuCleanup> takeFinalGpuCleanup();
     bool ensureEglShadowResources(int width, int height);
     bool isCurrentGenerationIndex(qsizetype index) const;
     bool importEglImage(Generation& generation, Buffer& buffer, EGLDisplay eglDisplay);
@@ -468,7 +472,6 @@ private:
     int m_eglShadowHeight { 0 };
     bool m_eglShadowHasContent { false };
     quint64 m_eglShadowGeneration { 0 };
-    quint32 m_eglShadowBuffer { 0 };
     quint64 m_eglShadowSequence { 0 };
     VkInstance m_vkInstance { VK_NULL_HANDLE };
     VkPhysicalDevice m_vkPhysicalDevice { VK_NULL_HANDLE };

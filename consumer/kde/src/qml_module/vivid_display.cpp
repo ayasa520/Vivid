@@ -25,12 +25,10 @@
 #include <QQuickGraphicsConfiguration>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
-#include <QRunnable>
 #include <QScreen>
 #include <QSGRendererInterface>
 #include <QSGSimpleTextureNode>
 #include <QSGTransformNode>
-#include <QThread>
 #include <QVulkanInstance>
 #include <QWheelEvent>
 #include <QtGui/qopenglcontext_platform.h>
@@ -60,7 +58,6 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
-#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -75,24 +72,6 @@ Q_LOGGING_CATEGORY(lcWallpaperKde, "wallpaper.display.kde")
 
 namespace
 {
-class FunctionRenderJob final : public QRunnable {
-public:
-    explicit FunctionRenderJob(std::function<void()> function)
-        : m_function(std::move(function))
-    {
-        setAutoDelete(true);
-    }
-
-    void run() override
-    {
-        if (m_function)
-            m_function();
-    }
-
-private:
-    std::function<void()> m_function;
-};
-
 constexpr quint64 DrmFormatModInvalid = (1ull << 56) - 1ull;
 constexpr quint64 DrmFormatModLinear = 0;
 
@@ -1467,37 +1446,20 @@ VividDisplay::VividDisplay(QQuickItem* parent): QQuickItem(parent)
 
 VividDisplay::~VividDisplay()
 {
+    releaseResources();
+}
+
+void VividDisplay::releaseResources()
+{
+    // Plasma can detach an item long before it deletes it. At this point Qt
+    // still provides the original window. Retire the source pools and shadow
+    // after Qt has synchronized the removal of the node that samples them.
     closeTransport(false);
-
-    FinalGpuCleanup* cleanup = takeFinalGpuCleanup();
-    if (!cleanup)
-        return;
-
-    const bool onRenderThread = QThread::currentThread() != thread();
-    if (onRenderThread || QOpenGLContext::currentContext()) {
-        if (destroyFinalGpuCleanup(cleanup))
-            delete cleanup;
-        return;
+    m_activeBackend = BackendNone;
+    if (auto cleanup = takeFinalGpuCleanup()) {
+        window()->scheduleRenderJob(cleanup.release(), QQuickWindow::AfterSynchronizingStage);
+        window()->update();
     }
-
-    QQuickWindow* quickWindow = window();
-    if (quickWindow && quickWindow->isSceneGraphInitialized() && quickWindow->isExposed()) {
-        quickWindow->scheduleRenderJob(
-            new FunctionRenderJob([cleanup]() {
-                if (VividDisplay::destroyFinalGpuCleanup(cleanup))
-                    delete cleanup;
-            }),
-            QQuickWindow::NoStage);
-        quickWindow->update();
-        return;
-    }
-
-    /* Match Waywallen's failure policy: without a live render context there
-     * is no safe thread on which to delete GL/Vulkan objects.  Keep the
-     * cleanup payload allocated so the driver handles remain explicitly
-     * accounted for until process exit instead of silently discarding them. */
-    qCCritical(lcWallpaperKde,
-               "no render context for final Vivid GPU cleanup; resources are retained until process exit");
 }
 
 void VividDisplay::componentComplete()
@@ -1966,39 +1928,33 @@ bool VividDisplay::sceneGraphReadyForProtocol() const
 void VividDisplay::armSceneGraphReadyConnection()
 {
     QQuickWindow* currentWindow = window();
-    if (!currentWindow)
+    if (m_sceneGraphWindow == currentWindow)
         return;
 
-    const bool firstArmForWindow = m_sceneGraphWindow != currentWindow;
-    if (m_sceneGraphWindow && m_sceneGraphWindow != currentWindow) {
-        disconnect(m_sceneGraphWindow,
-                   &QQuickWindow::sceneGraphInitialized,
-                   this,
-                   &VividDisplay::onSceneGraphInitialized);
-        disconnect(m_sceneGraphWindow,
-                   &QQuickWindow::sceneGraphInvalidated,
-                   this,
-                   &VividDisplay::onSceneGraphInvalidated);
-    }
+    if (m_sceneGraphWindow)
+        disconnect(m_sceneGraphWindow, nullptr, this, nullptr);
     m_sceneGraphWindow = currentWindow;
+    if (!currentWindow)
+        return;
 
     connect(currentWindow,
             &QQuickWindow::sceneGraphInitialized,
             this,
-            &VividDisplay::onSceneGraphInitialized,
-            Qt::UniqueConnection);
+            &VividDisplay::onSceneGraphInitialized);
     connect(currentWindow,
             &QQuickWindow::sceneGraphInvalidated,
             this,
             &VividDisplay::onSceneGraphInvalidated,
-            static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
+            Qt::DirectConnection);
+    // The render thread consumes the latest pending EGL frame while the GUI
+    // thread is blocked. The connection ends with the item, including when
+    // Plasma removes the wallpaper before its next scene graph update.
+    connect(currentWindow,
+            &QQuickWindow::beforeSynchronizing,
+            this,
+            &VividDisplay::renderThreadBlitEgl,
+            Qt::DirectConnection);
     if (currentWindow->isSceneGraphInitialized())
-        return;
-
-    /* setGraphicsConfiguration() is a pre-initialization operation. Apply it
-     * exactly once per QQuickWindow, matching Waywallen, rather than once per
-     * initial QML property binding/reconnect request. */
-    if (!firstArmForWindow)
         return;
 
     auto config = currentWindow->graphicsConfiguration();
@@ -2013,43 +1969,16 @@ void VividDisplay::armSceneGraphReadyConnection()
 
 void VividDisplay::releaseSceneGraphResources()
 {
-    /*
-     * sceneGraphInvalidated is emitted on Qt Quick's render thread while the
-     * GUI thread is blocked. Imported images, semaphores, and the shadow
-     * blitter all belong to the scene graph's VkDevice/GL context, so they
-     * must be destroyed before Qt tears that device/context down. Keeping
-     * m_vkBackendReady across this boundary leaves later producer reconnects
-     * using stale Qt Vulkan handles, which presents as audio with a black
-     * wallpaper until plasmashell is restarted.
-    */
+    // Qt emits sceneGraphInvalidated on the render thread, with the GUI
+    // thread blocked. Drain the same objects as on item removal, here while
+    // their VkDevice or GL context is still current.
     discardPendingEglFrame(0);
     signalPendingEglRelease(QStringLiteral("scene-graph-invalidated"));
     signalPendingVulkanFrame(QStringLiteral("scene-graph-invalidated"));
-    clearGenerations(false);
-    if (m_vkBlitterReady && ww_vk_blitter_drain(&m_vkBlitter, 0) != 0) {
-        /* In-flight copies may still reference an imported generation.  The
-         * blitter shutdown waits for the device before the pending generation
-         * queue is drained. */
-        ww_vk_blitter_shutdown(&m_vkBlitter);
-        m_vkBlitterReady = false;
-    }
-    int drainResult = 0;
-    do {
-        drainResult = drainPendingGenerationResources();
-    } while (drainResult > 0);
-    if (drainResult < 0) {
-        qCCritical(lcWallpaperKde,
-                   "scene graph invalidated before pending generation resources could be drained");
-        return;
-    }
-    destroyEglShadowResources();
-    if (m_eglShadowTexture != 0 || m_eglShadowReadFramebuffer != 0 ||
-        m_eglShadowFramebuffer != 0) {
-        qCCritical(lcWallpaperKde,
-                   "scene graph invalidated without a context capable of deleting EGL shadow resources");
-        return;
-    }
-    shutdownVulkanBackend();
+    retireAllGenerations(QStringLiteral("scene-graph-invalidated"));
+    m_generations.clear();
+    if (auto cleanup = takeFinalGpuCleanup())
+        cleanup->run();
     m_activeBackend = BackendNone;
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
@@ -3255,18 +3184,6 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
         releaseFd = -1;
         closeFd(superseded.acquireSyncFd);
 
-        QQuickWindow* quickWindow = window();
-        if (!quickWindow) {
-            discardPendingEglFrame(generation);
-            signalPendingEglRelease(QStringLiteral("window-missing"), generation);
-            closeFrameFds();
-            return;
-        }
-        quickWindow->scheduleRenderJob(
-            new FunctionRenderJob([this]() {
-                renderThreadBlitEgl();
-            }),
-            QQuickWindow::BeforeSynchronizingStage);
     } else {
         signalReleaseSyncobj(generationState->renderNode,
                              releaseFd,
@@ -3644,25 +3561,12 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
     }
 }
 
-void VividDisplay::clearGenerations(bool destroyGlResources)
-{
-    retireAllGenerations(QStringLiteral("clear-generations"));
-    m_generations.clear();
-
-    if (!destroyGlResources)
-        return;
-
-    while (drainPendingGenerationResources() > 0) {
-    }
-    destroyEglShadowResources();
-}
-
-int VividDisplay::drainPendingGenerationResources()
+void VividDisplay::drainPendingGenerationResources()
 {
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
         if (m_pendingGenerations.isEmpty())
-            return 0;
+            return;
     }
 
     /*
@@ -3674,13 +3578,13 @@ int VividDisplay::drainPendingGenerationResources()
      */
     static const uint64_t kRetiredPoolDrainNs = 100ull * 1000ull * 1000ull;
     if (m_vkBlitterReady && ww_vk_blitter_drain(&m_vkBlitter, kRetiredPoolDrainNs) != 0)
-        return 0;
+        return;
 
     QVector<Generation> pending;
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
         if (m_pendingGenerations.isEmpty())
-            return 0;
+            return;
         pending.swap(m_pendingGenerations);
     }
 
@@ -3709,7 +3613,7 @@ int VividDisplay::drainPendingGenerationResources()
                   QOpenGLContext::currentContext() ? "current" : "missing",
                   m_vkBackendReady ? "ready" : "missing",
                   static_cast<long long>(m_pendingGenerations.size()));
-        return -EAGAIN;
+        return;
     }
 
     const int drained = pending.size();
@@ -3729,7 +3633,6 @@ int VividDisplay::drainPendingGenerationResources()
            drained,
            static_cast<long long>(remaining),
            static_cast<unsigned long long>(drainedTotal));
-    return drained;
 }
 
 void VividDisplay::destroyEglShadowResources()
@@ -3764,70 +3667,45 @@ void VividDisplay::destroyEglShadowResources()
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
 }
 
-VividDisplay::FinalGpuCleanup* VividDisplay::takeFinalGpuCleanup()
+std::unique_ptr<VividDisplay::FinalGpuCleanup> VividDisplay::takeFinalGpuCleanup()
 {
-    retireAllGenerations(QStringLiteral("final-cleanup"));
-    m_generations.clear();
+    QMutexLocker lock(&m_pendingGenerationMutex);
+    if (m_pendingGenerations.isEmpty() && !m_vkBackendReady && !m_vkBlitterReady &&
+        !m_eglShadowTexture && !m_eglShadowReadFramebuffer && !m_eglShadowFramebuffer)
+        return {};
 
-    auto* cleanup = new FinalGpuCleanup;
-    {
-        QMutexLocker lock(&m_pendingGenerationMutex);
-        cleanup->generations.swap(m_pendingGenerations);
-    }
-
-    cleanup->vkBackend = m_vkBackend;
-    cleanup->vkBackendReady = m_vkBackendReady;
-    std::memset(&m_vkBackend, 0, sizeof(m_vkBackend));
-    m_vkBackendReady = false;
-
-    cleanup->vkBlitter = m_vkBlitter;
-    cleanup->vkBlitterReady = m_vkBlitterReady;
-    std::memset(&m_vkBlitter, 0, sizeof(m_vkBlitter));
-    m_vkBlitterReady = false;
-
-    cleanup->eglShadowTexture = m_eglShadowTexture;
-    cleanup->eglShadowReadFramebuffer = m_eglShadowReadFramebuffer;
-    cleanup->eglShadowFramebuffer = m_eglShadowFramebuffer;
-    m_eglShadowTexture = 0;
-    m_eglShadowReadFramebuffer = 0;
-    m_eglShadowFramebuffer = 0;
+    auto cleanup = std::make_unique<FinalGpuCleanup>();
+    cleanup->generations.swap(m_pendingGenerations);
+    cleanup->vkBackend = std::exchange(m_vkBackend, {});
+    cleanup->vkBackendReady = std::exchange(m_vkBackendReady, false);
+    cleanup->vkBlitter = std::exchange(m_vkBlitter, {});
+    cleanup->vkBlitterReady = std::exchange(m_vkBlitterReady, false);
+    cleanup->eglShadowTexture = std::exchange(m_eglShadowTexture, 0);
+    cleanup->eglShadowReadFramebuffer = std::exchange(m_eglShadowReadFramebuffer, 0);
+    cleanup->eglShadowFramebuffer = std::exchange(m_eglShadowFramebuffer, 0);
     m_eglShadowWidth = 0;
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
-
     m_vkInstance = VK_NULL_HANDLE;
     m_vkPhysicalDevice = VK_NULL_HANDLE;
     m_vkDevice = VK_NULL_HANDLE;
     m_vkQueue = VK_NULL_HANDLE;
     m_vkQueueFamilyIndex = 0;
     m_vkGetInstanceProcAddr = nullptr;
-
-    const bool hasCleanup = !cleanup->generations.isEmpty() || cleanup->vkBackendReady ||
-        cleanup->vkBlitterReady || cleanup->eglShadowTexture != 0 ||
-        cleanup->eglShadowReadFramebuffer != 0 || cleanup->eglShadowFramebuffer != 0;
-    if (!hasCleanup) {
-        delete cleanup;
-        return nullptr;
-    }
     return cleanup;
 }
 
-bool VividDisplay::destroyFinalGpuCleanup(FinalGpuCleanup* cleanup)
+void VividDisplay::FinalGpuCleanup::run()
 {
-    if (!cleanup)
-        return true;
-
-    bool needsGlContext = cleanup->eglShadowTexture != 0 ||
-        cleanup->eglShadowReadFramebuffer != 0 || cleanup->eglShadowFramebuffer != 0;
+    bool needsGlContext = eglShadowTexture != 0 ||
+        eglShadowReadFramebuffer != 0 || eglShadowFramebuffer != 0;
     bool needsVulkanBackend = false;
-    for (const Generation& generation : cleanup->generations) {
+    for (const Generation& generation : generations) {
         for (const Buffer& buffer : generation.buffers) {
             needsGlContext = needsGlContext || buffer.eglImage != EGL_NO_IMAGE_KHR ||
                 buffer.glTexture != 0;
@@ -3838,47 +3716,40 @@ bool VividDisplay::destroyFinalGpuCleanup(FinalGpuCleanup* cleanup)
     if (needsGlContext && !QOpenGLContext::currentContext()) {
         qCCritical(lcWallpaperKde,
                    "final Vivid GPU cleanup reached render job without a current GL context");
-        return false;
+        return;
     }
-    if (needsVulkanBackend && !cleanup->vkBackendReady) {
+    if (needsVulkanBackend && !vkBackendReady) {
         qCCritical(lcWallpaperKde,
                    "final Vivid GPU cleanup has Vulkan imports but no live backend");
-        return false;
+        return;
     }
 
     /* The blitter may still own an armed fence referencing an imported pool.
      * Shut it down first so its wait completes before those VkImages are
      * destroyed. */
-    if (cleanup->vkBlitterReady) {
-        ww_vk_blitter_shutdown(&cleanup->vkBlitter);
-        cleanup->vkBlitterReady = false;
-    }
+    if (vkBlitterReady)
+        ww_vk_blitter_shutdown(&vkBlitter);
 
-    for (Generation& generation : cleanup->generations) {
-        destroyImportedResourcesWithBackend(generation,
-                                            &cleanup->vkBackend,
-                                            cleanup->vkBackendReady);
+    for (Generation& generation : generations) {
+        destroyImportedResourcesWithBackend(generation, &vkBackend, vkBackendReady);
     }
 
     if (needsGlContext) {
         auto* gl = QOpenGLContext::currentContext()->extraFunctions();
-        if (cleanup->eglShadowReadFramebuffer != 0)
-            gl->glDeleteFramebuffers(1, &cleanup->eglShadowReadFramebuffer);
-        if (cleanup->eglShadowFramebuffer != 0)
-            gl->glDeleteFramebuffers(1, &cleanup->eglShadowFramebuffer);
-        if (cleanup->eglShadowTexture != 0)
-            gl->glDeleteTextures(1, &cleanup->eglShadowTexture);
+        if (eglShadowReadFramebuffer != 0)
+            gl->glDeleteFramebuffers(1, &eglShadowReadFramebuffer);
+        if (eglShadowFramebuffer != 0)
+            gl->glDeleteFramebuffers(1, &eglShadowFramebuffer);
+        if (eglShadowTexture != 0)
+            gl->glDeleteTextures(1, &eglShadowTexture);
     }
 
-    if (cleanup->vkBackendReady) {
-        ww_vk_backend_unload(&cleanup->vkBackend);
-        cleanup->vkBackendReady = false;
-    }
+    if (vkBackendReady)
+        ww_vk_backend_unload(&vkBackend);
 
     qCInfo(lcWallpaperKde,
            "final Vivid GPU cleanup drained pools=%lld",
-           static_cast<long long>(cleanup->generations.size()));
-    return true;
+           static_cast<long long>(generations.size()));
 }
 
 bool VividDisplay::ensureEglShadowResources(int width, int height)
@@ -3946,14 +3817,13 @@ bool VividDisplay::ensureEglShadowResources(int width, int height)
     m_eglShadowHeight = height;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
     return true;
 }
 
 void VividDisplay::destroyRetiredResources()
 {
-    (void)drainPendingGenerationResources();
+    drainPendingGenerationResources();
 
     int removed = 0;
     for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
@@ -4367,7 +4237,6 @@ void VividDisplay::renderThreadBlitEgl()
     }
 
     m_eglShadowGeneration = pending.generation;
-    m_eglShadowBuffer = pending.bufferIndex;
     m_eglShadowSequence = pending.sequence;
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
@@ -4642,11 +4511,7 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
             return nullptr;
         }
     } else {
-        /*
-         * EGL import and blit are arrival-driven render jobs, matching
-         * Waywallen. updatePaintNode only exposes the persistent consumer
-         * shadow; unrelated QSG repaints never recopy a producer buffer.
-         */
+        // beforeSynchronizing has already copied any pending EGL frame.
         if (m_eglShadowTexture == 0 || !m_eglShadowHasContent) {
             delete oldNode;
             return nullptr;
