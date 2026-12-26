@@ -198,7 +198,6 @@ struct _RenderRoute
 {
     Producer* producer;
     guint32 route_id;
-    guint32 consumer_output_id;
     gchar* display_key;
     gboolean clone_route;
     gboolean owns_renderer;
@@ -331,9 +330,7 @@ static void producer_relayout_outputs(Producer* producer);
 static void producer_rebind_all_outputs(Producer* producer);
 static void producer_disconnect_display_clients(Producer* producer,
                                                 Client* exempt);
-static RenderRoute* producer_route_for_output(Producer* producer, Output* output);
 static RenderRoute* producer_find_clone_route(Producer* producer);
-static RenderRoute* producer_find_independent_route(Producer* producer, const Output* output);
 static RenderRoute* producer_get_or_create_clone_route(Producer* producer);
 static void producer_render_route_apply_config(RenderRoute* route);
 static gboolean route_send_frame(RenderRoute* route);
@@ -349,7 +346,6 @@ static void producer_evaluate_pending_control_acks(Producer* producer);
 static void producer_maybe_finish_shutdown(Producer* producer);
 static Output* producer_primary_output(Producer* producer);
 static Output* producer_output_for_display_key(Producer* producer, const gchar* display_key);
-static Output* producer_find_consumer_output(Producer* producer, guint32 consumer_output_id);
 static gboolean send_set_config(Client* client, const Output* output);
 static gboolean render_route_release_gate_wait(gpointer user_data,
                                                guint32  buffer_index,
@@ -573,60 +569,28 @@ producer_resync_route_set_configs(Producer* producer, RenderRoute* route)
 }
 
 static RenderRoute*
-producer_route_for_output(Producer* producer, Output* output)
+producer_independent_route_for_output(Producer* producer, Output* output)
 {
-    if (!producer || !output)
-        return NULL;
-
-    const gboolean want_clone = producer_uses_clone_routes(producer);
-    RouteLink* existing = route_link_for_output(&producer->route_table, output);
-    if (existing && existing->route) {
-        if (existing->route->clone_route == want_clone)
-            return existing->route;
-        route_link_detach_output(&producer->route_table, output);
-    }
-
-    if (want_clone) {
-        RenderRoute* route = producer_get_or_create_clone_route(producer);
-        route_link_attach(&producer->route_table, output, route);
-        return route;
-    }
-
-    RenderRoute* route = producer_find_independent_route(producer, output);
-    if (!route)
-        route = producer_render_route_new(producer, FALSE, TRUE);
-    route->consumer_output_id = output->consumer_output_id;
-    g_free(route->display_key);
-    route->display_key = g_strdup(output->display_key ? output->display_key : "");
-    producer_render_route_apply_config(route);
-    route_link_attach(&producer->route_table, output, route);
-    return route;
-}
-
-static RenderRoute*
-producer_find_independent_route(Producer* producer, const Output* output)
-{
-    if (!producer || !producer->routes || !output)
-        return NULL;
+    /* Consumer output IDs are local to a connection. Only the connector key
+     * identifies the configured project across clients and reconnects. */
+    RenderRoute* current = output->route;
+    if (current && !current->clone_route &&
+        g_strcmp0(current->display_key, output->display_key) == 0)
+        return current;
 
     for (guint i = 0; i < producer->routes->len; i++) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        if (!route || route->clone_route || !route->owns_renderer)
-            continue;
-
-        if (output->display_key && *output->display_key &&
-            route->display_key && *route->display_key &&
-            g_strcmp0(route->display_key, output->display_key) == 0) {
-            return route;
-        }
-
-        if ((!output->display_key || !*output->display_key) &&
-            route->consumer_output_id == output->consumer_output_id) {
+        if (!route->clone_route && g_strcmp0(route->display_key, output->display_key) == 0) {
+            route_link_attach(&producer->route_table, output, route);
             return route;
         }
     }
 
-    return NULL;
+    RenderRoute* route = producer_render_route_new(producer, FALSE, TRUE);
+    route->display_key = g_strdup(output->display_key);
+    producer_render_route_apply_config(route);
+    route_link_attach(&producer->route_table, output, route);
+    return route;
 }
 
 static RenderRoute*
@@ -3522,24 +3486,6 @@ producer_first_output(Producer* producer)
 }
 
 static Output*
-producer_find_consumer_output(Producer* producer, guint32 consumer_output_id)
-{
-    if (!producer || consumer_output_id == 0)
-        return NULL;
-
-    for (guint client_index = 0; client_index < producer->clients->len; client_index++) {
-        Client* client = g_ptr_array_index(producer->clients, client_index);
-        for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
-            Output* output = g_ptr_array_index(client->outputs, output_index);
-            if (output->consumer_output_id == consumer_output_id)
-                return output;
-        }
-    }
-
-    return NULL;
-}
-
-static Output*
 producer_find_output_by_id(Producer* producer, guint32 output_id)
 {
     if (!producer || output_id == 0)
@@ -3863,12 +3809,13 @@ producer_relayout_outputs(Producer* producer)
                 continue;
             }
             output->active = TRUE;
-            RenderRoute* route = producer_route_for_output(producer, output);
+            RenderRoute* previous_route = output->route;
+            RenderRoute* route = producer_independent_route_for_output(producer, output);
             const gboolean route_changed =
                 route->width != output->target_width ||
                 route->height != output->target_height ||
                 route->scale != output->scale ||
-                route->consumer_output_id != output->consumer_output_id;
+                route != previous_route;
             route->width = output->target_width;
             route->height = output->target_height;
             route->scale = output->scale;
@@ -6155,14 +6102,10 @@ producer_render_route_apply_config(RenderRoute* route)
     VividProducerConfig route_config = route->producer->config;
     g_autofree gchar* per_output_project_path = NULL;
     g_autofree gchar* per_output_user_properties = NULL;
-    if (!route->clone_route && route->consumer_output_id != 0) {
-        Output* route_output =
-            producer_find_consumer_output(route->producer, route->consumer_output_id);
+    if (!route->clone_route) {
         const JsonObject* per_output =
             vivid_producer_config_display_project_view(&route->producer->config,
-                                                       route_output
-                                                           ? route_output->display_key
-                                                           : NULL);
+                                                       route->display_key);
         if (per_output) {
             const gchar* project_path =
                 json_object_get_string_alias(per_output,
@@ -6172,11 +6115,11 @@ producer_render_route_apply_config(RenderRoute* route)
             if (project_path)
                 per_output_project_path = g_strdup(project_path);
 
-            if (project_path && route_output && route_output->display_key) {
+            if (project_path) {
                 per_output_user_properties =
                     vivid_producer_config_stored_user_properties_json(
                         &route->producer->config,
-                        route_output->display_key,
+                        route->display_key,
                         project_path);
             }
             if (!per_output_user_properties)
