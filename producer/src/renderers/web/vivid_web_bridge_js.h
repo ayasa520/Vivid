@@ -240,8 +240,56 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
         },
     });
 
-    window.__vividApplyUserProperties = function(payload) {
-        bridgeState.userProperties = payload && typeof payload === 'object' ? payload : {};
+    // Direct launches and saved partial configurations can omit properties.
+    // Normalize the manifest once per document, keeping combo values typed.
+    var propertyDefaults = {};
+    function readPropertyDefaults(definitions) {
+        var defaults = {};
+        Object.keys(definitions).forEach(function(name) {
+            var property = definitions[name];
+            if (!property)
+                return;
+            var value = property.value;
+            switch (property.type) {
+            case 'bool':
+                value = typeof value === 'string' ? /^(true|1|on|yes)$/i.test(value.trim()) : !!value;
+                break;
+            case 'slider':
+                value = Number(value) || 0;
+                break;
+            case 'combo':
+                var options = property.options || [];
+                for (var i = 0; i < options.length; i++) {
+                    var option = options[i];
+                    if (String(option.value) === String(value)) {
+                        defaults[name] = {value: option.value, text: option.label || option.text || String(value)};
+                        return;
+                    }
+                }
+                break;
+            case 'file':
+            case 'directory':
+            case 'scenetexture':
+                value = String(value || '').trim().replace(/^\/+/, '');
+                break;
+            case 'color':
+                value = Array.isArray(value) ? value.join(' ') : String(value || '').trim();
+                break;
+            case 'textinput':
+                value = value == null ? '' : String(value);
+                break;
+            default:
+                return;
+            }
+            defaults[name] = {value: value};
+        });
+        return defaults;
+    }
+
+    window.__vividApplyUserProperties = function(payload, definitions) {
+        if (definitions)
+            propertyDefaults = readPropertyDefaults(definitions);
+        bridgeState.userProperties = Object.assign({}, propertyDefaults, payload);
         if (!bridgeCallbacksReady) {
             scheduleBridgeReplay();
             return;

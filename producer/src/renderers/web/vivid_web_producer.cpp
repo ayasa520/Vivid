@@ -1121,7 +1121,40 @@ struct WebProjectEntry
 {
     std::string url;
     std::string site_root;
+    std::string property_definitions;
 };
+
+std::string
+read_web_manifest(const gchar* directory, std::string& property_definitions)
+{
+    constexpr char default_entry[] = "index.html";
+    g_autofree gchar* path = g_build_filename(directory, "project.json", nullptr);
+    if (!g_file_test(path, G_FILE_TEST_IS_REGULAR))
+        return default_entry;
+
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(GError) error = nullptr;
+    if (!json_parser_load_from_file(parser, path, &error)) {
+        g_warning("VividWebProducer: failed to parse %s: %s", path, error->message);
+        return default_entry;
+    }
+    JsonNode* root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root))
+        return default_entry;
+
+    JsonObject* manifest = json_node_get_object(root);
+    JsonNode* general = json_object_get_member(manifest, "general");
+    if (general && JSON_NODE_HOLDS_OBJECT(general)) {
+        JsonNode* properties = json_object_get_member(json_node_get_object(general), "properties");
+        if (properties && JSON_NODE_HOLDS_OBJECT(properties)) {
+            g_autofree gchar* definitions = json_to_string(properties, FALSE);
+            property_definitions = definitions;
+        }
+    }
+    JsonNode* file = json_object_get_member(manifest, "file");
+    const char* name = file && JSON_NODE_HOLDS_VALUE(file) ? json_node_get_string(file) : nullptr;
+    return name && *name ? name : default_entry;
+}
 
 bool
 uses_local_site_root(const char* path)
@@ -1146,39 +1179,14 @@ resolve_web_project_entry(const gchar* project_path)
     if (!project_path || !*project_path)
         return {};
 
+    WebProjectEntry project;
     std::string entry_path;
     if (g_file_test(project_path, G_FILE_TEST_IS_REGULAR)) {
         entry_path = project_path;
     } else if (g_file_test(project_path, G_FILE_TEST_IS_DIR)) {
-        std::string entry = "index.html";
-        gchar* manifest_path = g_build_filename(project_path, "project.json", NULL);
-        if (g_file_test(manifest_path, G_FILE_TEST_IS_REGULAR)) {
-            JsonParser* parser = json_parser_new();
-            GError* error = NULL;
-            if (json_parser_load_from_file(parser, manifest_path, &error)) {
-                JsonNode* root = json_parser_get_root(parser);
-                if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-                    JsonObject* object = json_node_get_object(root);
-                    if (json_object_has_member(object, "file") &&
-                        !json_object_get_null_member(object, "file")) {
-                        const gchar* file = json_object_get_string_member(object, "file");
-                        if (file && *file)
-                            entry = file;
-                    }
-                }
-            } else {
-                g_warning("VividWebProducer: failed to parse %s: %s",
-                          manifest_path,
-                          error ? error->message : "unknown error");
-                g_clear_error(&error);
-            }
-            g_object_unref(parser);
-        }
-        g_free(manifest_path);
-
-        gchar* joined = g_build_filename(project_path, entry.c_str(), NULL);
+        std::string entry = read_web_manifest(project_path, project.property_definitions);
+        g_autofree gchar* joined = g_build_filename(project_path, entry.c_str(), nullptr);
         entry_path = joined;
-        g_free(joined);
     }
 
     if (entry_path.empty() || !g_file_test(entry_path.c_str(), G_FILE_TEST_IS_REGULAR)) {
@@ -1191,10 +1199,14 @@ resolve_web_project_entry(const gchar* project_path)
         g_autofree gchar* directory = g_path_get_dirname(absolute);
         g_autofree gchar* filename = g_path_get_basename(absolute);
         g_autofree gchar* escaped = g_uri_escape_string(filename, nullptr, FALSE);
-        return {std::string(WEB_PROJECT_ORIGIN) + escaped, directory};
+        project.url = std::string(WEB_PROJECT_ORIGIN) + escaped;
+        project.site_root = directory;
+    } else {
+        g_autofree gchar* uri = g_filename_to_uri(absolute, nullptr, nullptr);
+        if (uri)
+            project.url = uri;
     }
-    g_autofree gchar* uri = g_filename_to_uri(absolute, nullptr, nullptr);
-    return {uri ? uri : "", {}};
+    return project;
 }
 
 /* ------------------------------------------------------------- audio sink */
@@ -2218,12 +2230,17 @@ build_general_properties_script(guint32 width_px, guint32 height_px, double scal
 }
 
 std::string
-build_user_properties_script(const std::string& user_properties_json)
+build_user_properties_script(const std::string& user_properties_json,
+                             const std::string& definitions = {})
 {
-    const std::string& payload =
-        user_properties_json.empty() ? std::string("{}") : user_properties_json;
-    return "window.__vividApplyUserProperties && "
-           "window.__vividApplyUserProperties(" + payload + ");";
+    std::string script = "window.__vividApplyUserProperties && window.__vividApplyUserProperties(";
+    script += user_properties_json.empty() ? "{}" : user_properties_json.c_str();
+    if (!definitions.empty()) {
+        script += ',';
+        script += definitions;
+    }
+    script += ");";
+    return script;
 }
 
 std::string
@@ -2240,7 +2257,8 @@ void
 push_initial_page_state(_VividWebProducer* self, const CefRefPtr<VividWebClient>& client)
 {
     g_mutex_lock(&self->lock);
-    std::string user_script = build_user_properties_script(self->user_properties_json);
+    std::string user_script = build_user_properties_script(self->user_properties_json,
+                                                           client->entry().property_definitions);
     std::string general_script;
     if (self->width > 0 && self->height > 0) {
         general_script = build_general_properties_script(self->width,
