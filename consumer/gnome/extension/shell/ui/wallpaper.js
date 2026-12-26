@@ -17,8 +17,6 @@ import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
 import St from 'gi://St';
 
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-
 import * as Logger from '../logger.js';
 
 const logger = new Logger.Logger();
@@ -32,7 +30,7 @@ export const TITLE_PREFIX = `@${APPLICATION_ID}!`;
 
 /*
  * The helper encodes its target monitor as a `|monitorIndex` title suffix
- * (see display-helper.js OutputWindow.ensureWindow). This is the authoritative
+ * (see OutputWindow._placeWindow). This is the authoritative
  * clone-source identity: MetaWindow.get_monitor() reflects wherever Mutter
  * happens to have placed the window at that instant, which is wrong between
  * map and the WindowManager position pin, and matching on it alone stretched
@@ -45,10 +43,9 @@ function titleMonitorIndex(window) {
     const pipeIndex = title.lastIndexOf('|');
     if (pipeIndex < 0)
         return -1;
-    const index = Number(title.slice(pipeIndex + 1));
-    return Number.isInteger(index) && index >= 0 ? index : -1;
+    const suffix = title.slice(pipeIndex + 1);
+    return /^\d+$/.test(suffix) ? Number(suffix) : -1;
 }
-// const CUSTOM_BACKGROUND_BOUNDS_PADDING = 2;
 
 /**
  * The GNOME Shell desktop-side display surface for display-v1.
@@ -77,8 +74,6 @@ export const LiveWallpaper = GObject.registerClass(
                 opacity: 0,
                 reactive: true,
             });
-            this._backgroundActor = backgroundActor;
-            this._metaBackgroundGroup = backgroundActor.get_parent();
             this._monitorIndex = backgroundActor.monitor;
             this._displayHelper = displayHelper;
             this._lastMotionPos = null;
@@ -88,22 +83,6 @@ export const LiveWallpaper = GObject.registerClass(
             this._sourceDestroyId = 0;
             this._attachPollId = 0;
             this._attachAttempts = 0;
-            this._windowMapId = 0;
-
-            /**
-             * _monitorScale is fractional scale factor
-             * _monitorWidth and _monitorHeight are scaled resolution
-             * e.g. if the physical reolution = (2240, 1400) and fractional scale factor = 1.25,
-             * then the scaled resolution would be (2240/1.25, 1400/1.25) = (1792, 1120).
-             */
-            this._display = backgroundActor.meta_display;
-            this._monitorScale = this._display.get_monitor_scale(
-                this._monitorIndex
-            );
-            let {width, height} =
-                Main.layoutManager.monitors[this._monitorIndex];
-            this._monitorWidth = width;
-            this._monitorHeight = height;
 
             backgroundActor.layout_manager = new Clutter.BinLayout();
             backgroundActor.add_child(this);
@@ -111,37 +90,8 @@ export const LiveWallpaper = GObject.registerClass(
             this._watchHelperWindowMaps();
             this._tryAttachHelperWindow();
 
-            /*
-             * Rounded clipping is cosmetic and is deliberately disabled in the
-             * split consumer. GNOME Shell 49 no longer exposes the old GLSL
-             * SnippetHook API used by the legacy effect; constructing that
-             * effect logs an asynchronous JS ERROR even when wrapped in
-             * try/catch, which can interrupt the wallpaper clone path.
-             */
             this._setupPointerCapture();
             this.connect('destroy', () => this._onDestroy());
-
-            // FIXME: Bounds calculation is wrong if the layout isn't vanilla (with custom dock, panel, etc.), disabled for now.
-            // this.connect('notify::allocation', () => {
-            //     let heightOffset = this.height - this._metaBackgroundGroup.get_parent().height;
-            //     this._roundedCornersEffect.setBounds(
-            //         [
-            //             CUSTOM_BACKGROUND_BOUNDS_PADDING,
-            //             CUSTOM_BACKGROUND_BOUNDS_PADDING + heightOffset,
-            //             this.width,
-            //             this.height,
-            //         ].map(e => e * this._monitorScale)
-            //     );
-            // });
-        }
-
-        setPixelStep(width, height) {
-        }
-
-        setRoundedClipRadius(radius) {
-        }
-
-        setRoundedClipBounds(x1, y1, x2, y2) {
         }
 
         _fade(visible = true) {
@@ -238,8 +188,8 @@ export const LiveWallpaper = GObject.registerClass(
             const source = this._findHelperWindowActor();
             if (!source) {
                 this._attachAttempts++;
-                if (this._attachAttempts <= 5 || this._attachAttempts % 10 === 0) {
-                    logger.warn(`helper clone source not found yet monitor=${this._monitorIndex} ` +
+                if (this._attachAttempts === ATTACH_POLL_FAST_ATTEMPTS) {
+                    logger.debug(`helper clone source not found yet monitor=${this._monitorIndex} ` +
                         `attempt=${this._attachAttempts}`);
                 }
                 this._scheduleAttachPoll();
@@ -293,128 +243,38 @@ export const LiveWallpaper = GObject.registerClass(
         }
 
         _watchHelperWindowMaps() {
-            if (this._windowMapId)
-                return;
-
-            /*
-             * Missing helper windows are a normal inactive state when the
-             * producer socket is down. Use the compositor map signal as the
-             * primary wake-up path so GNOME Shell does not keep doing 1 Hz
-             * clone scans forever after the helper has torn its windows down.
-             * The timeout above remains only as a slow safety net for startup
-             * ordering differences between Shell and Mutter versions.
-             */
-            this._windowMapId = global.window_manager.connect_after('map', (_wm, actor) => {
-                if (this._cloneActor)
+            // A mapped helper can enter the requested monitor only after the
+            // position change takes effect. Retry immediately in either case.
+            const retry = window => {
+                if (this._cloneActor || titleMonitorIndex(window) !== this._monitorIndex)
                     return;
-
-                const window = actor?.get_meta_window?.();
-                if (!window?.title?.startsWith(TITLE_PREFIX))
-                    return;
-
-                /*
-                 * Wake on the title-declared monitor, not get_monitor():
-                 * right after map the window may not have been pinned to its
-                 * monitor yet. _tryAttachHelperWindow() still re-validates
-                 * placement before actually cloning.
-                 */
-                if (titleMonitorIndex(window) !== this._monitorIndex)
-                    return;
-
                 if (this._attachPollId) {
                     GLib.source_remove(this._attachPollId);
                     this._attachPollId = 0;
                 }
                 this._tryAttachHelperWindow();
-            });
-        }
+            };
 
-        _getWindowActorsForCloneLookup() {
-            /*
-             * Keep global.get_window_actors() on the modern no-argument GI
-             * signature. Helper windows are hidden from user-facing Shell lists
-             * by targeted filters in gnomeShellOverride.js, not by overriding
-             * this low-level API, so the unfiltered actor list is still available
-             * here for Clutter.Clone source lookup.
-             */
-            return global.get_window_actors();
+            this._windowMapId = global.window_manager.connect_after('map', (_wm, actor) =>
+                retry(actor.get_meta_window()));
+            this._monitorEnteredId = global.display.connect('window-entered-monitor',
+                (_display, index, window) => {
+                    if (index === this._monitorIndex)
+                        retry(window);
+                });
         }
 
         _findHelperWindowActor() {
-            let actors;
-            try {
-                actors = this._getWindowActorsForCloneLookup();
-            } catch (error) {
-                logger.warn(`helper actor scan failed monitor=${this._monitorIndex}: ${error}`);
+            // A stale helper on another output must not delay this one. Both
+            // the title and the compositor placement must agree here, and
+            // duplicate titles during a remap must settle before cloning.
+            const candidates = global.get_window_actors().filter(actor =>
+                titleMonitorIndex(actor.meta_window) === this._monitorIndex);
+            if (candidates.length !== 1)
                 return null;
-            }
 
-            const helperActors = actors.filter(actor =>
-                actor.meta_window?.title?.startsWith(TITLE_PREFIX)
-            );
-            if (helperActors.length === 0) {
-                if (this._attachAttempts <= 5 || this._attachAttempts % 10 === 0) {
-                    const actorSummary = actors.map(actor => {
-                        const window = actor?.meta_window;
-                        const title = window?.title ?? '(untitled)';
-                        const wmClass = window?.get_wm_class?.() ?? '(no-wm-class)';
-                        const monitor = Number(window?.get_monitor?.() ?? -1);
-                        const minimized = !!window?.minimized;
-                        const mapped = !!window?.mapped;
-                        return `${wmClass}:${title.slice(0, 80)}@${monitor}` +
-                            `[min=${minimized},mapped=${mapped},visible=${!!actor?.visible}]`;
-                    }).join('; ');
-                    logger.warn(`helper actor scan found no titled source monitor=${this._monitorIndex} ` +
-                        `actors=${actors.length} details=${actorSummary || '(none)'}`);
-                }
-                return null;
-            }
-
-            /*
-             * Sanity-gate on every existing helper before trusting any of
-             * them: title indices must be valid and unique, and the meta
-             * monitors must be unique too. Duplicated meta monitors happen
-             * transiently right after a helper maps (before WindowManager
-             * pins it) and persistently in mirror mode; attaching during
-             * either state is how cross-monitor clones are born, so wait for
-             * the layout to settle instead.
-             */
-            const titleIndices = helperActors.map(actor =>
-                titleMonitorIndex(actor.meta_window)
-            );
-            if (titleIndices.some(index => index < 0) ||
-                new Set(titleIndices).size !== titleIndices.length) {
-                logger.warn(`helper title indices are not valid/unique ` +
-                    `monitor=${this._monitorIndex} indices=${titleIndices.join(',')} ` +
-                    `titles=${helperActors.map(actor => actor.meta_window?.title ?? '(untitled)').join(' || ')}`);
-                return null;
-            }
-
-            const metaIndices = helperActors.map(actor =>
-                Number(actor.meta_window?.get_monitor?.() ?? -1)
-            );
-            if (metaIndices.some(index => index < 0) ||
-                new Set(metaIndices).size !== metaIndices.length) {
-                logger.warn(`helper meta monitors are not valid/unique ` +
-                    `monitor=${this._monitorIndex} indices=${metaIndices.join(',')} ` +
-                    `titles=${helperActors.map(actor => actor.meta_window?.title ?? '(untitled)').join(' || ')}`);
-                return null;
-            }
-
-            const position = titleIndices.indexOf(this._monitorIndex);
-            if (position < 0) {
-                logger.warn(`helper title monitor is absent ` +
-                    `monitor=${this._monitorIndex} indices=${titleIndices.join(',')}`);
-                return null;
-            }
-
-            const candidate = helperActors[position];
-            if (metaIndices[position] !== this._monitorIndex) {
-                logger.warn(`helper title index ${this._monitorIndex} sits on meta monitor ` +
-                    `${metaIndices[position]}, waiting for it to be pinned`);
-                return null;
-            }
-            return candidate;
+            const [source] = candidates;
+            return source.meta_window.get_monitor() === this._monitorIndex ? source : null;
         }
 
         _onSourceDestroyed() {
@@ -443,13 +303,8 @@ export const LiveWallpaper = GObject.registerClass(
         }
 
         _onDestroy() {
-            if (this._windowMapId) {
-                try {
-                    global.window_manager.disconnect(this._windowMapId);
-                } catch (_e) {
-                }
-                this._windowMapId = 0;
-            }
+            global.window_manager.disconnect(this._windowMapId);
+            global.display.disconnect(this._monitorEnteredId);
 
             if (this._attachPollId) {
                 GLib.source_remove(this._attachPollId);
