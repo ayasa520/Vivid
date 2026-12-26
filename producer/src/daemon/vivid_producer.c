@@ -3615,27 +3615,6 @@ output_can_keep_current_renderer_frame(const Output* output,
         output->renderer_generation == renderer_generation;
 }
 
-static gboolean
-output_needs_paused_renderer_progress(const Producer* producer,
-                                      const Output*   output,
-                                      guint64       renderer_generation)
-{
-    if (!producer || !output)
-        return FALSE;
-    if (!vivid_producer_renderer_prefers_dmabuf_buffers(output_renderer(output)))
-        return FALSE;
-
-    return output_needs_renderer_rebind(output, renderer_generation) ||
-        (output->needs_renderer_first_frame &&
-         output->memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF);
-}
-
-static gboolean
-output_route_policy_paused(const Output* output)
-{
-    return output && output->route && output->route->policy_paused;
-}
-
 static void
 producer_rebind_all_outputs(Producer* producer)
 {
@@ -3864,30 +3843,26 @@ route_send_frame(RenderRoute* route)
 
     const guint64 renderer_generation =
         vivid_producer_renderer_generation(route->renderer);
-    for (guint i = 0; i < outputs->len; i++) {
-        Output* output = g_ptr_array_index(outputs, i);
-        if (output_needs_renderer_rebind(output, renderer_generation)) {
-            const guint64 now = (guint64)g_get_monotonic_time();
-            if (output->next_renderer_retry_time_usec == 0 ||
-                output->next_renderer_retry_time_usec <= now) {
-                g_message("VividProducer: attempting route output rebind route=%u "
-                          "output=%u renderer-generation=%" G_GUINT64_FORMAT,
-                          route->route_id,
-                          output->output_id,
-                          renderer_generation);
-                client_rebind_output(output->client, output);
-            }
-            return TRUE;
-        }
-    }
-
+    /* A single worker notification may be the last one before its frame pool
+     * fills. Bind every ready recipient on that notification, regardless of
+     * how many displays share the pool. Publish the frame on the next pass. */
+    gboolean rebound = FALSE;
     gboolean needs_first_frame = FALSE;
     for (guint i = 0; i < outputs->len; i++) {
         Output* output = g_ptr_array_index(outputs, i);
+        if (output_needs_renderer_rebind(output, renderer_generation)) {
+            if (output->next_renderer_retry_time_usec > (guint64)g_get_monotonic_time())
+                return TRUE;
+            if (client_rebind_output(output->client, output) != OUTPUT_REBIND_RESULT_READY)
+                return TRUE;
+            rebound = TRUE;
+        }
         if (output->memory_kind != OUTPUT_MEMORY_RENDERER_DMABUF || output->n_buffers == 0)
             return FALSE;
-        needs_first_frame = needs_first_frame || output->needs_renderer_first_frame;
+        needs_first_frame |= output->needs_renderer_first_frame;
     }
+    if (rebound)
+        return TRUE;
 
     if (needs_first_frame)
         vivid_producer_renderer_request_dmabuf_frame(route->renderer, "route-initial-first-frame");
@@ -4098,54 +4073,26 @@ route_frame_tick(RenderRoute* route)
     if (!producer)
         return G_SOURCE_REMOVE;
 
-    if (producer_clone_route_waiting_for_primary(producer) && route->clone_route)
+    if (route->outputs->len == 0 ||
+        (route->clone_route && producer_clone_route_waiting_for_primary(producer)))
         return G_SOURCE_CONTINUE;
 
-    GPtrArray* outputs = route->outputs;
-    if (outputs->len == 0)
-        return G_SOURCE_CONTINUE;
+    if (producer->user_playing && !producer->policy_stopped &&
+        !producer->policy_paused && !route->policy_paused)
+        return route_send_frame(route);
 
-    if (!producer->user_playing || producer->policy_stopped || producer->policy_paused) {
-        if (!vivid_producer_renderer_prefers_dmabuf_buffers(route->renderer))
-            return G_SOURCE_CONTINUE;
-
-        const guint64 renderer_generation =
-            vivid_producer_renderer_generation(route->renderer);
-        gboolean needs_progress = FALSE;
-        for (guint i = 0; i < outputs->len; i++) {
-            Output* output = g_ptr_array_index(outputs, i);
-            if (!output->active)
-                continue;
-            if (output_needs_paused_renderer_progress(producer, output, renderer_generation))
-                needs_progress = TRUE;
+    /* A paused route still has to finish a pending pool change and supply
+     * the first image. One dispatch handles all outputs sharing the worker. */
+    if (vivid_producer_renderer_prefers_dmabuf_buffers(route->renderer)) {
+        const guint64 generation = vivid_producer_renderer_generation(route->renderer);
+        for (guint i = 0; i < route->outputs->len; i++) {
+            const Output* output = g_ptr_array_index(route->outputs, i);
+            if (output_needs_renderer_rebind(output, generation) ||
+                (output->needs_renderer_first_frame &&
+                 output->memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF))
+                return route_send_frame(route);
         }
-        if (needs_progress && !route_send_frame(route))
-            return G_SOURCE_REMOVE;
-        return G_SOURCE_CONTINUE;
     }
-
-    if (route->clone_route) {
-        return route_send_frame(route) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
-    }
-
-    for (guint i = 0; i < outputs->len; i++) {
-        Output* output = g_ptr_array_index(outputs, i);
-        if (!output->active)
-            continue;
-        if (output_route_policy_paused(output)) {
-            const guint64 renderer_generation =
-                vivid_producer_renderer_generation(output_renderer(output));
-            if (output_needs_paused_renderer_progress(producer,
-                                                      output,
-                                                      renderer_generation) &&
-                !route_send_frame(route))
-                return G_SOURCE_REMOVE;
-            continue;
-        }
-        if (!route_send_frame(route))
-            return G_SOURCE_REMOVE;
-    }
-
     return G_SOURCE_CONTINUE;
 }
 
@@ -4184,25 +4131,12 @@ route_worker_progress_dispatch(gpointer user_data)
     if (route_frame_tick(route) == G_SOURCE_REMOVE)
         return G_SOURCE_REMOVE;
 
-    guint no_progress_passes = 0;
-    for (guint attempt = 0;
-         attempt <= VIVID_PRODUCER_RENDERER_MAX_BUFFERS;
-         attempt++) {
-        const guint before =
-            vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer);
-        if (before == 0)
+    guint pending = vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer);
+    while (pending > 0 && route_frame_tick(route)) {
+        const guint after = vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer);
+        if (after >= pending)
             break;
-        if (route_frame_tick(route) == G_SOURCE_REMOVE)
-            break;
-        const guint after =
-            vivid_producer_renderer_pending_dmabuf_frame_count(route->renderer);
-        if (after < before) {
-            no_progress_passes = 0;
-            continue;
-        }
-        no_progress_passes++;
-        if (no_progress_passes >= 2)
-            break;
+        pending = after;
     }
     return G_SOURCE_REMOVE;
 }
