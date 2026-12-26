@@ -644,8 +644,6 @@ handle_layer_configure(void* data,
                       output->configured_w,
                       output->configured_h,
                       serial);
-    if (first && output->app && output->app->initial_topology_ready)
-        vivid_wayland_producer_restart_for_topology(output->app, "layer surface configured");
     if (first)
         draw_clear_placeholder(output);
     else
@@ -668,9 +666,9 @@ handle_layer_closed(void* data, struct zwlr_layer_surface_v1* layer)
     vivid_wayland_output_destroy_layer(output);
     output->layer_closed = true;
     if (output->app) {
-        renumber_outputs(output->app);
         if (changed_topology && output->app->initial_topology_ready)
             vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
+        renumber_outputs(output->app);
     }
 }
 
@@ -980,7 +978,9 @@ add_output(VividWaylandApp* app,
     /* wl_output.done was introduced in version 2; version 1 has no batch marker. */
     output->wl_done = advertised_version < 2;
     output->monitor_index = slot;
-    output->consumer_output_id = output->monitor_index + 1;
+    /* A hotplug can reuse a lower slot. Keep existing connection-local IDs
+     * stable while the monitor indices are renumbered for the new layout. */
+    output->consumer_output_id = slot + 1;
     wl_output_add_listener(wl_output, &output_listener, output);
     ensure_xdg_output(output);
     if (output->wl_done)
@@ -1007,9 +1007,9 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
             output->wl_output = NULL;
         }
         output->destroyed = true;
-        renumber_outputs(app);
         if (changed_topology && app->initial_topology_ready)
             vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
+        renumber_outputs(app);
         return;
     }
 }
@@ -1068,10 +1068,14 @@ renumber_outputs(VividWaylandApp* app)
 {
     uint32_t index = 0;
     for (uint32_t i = 0; i < app->n_outputs; i++) {
-        if (app->outputs[i].destroyed || app->outputs[i].layer_closed)
+        VividWaylandOutput* output = &app->outputs[i];
+        if (output->destroyed || output->layer_closed)
             continue;
-        app->outputs[i].monitor_index = index;
-        app->outputs[i].consumer_output_id = index + 1;
+        if (output->monitor_index != index) {
+            output->monitor_index = index;
+            if (output->registered)
+                vivid_wayland_producer_update_output(app, output);
+        }
         index++;
     }
 }
