@@ -120,10 +120,6 @@ route_link_attach(VividRouteTable* table, Output* output, RenderRoute* route)
     link->route = route;
     link->output = output;
     link->enabled = TRUE;
-    link->clear_rgba[0] = 0.0f;
-    link->clear_rgba[1] = 0.0f;
-    link->clear_rgba[2] = 0.0f;
-    link->clear_rgba[3] = 1.0f;
     g_ptr_array_add(table->links, link);
     output_set_route(output, route);
     producer_route_cancel_orphan_reap(route);

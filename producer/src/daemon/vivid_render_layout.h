@@ -31,39 +31,31 @@ typedef struct
     gdouble y;
 } VividLayoutLocation;
 
-typedef enum
+typedef struct
 {
-    VIVID_ROTATION_NORMAL = 0,
-    VIVID_ROTATION_CW90 = 1,
-    VIVID_ROTATION_CW180 = 2,
-    VIVID_ROTATION_CW270 = 3,
-} VividRotation;
+    VividRenderSize display;
+    VividRenderRect source;
+    VividRenderRect destination;
+    guint32         transform;
+} VividRenderLayout;
 
 VividFillMode vivid_render_layout_fillmode_from_content_fit(gint content_fit);
 VividLayoutLocation vivid_render_layout_location_from_preset(gint preset);
 const gchar* vivid_render_layout_transform_string(guint32 wl_transform);
 guint32      vivid_render_layout_transform_from_string(const gchar* text);
 
-void vivid_render_layout_cover_source(guint32          source_width,
-                                      guint32          source_height,
-                                      guint32          destination_width,
-                                      guint32          destination_height,
-                                      VividRenderRect* out_source);
+gboolean vivid_render_layout_update(VividRenderLayout*  layout,
+                                    VividFillMode       fillmode,
+                                    VividLayoutLocation location,
+                                    VividRenderSize     texture,
+                                    VividRenderSize     display,
+                                    guint32             transform);
 
-void vivid_render_layout_compute(VividFillMode          fillmode,
-                                 VividLayoutLocation    location,
-                                 VividRenderSize        tex_size,
-                                 VividRenderSize        display_size,
-                                 VividRenderRect*       out_src,
-                                 VividRenderRect*       out_dst);
-
-void vivid_render_layout_display_point_to_texture(gdouble           display_x,
-                                                  gdouble           display_y,
-                                                  guint32           transform,
-                                                  const VividRenderRect* src,
-                                                  const VividRenderRect* dst,
-                                                  gdouble*          out_tex_x,
-                                                  gdouble*          out_tex_y);
+void vivid_render_layout_display_point_to_texture(const VividRenderLayout* layout,
+                                                  gdouble                  display_x,
+                                                  gdouble                  display_y,
+                                                  gdouble*                 out_tex_x,
+                                                  gdouble*                 out_tex_y);
 
 VividRenderSize vivid_render_layout_clone_route_size(VividRenderSize        primary,
                                                      const VividRenderSize* outputs,

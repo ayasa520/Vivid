@@ -118,19 +118,14 @@ anchor_dst_rect(VividLayoutLocation location,
     out_dst->height = draw_height;
 }
 
-void
-vivid_render_layout_compute(VividFillMode       fillmode,
-                            VividLayoutLocation location,
-                            VividRenderSize     tex_size,
-                            VividRenderSize     display_size,
-                            VividRenderRect*    out_src,
-                            VividRenderRect*    out_dst)
+static void
+compute_rects(VividFillMode       fillmode,
+              VividLayoutLocation location,
+              VividRenderSize     tex_size,
+              VividRenderSize     display_size,
+              VividRenderRect*    out_src,
+              VividRenderRect*    out_dst)
 {
-    g_return_if_fail(out_src != NULL && out_dst != NULL);
-
-    tex_size = normalize_size(tex_size);
-    display_size = normalize_size(display_size);
-
     const gdouble tex_w = tex_size.width;
     const gdouble tex_h = tex_size.height;
     const gdouble disp_w = display_size.width;
@@ -203,97 +198,74 @@ vivid_render_layout_compute(VividFillMode       fillmode,
     }
 }
 
-static void
-inverse_transform_normalized(guint32 transform, gdouble* x, gdouble* y)
+static gboolean
+rect_equal(VividRenderRect a, VividRenderRect b)
 {
-    gdouble cx = *x - 0.5;
-    gdouble cy = *y - 0.5;
-    const gboolean flip = transform >= 4;
-    const guint rotation = flip ? transform - 4 : transform;
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
 
-    if (flip)
-        cx = -cx;
+gboolean
+vivid_render_layout_update(VividRenderLayout*  layout,
+                           VividFillMode       fillmode,
+                           VividLayoutLocation location,
+                           VividRenderSize     texture,
+                           VividRenderSize     display,
+                           guint32             transform)
+{
+    display = normalize_size(display);
+    /* Consumers draw the destination rectangle before rotating about the
+     * display center. Both mirrored and regular quarter turns swap axes. */
+    const VividRenderSize canvas = (transform & 1u)
+        ? (VividRenderSize) { display.height, display.width }
+        : display;
+    VividRenderLayout next = { .display = display, .transform = transform };
+    compute_rects(fillmode, location, normalize_size(texture), canvas,
+                  &next.source, &next.destination);
 
-    gdouble rx = cx;
-    gdouble ry = cy;
-    switch (rotation % 4) {
-    case 0:
-        break;
+    const gboolean changed = layout->transform != next.transform ||
+        layout->display.width != display.width || layout->display.height != display.height ||
+        !rect_equal(layout->source, next.source) ||
+        !rect_equal(layout->destination, next.destination);
+    *layout = next;
+    return changed;
+}
+
+void
+vivid_render_layout_display_point_to_texture(const VividRenderLayout* layout,
+                                             gdouble                  display_x,
+                                             gdouble                  display_y,
+                                             gdouble*                 out_tex_x,
+                                             gdouble*                 out_tex_y)
+{
+    /* Undo the consumer's mirror and clockwise rotation in display pixels
+     * before normalizing within the (possibly offset) destination rectangle. */
+    const gdouble width = layout->display.width;
+    const gdouble height = layout->display.height;
+    const gdouble x = (layout->transform & 4u) ? width - display_x : display_x;
+    const gdouble y = display_y;
+    gdouble u = x;
+    gdouble v = y;
+    switch (layout->transform & 3u) {
     case 1:
-        rx = -cy;
-        ry = cx;
+        u = y;
+        v = width - x;
         break;
     case 2:
-        rx = -cx;
-        ry = -cy;
+        u = width - x;
+        v = height - y;
         break;
     case 3:
-        rx = cy;
-        ry = -cx;
-        break;
-    default:
+        u = height - y;
+        v = x;
         break;
     }
 
-    *x = rx + 0.5;
-    *y = ry + 0.5;
-}
-
-void
-vivid_render_layout_display_point_to_texture(gdouble                display_x,
-                                             gdouble                display_y,
-                                             guint32                transform,
-                                             const VividRenderRect* src,
-                                             const VividRenderRect* dst,
-                                             gdouble*               out_tex_x,
-                                             gdouble*               out_tex_y)
-{
-    g_return_if_fail(src != NULL && dst != NULL && out_tex_x != NULL && out_tex_y != NULL);
-
-    const gdouble dst_width = MAX(dst->width, 1.0);
-    const gdouble dst_height = MAX(dst->height, 1.0);
-    gdouble nx = (display_x - dst->x) / dst_width;
-    gdouble ny = (display_y - dst->y) / dst_height;
-
-    nx = CLAMP(nx, 0.0, 1.0);
-    ny = CLAMP(ny, 0.0, 1.0);
-    inverse_transform_normalized(transform, &nx, &ny);
-
-    *out_tex_x = src->x + nx * MAX(src->width, 1.0);
-    *out_tex_y = src->y + ny * MAX(src->height, 1.0);
-}
-
-void
-vivid_render_layout_cover_source(guint32          source_width,
-                                   guint32          source_height,
-                                   guint32          destination_width,
-                                   guint32          destination_height,
-                                   VividRenderRect* out_source)
-{
-    g_return_if_fail(out_source != NULL);
-
-    source_width = MAX(source_width, 1u);
-    source_height = MAX(source_height, 1u);
-    destination_width = MAX(destination_width, 1u);
-    destination_height = MAX(destination_height, 1u);
-
-    const gdouble source_aspect =
-        (gdouble)source_width / (gdouble)source_height;
-    const gdouble destination_aspect =
-        (gdouble)destination_width / (gdouble)destination_height;
-
-    out_source->x = 0.0;
-    out_source->y = 0.0;
-    out_source->width = source_width;
-    out_source->height = source_height;
-
-    if (source_aspect > destination_aspect) {
-        out_source->width = (gdouble)source_height * destination_aspect;
-        out_source->x = ((gdouble)source_width - out_source->width) * 0.5;
-    } else if (source_aspect < destination_aspect) {
-        out_source->height = (gdouble)source_width / destination_aspect;
-        out_source->y = ((gdouble)source_height - out_source->height) * 0.5;
-    }
+    const VividRenderRect* dst = &layout->destination;
+    const VividRenderRect* src = &layout->source;
+    const gdouble nx = (u - dst->x) / MAX(dst->width, 1.0);
+    const gdouble ny = (v - dst->y) / MAX(dst->height, 1.0);
+    *out_tex_x = src->x + CLAMP(nx, 0.0, 1.0) * src->width;
+    *out_tex_y = src->y + CLAMP(ny, 0.0, 1.0) * src->height;
 }
 
 VividRenderSize

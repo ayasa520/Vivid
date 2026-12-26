@@ -162,6 +162,10 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_frame_clock_test PRIVATE PkgConfig::GLIB)
   add_test(NAME vivid_frame_clock COMMAND vivid_frame_clock_test)
 
+  add_executable(vivid_render_layout_test tests/vivid_render_layout_test.c vivid_render_layout.c)
+  target_link_libraries(vivid_render_layout_test PRIVATE PkgConfig::GLIB)
+  add_test(NAME vivid_render_layout COMMAND vivid_render_layout_test)
+
   add_executable(vivid_dmabuf_negotiation_test
     tests/vivid_dmabuf_negotiation_test.c
     vivid_dmabuf_negotiation.c

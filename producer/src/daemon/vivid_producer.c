@@ -181,8 +181,7 @@ struct _Output
     gchar* display_key;
     gchar* display_name;
     guint32 register_transform;
-    VividRenderRect source_rect;
-    VividRenderRect dest_rect;
+    VividRenderLayout layout;
     guint32 window_state_flags;
     VividPolicyContribution policy;
     OutputBuffer buffers[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
@@ -192,7 +191,7 @@ typedef struct
 {
     VividFillMode       fillmode;
     VividLayoutLocation location;
-    VividRotation       rotation;
+    guint32             transform;
 } OutputLayoutParams;
 
 struct _RenderRoute
@@ -550,27 +549,6 @@ render_route_free(RenderRoute* route)
 }
 
 static void
-producer_sync_link_clear_rgba(RouteLink* link, RenderRoute* route)
-{
-    if (!link)
-        return;
-
-    gfloat rgba[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    if (route && route->renderer &&
-        vivid_producer_renderer_get_clear_rgba(route->renderer, rgba)) {
-        link->clear_rgba[0] = rgba[0];
-        link->clear_rgba[1] = rgba[1];
-        link->clear_rgba[2] = rgba[2];
-        link->clear_rgba[3] = rgba[3];
-    } else {
-        link->clear_rgba[0] = 0.0f;
-        link->clear_rgba[1] = 0.0f;
-        link->clear_rgba[2] = 0.0f;
-        link->clear_rgba[3] = 1.0f;
-    }
-}
-
-static void
 producer_resync_set_config_for_output(Producer* producer, Output* output)
 {
     if (!producer || !output || !output->active || !output->client)
@@ -678,111 +656,6 @@ producer_get_or_create_clone_route(Producer* producer)
     return route;
 }
 
-gboolean
-route_link_apply_layout(RouteLink*          link,
-                        Output*             output,
-                        guint32             route_width,
-                        guint32             route_height,
-                        VividFillMode       fillmode,
-                        VividLayoutLocation location,
-                        VividRotation       rotation)
-{
-    if (!link || !output)
-        return FALSE;
-
-    const guint32 old_width = output->width;
-    const guint32 old_height = output->height;
-    const VividRenderRect old_source = link->src_rect;
-    const VividRenderRect old_dest = link->dst_rect;
-    const guint32 old_transform = link->transform;
-
-    output->width = CLAMP(route_width, 1u, OUTPUT_MAX_DIMENSION);
-    output->height = CLAMP(route_height, 1u, OUTPUT_MAX_DIMENSION);
-
-    VividRenderSize display_size = {
-        .width = output->target_width,
-        .height = output->target_height,
-    };
-    if (rotation == VIVID_ROTATION_CW90 || rotation == VIVID_ROTATION_CW270) {
-        display_size.width = output->target_height;
-        display_size.height = output->target_width;
-    }
-
-    vivid_render_layout_compute(fillmode,
-                                location,
-                                (VividRenderSize) {
-                                    .width = output->width,
-                                    .height = output->height,
-                                },
-                                display_size,
-                                &link->src_rect,
-                                &link->dst_rect);
-
-    link->transform = (guint32)rotation;
-
-    output->source_rect = link->src_rect;
-    output->dest_rect = link->dst_rect;
-
-    return old_width != output->width ||
-        old_height != output->height ||
-        old_source.x != link->src_rect.x ||
-        old_source.y != link->src_rect.y ||
-        old_source.width != link->src_rect.width ||
-        old_source.height != link->src_rect.height ||
-        old_dest.x != link->dst_rect.x ||
-        old_dest.y != link->dst_rect.y ||
-        old_dest.width != link->dst_rect.width ||
-        old_dest.height != link->dst_rect.height ||
-        old_transform != link->transform;
-}
-
-gboolean
-route_link_apply_clone_layout(RouteLink* link,
-                              Output*    output,
-                              guint32    route_width,
-                              guint32    route_height)
-{
-    if (!link || !output)
-        return FALSE;
-
-    const guint32 old_width = output->width;
-    const guint32 old_height = output->height;
-    const VividRenderRect old_source = link->src_rect;
-    const VividRenderRect old_dest = link->dst_rect;
-    const guint32 old_transform = link->transform;
-
-    output->width = CLAMP(route_width, 1u, OUTPUT_MAX_DIMENSION);
-    output->height = CLAMP(route_height, 1u, OUTPUT_MAX_DIMENSION);
-
-    link->dst_rect = (VividRenderRect) {
-        .x = 0.0,
-        .y = 0.0,
-        .width = output->target_width,
-        .height = output->target_height,
-    };
-    vivid_render_layout_cover_source(output->width,
-                                     output->height,
-                                     output->target_width,
-                                     output->target_height,
-                                     &link->src_rect);
-    link->transform = 0;
-
-    output->source_rect = link->src_rect;
-    output->dest_rect = link->dst_rect;
-
-    return old_width != output->width ||
-        old_height != output->height ||
-        old_source.x != link->src_rect.x ||
-        old_source.y != link->src_rect.y ||
-        old_source.width != link->src_rect.width ||
-        old_source.height != link->src_rect.height ||
-        old_dest.x != link->dst_rect.x ||
-        old_dest.y != link->dst_rect.y ||
-        old_dest.width != link->dst_rect.width ||
-        old_dest.height != link->dst_rect.height ||
-        old_transform != link->transform;
-}
-
 static JsonNode*
 json_object_get_member_alias(const JsonObject* object,
                              const gchar* kebab_member,
@@ -849,12 +722,12 @@ producer_output_layout_params(const Producer* producer, const Output* output)
 {
     OutputLayoutParams params = {
         .fillmode = vivid_render_layout_fillmode_from_content_fit(
-            producer ? producer->config.content_fit : 1),
+            producer->config.content_fit),
         .location = { 50.0, 50.0 },
-        .rotation = VIVID_ROTATION_NORMAL,
+        .transform = output->register_transform,
     };
 
-    if (!producer || !output || !output->display_key || !*output->display_key)
+    if (!output->display_key || !*output->display_key)
         return params;
 
     const VividDisplayPrefs* prefs =
@@ -867,7 +740,7 @@ producer_output_layout_params(const Producer* producer, const Output* output)
     if (prefs->location != VIVID_DISPLAY_PREFS_UNSET)
         params.location = vivid_render_layout_location_from_preset(prefs->location);
     if (prefs->rotation != VIVID_DISPLAY_PREFS_UNSET)
-        params.rotation = (VividRotation)CLAMP(prefs->rotation, 0, 3);
+        params.transform = (guint32)CLAMP(prefs->rotation, 0, 3);
 
     const JsonObject* project = prefs->project;
     if (project) {
@@ -883,6 +756,29 @@ producer_output_layout_params(const Producer* producer, const Output* output)
     }
 
     return params;
+}
+
+static gboolean
+output_apply_layout(Output* output, const RenderRoute* route)
+{
+    const OutputLayoutParams params = route->clone_route
+        ? (OutputLayoutParams) {
+            .fillmode = VIVID_FILL_MODE_PRESERVE_ASPECT_CROP,
+            .location = { 50.0, 50.0 },
+            .transform = output->register_transform,
+        }
+        : producer_output_layout_params(route->producer, output);
+    const gboolean resized = output->width != route->width || output->height != route->height;
+    output->width = route->width;
+    output->height = route->height;
+    const gboolean changed =
+        vivid_render_layout_update(&output->layout,
+                                   params.fillmode,
+                                   params.location,
+                                   (VividRenderSize) { output->width, output->height },
+                                   (VividRenderSize) { output->target_width, output->target_height },
+                                   params.transform);
+    return resized || changed;
 }
 
 static gchar*
@@ -3599,18 +3495,9 @@ output_new(Client*   client,
     output->desktop = g_strdup(desktop ? desktop : "");
     output->display_key = g_strdup(display_key ? display_key : "");
     output->display_name = g_strdup(display_name ? display_name : "");
-    output->source_rect = (VividRenderRect) {
-        .x = 0.0,
-        .y = 0.0,
-        .width = output->width,
-        .height = output->height,
-    };
-    output->dest_rect = (VividRenderRect) {
-        .x = 0.0,
-        .y = 0.0,
-        .width = output->target_width,
-        .height = output->target_height,
-    };
+    output->layout.display = (VividRenderSize) { output->target_width, output->target_height };
+    output->layout.source = (VividRenderRect) { 0, 0, output->width, output->height };
+    output->layout.destination = output->layout.source;
     output->generation = 1;
     output->sequence = 0;
     return output;
@@ -3928,13 +3815,8 @@ producer_relayout_outputs(Producer* producer, gboolean mark_rebind)
             Client* client = g_ptr_array_index(producer->clients, client_index);
             for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
                 Output* output = g_ptr_array_index(client->outputs, output_index);
-                RouteLink* link = route_link_attach(&producer->route_table, output, route);
-                const gboolean output_changed =
-                    route_link_apply_clone_layout(link,
-                                                  output,
-                                                  route->width,
-                                                  route->height);
-                producer_sync_link_clear_rgba(link, route);
+                route_link_attach(&producer->route_table, output, route);
+                const gboolean output_changed = output_apply_layout(output, route);
                 if (mark_rebind && (route_changed || output_changed)) {
                     output->needs_renderer_rebind = TRUE;
                     output->next_renderer_retry_time_usec = 0;
@@ -3994,27 +3876,7 @@ producer_relayout_outputs(Producer* producer, gboolean mark_rebind)
                                                       route->width,
                                                       route->height,
                                                       route->scale);
-            RouteLink* link = route_link_for_output(&producer->route_table, output);
-            const OutputLayoutParams layout =
-                producer_output_layout_params(producer, output);
-            const gboolean output_changed = link
-                ? route_link_apply_layout(link,
-                                          output,
-                                          route->width,
-                                          route->height,
-                                          layout.fillmode,
-                                          layout.location,
-                                          layout.rotation)
-                : FALSE;
-            if (link)
-                producer_sync_link_clear_rgba(link, route);
-            if (link && output->register_transform != 0) {
-                const VividDisplayPrefs* prefs =
-                    vivid_producer_config_display_prefs(&producer->config,
-                                                        output->display_key);
-                if (!prefs || prefs->rotation == VIVID_DISPLAY_PREFS_UNSET)
-                    link->transform = output->register_transform;
-            }
+            const gboolean output_changed = output_apply_layout(output, route);
             if (mark_rebind && (route_changed || output_changed)) {
                 output->needs_renderer_rebind = TRUE;
                 output->next_renderer_retry_time_usec = 0;
@@ -4261,9 +4123,10 @@ send_bind_buffers(Client* client, const Output* output)
 static gchar*
 build_set_config_json(Producer* producer, const Output* output)
 {
-    const RouteLink* link = route_link_for_output(&producer->route_table, output);
-    const VividRenderRect source = link ? link->src_rect : output->source_rect;
-    const VividRenderRect dest = link ? link->dst_rect : output->dest_rect;
+    const VividRenderRect source = output->layout.source;
+    const VividRenderRect dest = output->layout.destination;
+    gfloat clear_rgba[4] = { 0, 0, 0, 1 };
+    vivid_producer_renderer_get_clear_rgba(output_renderer(output), clear_rgba);
     g_autoptr(JsonBuilder) builder = json_builder_new();
     const guint64 config_generation = producer_next_config_generation(producer);
 
@@ -4300,14 +4163,11 @@ build_set_config_json(Producer* producer, const Output* output)
     json_builder_end_object(builder);
     json_builder_set_member_name(builder, VIVID_JSON_SET_CONFIG_TRANSFORM);
     json_builder_add_string_value(builder,
-                                  vivid_render_layout_transform_string(
-                                      link ? link->transform : 0));
+                                  vivid_render_layout_transform_string(output->layout.transform));
     json_builder_set_member_name(builder, VIVID_JSON_SET_CONFIG_CLEAR_COLOR);
     json_builder_begin_array(builder);
-    json_builder_add_double_value(builder, link ? link->clear_rgba[0] : 0.0);
-    json_builder_add_double_value(builder, link ? link->clear_rgba[1] : 0.0);
-    json_builder_add_double_value(builder, link ? link->clear_rgba[2] : 0.0);
-    json_builder_add_double_value(builder, link ? link->clear_rgba[3] : 1.0);
+    for (guint i = 0; i < G_N_ELEMENTS(clear_rgba); i++)
+        json_builder_add_double_value(builder, clear_rgba[i]);
     json_builder_end_array(builder);
     json_builder_end_object(builder);
 
@@ -4649,8 +4509,8 @@ output_init_rebind_candidate(const Output* current, Output* candidate)
     candidate->desktop = current->desktop;
     candidate->display_key = current->display_key;
     candidate->display_name = current->display_name;
-    candidate->source_rect = current->source_rect;
-    candidate->dest_rect = current->dest_rect;
+    candidate->register_transform = current->register_transform;
+    candidate->layout = current->layout;
     candidate->generation = current->generation + 1;
     candidate->sequence = current->sequence + 1;
     candidate->n_producer_blacklist = current->n_producer_blacklist;
@@ -6276,14 +6136,7 @@ producer_apply_config_to_global_renderer(Producer* producer)
                       ? per_output_project_path
                       : "(none)");
         RenderRoute* clone_route = producer_find_clone_route(producer);
-        if (clone_route && producer->route_table.links) {
-            for (guint link_index = 0; link_index < producer->route_table.links->len; link_index++) {
-                RouteLink* link = g_ptr_array_index(producer->route_table.links, link_index);
-                if (link && link->route == clone_route)
-                    producer_sync_link_clear_rgba(link, clone_route);
-            }
-            producer_resync_route_set_configs(producer, clone_route);
-        }
+        producer_resync_route_set_configs(producer, clone_route);
     }
 }
 
@@ -6359,13 +6212,6 @@ producer_render_route_apply_config(RenderRoute* route)
                                          per_output_project_path,
                                          per_output_user_properties);
 
-    if (route->producer->route_table.links) {
-        for (guint link_index = 0; link_index < route->producer->route_table.links->len; link_index++) {
-            RouteLink* link = g_ptr_array_index(route->producer->route_table.links, link_index);
-            if (link && link->route == route)
-                producer_sync_link_clear_rgba(link, route);
-        }
-    }
     producer_resync_route_set_configs(route->producer, route);
 }
 
@@ -6932,6 +6778,7 @@ output_update_from_json(Output* output, JsonObject* object)
     const guint32 old_target_height = output->target_height;
     const gdouble old_scale = output->scale;
     const guint32 old_refresh_rate_mhz = output->refresh_rate_mhz;
+    const guint32 old_transform = output->register_transform;
     g_autofree gchar* old_desktop = g_strdup(output->desktop ? output->desktop : "");
     g_autofree gchar* old_display_key =
         g_strdup(output->display_key ? output->display_key : "");
@@ -6989,6 +6836,10 @@ output_update_from_json(Output* output, JsonObject* object)
         output->desktop =
             g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP, ""));
     }
+    if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM)) {
+        output->register_transform = vivid_render_layout_transform_from_string(
+            vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM, "normal"));
+    }
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY)) {
         g_free(output->display_key);
         output->display_key =
@@ -7010,6 +6861,7 @@ output_update_from_json(Output* output, JsonObject* object)
         old_target_height != output->target_height ||
         old_scale != output->scale ||
         old_refresh_rate_mhz != output->refresh_rate_mhz ||
+        old_transform != output->register_transform ||
         g_strcmp0(old_desktop, output->desktop) != 0 ||
         g_strcmp0(old_display_key, output->display_key) != 0 ||
         g_strcmp0(old_display_name, output->display_name) != 0;
@@ -7157,16 +7009,9 @@ handle_pointer_event(Client* client, guint16 opcode, const guint8* body, gsize b
         return TRUE;
 
     if (event_output) {
-        const RouteLink* link =
-            route_link_for_output(&client->producer->route_table, event_output);
-        const VividRenderRect source = link ? link->src_rect : event_output->source_rect;
-        const VividRenderRect dest = link ? link->dst_rect : event_output->dest_rect;
-        const guint32 transform = link ? link->transform : 0;
-        vivid_render_layout_display_point_to_texture(pointer_x,
+        vivid_render_layout_display_point_to_texture(&event_output->layout,
+                                                     pointer_x,
                                                      pointer_y,
-                                                     transform,
-                                                     &source,
-                                                     &dest,
                                                      &pointer_x,
                                                      &pointer_y);
     }
