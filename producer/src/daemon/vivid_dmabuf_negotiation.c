@@ -14,8 +14,8 @@
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
 
-static gboolean
-uuid_is_known(const guint8 uuid[VIVID_DMABUF_DEVICE_UUID_BYTES])
+gboolean
+vivid_dmabuf_uuid_is_known(const guint8 uuid[VIVID_DMABUF_DEVICE_UUID_BYTES])
 {
     for (guint i = 0; i < VIVID_DMABUF_DEVICE_UUID_BYTES; i++) {
         if (uuid[i] != 0)
@@ -44,8 +44,8 @@ pick_sync_mode(guint32 producer_sync, guint32 consumer_sync)
     return 0;
 }
 
-static gboolean
-modifier_is_linear(guint64 modifier)
+gboolean
+vivid_dmabuf_modifier_is_linear(guint64 modifier)
 {
     return modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID;
 }
@@ -160,8 +160,8 @@ vivid_dmabuf_device_identity_same_device(const VividDmaBufDeviceIdentity* a,
     if (!a || !b)
         return FALSE;
 
-    const gboolean a_uuid_known = uuid_is_known(a->device_uuid);
-    const gboolean b_uuid_known = uuid_is_known(b->device_uuid);
+    const gboolean a_uuid_known = vivid_dmabuf_uuid_is_known(a->device_uuid);
+    const gboolean b_uuid_known = vivid_dmabuf_uuid_is_known(b->device_uuid);
     if (a_uuid_known && b_uuid_known) {
         /*
          * Vulkan deviceUUID is the strongest identity source: when both sides
@@ -311,7 +311,7 @@ pick_same_device_format(const VividDmaBufPeerCaps* producer,
                 continue;
             }
 
-            if (!modifier_is_linear(producer_cap->modifier)) {
+            if (!vivid_dmabuf_modifier_is_linear(producer_cap->modifier)) {
                 *out_cap = *producer_cap;
                 return TRUE;
             }
@@ -379,7 +379,7 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
         }
 
         out_scheme->fourcc = cap.fourcc;
-        out_scheme->modifier = modifier_is_linear(cap.modifier)
+        out_scheme->modifier = vivid_dmabuf_modifier_is_linear(cap.modifier)
             ? DRM_FORMAT_MOD_LINEAR
             : cap.modifier;
         out_scheme->plane_count = cap.plane_count;
@@ -388,7 +388,7 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
         out_scheme->memory_hint =
             pick_memory_hint_same_device(producer->memory_hints,
                                          consumer->memory_hints);
-        if (modifier_is_linear(cap.modifier)) {
+        if (vivid_dmabuf_modifier_is_linear(cap.modifier)) {
             out_scheme->path = VIVID_DMABUF_NEGOTIATED_COMPAT_LINEAR;
             out_scheme->memory_source = VIVID_DMABUF_MEMORY_SOURCE_GPU_LINEAR;
         } else {

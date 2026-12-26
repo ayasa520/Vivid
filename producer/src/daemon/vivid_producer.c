@@ -14,7 +14,7 @@
 #include "vivid_route_table.h"
 #include "vivid_window_facts.h"
 
-#include "vivid_dmabuf_negotiation.h"
+#include "vivid_dmabuf_caps.h"
 #include "vivid_producer_renderer.h"
 #include "vivid_render_layout.h"
 #include "vivid_unbind_ack_tracker.h"
@@ -38,7 +38,6 @@
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -53,19 +52,9 @@
 #define RELEASE_GATE_WAIT_TIMEOUT_MSEC 600u
 #define CLIENT_SOCKET_SOURCE_PRIORITY G_PRIORITY_HIGH
 #define CLIENT_OUTBOX_MAX_BYTES (256u * 1024u)
-#define DMABUF_CAPS_VERSION 3u
-#define DMABUF_RELAY_MODE_SHADOW_COPY "shadow-copy-v1"
-
 #ifndef DRM_FORMAT_MOD_INVALID
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
-
-#define VIVID_PRODUCER_BUFFER_ERROR (vivid_producer_buffer_error_quark())
-
-typedef enum
-{
-    VIVID_PRODUCER_BUFFER_ERROR_FAILED,
-} VividProducerBufferError;
 
 typedef struct _Producer Producer;
 typedef struct _Client Client;
@@ -73,38 +62,6 @@ typedef struct _Output Output;
 typedef struct _RenderRoute RenderRoute;
 typedef struct _ReleaseGroup ReleaseGroup;
 typedef struct _RenderRouteReleaseGateContext RenderRouteReleaseGateContext;
-
-typedef struct
-{
-    guint32 fourcc;
-    guint64 modifier;
-    guint32 plane_count;
-} ConsumerDmaBufModifier;
-
-typedef struct
-{
-    gboolean present;
-    guint32 version;
-    gboolean skips_external_only_modifiers;
-    gchar* backend;
-    gchar* probe;
-    gchar* render_node;
-    gchar* vendor;
-    gchar* pci_address;
-    gchar* device_uuid;
-    gchar* driver_uuid;
-    gchar* identity_mode;
-    GArray* fourccs;                 /* guint32 */
-    GArray* implicit_linear_fourccs;  /* guint32 */
-    GArray* modifiers;               /* ConsumerDmaBufModifier */
-    VividDmaBufPeerCaps peer_caps;
-    gboolean hint_host_visible;
-    gboolean hint_device_local;
-    gboolean hint_implicit_linear;
-    gboolean sync_explicit_acquire;
-    gboolean sync_release_syncobj;
-    gboolean relay_shadow_copy;
-} ConsumerDmaBufCaps;
 
 typedef enum
 {
@@ -306,7 +263,7 @@ struct _Client
     ClientProtocolState protocol_state;
     VividDisplayRecvState recv_state;
     GPtrArray* outputs;
-    ConsumerDmaBufCaps dmabuf_caps;
+    VividConsumerDmaBufCaps* dmabuf_caps;
     VividUnbindAckTracker unbind_acks;
     GQueue outbox;
     gsize outbox_pending_bytes;
@@ -400,7 +357,6 @@ static gboolean render_route_release_gate_wait(gpointer user_data,
                                                guint32  buffer_index,
                                                guint32  timeout_ms);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
-static void set_buffer_error(GError** error, const gchar* format, ...) G_GNUC_PRINTF(2, 3);
 static VividDisplayClientRole
 client_role_from_text(const gchar* text)
 {
@@ -1078,729 +1034,6 @@ producer_prune_unused_routes(Producer* producer)
     }
 }
 
-static void
-consumer_dmabuf_caps_init(ConsumerDmaBufCaps* caps)
-{
-    memset(caps, 0, sizeof(*caps));
-    caps->fourccs = g_array_new(FALSE, FALSE, sizeof(guint32));
-    caps->implicit_linear_fourccs = g_array_new(FALSE, FALSE, sizeof(guint32));
-    caps->modifiers = g_array_new(FALSE, FALSE, sizeof(ConsumerDmaBufModifier));
-    vivid_dmabuf_peer_caps_init(&caps->peer_caps);
-}
-
-static void
-consumer_dmabuf_caps_clear(ConsumerDmaBufCaps* caps)
-{
-    if (!caps)
-        return;
-
-    g_clear_pointer(&caps->backend, g_free);
-    g_clear_pointer(&caps->probe, g_free);
-    g_clear_pointer(&caps->render_node, g_free);
-    g_clear_pointer(&caps->vendor, g_free);
-    g_clear_pointer(&caps->pci_address, g_free);
-    g_clear_pointer(&caps->device_uuid, g_free);
-    g_clear_pointer(&caps->driver_uuid, g_free);
-    g_clear_pointer(&caps->identity_mode, g_free);
-    if (caps->fourccs)
-        g_array_unref(caps->fourccs);
-    if (caps->implicit_linear_fourccs)
-        g_array_unref(caps->implicit_linear_fourccs);
-    if (caps->modifiers)
-        g_array_unref(caps->modifiers);
-    memset(caps, 0, sizeof(*caps));
-}
-
-static gboolean
-hex_uuid_to_bytes(const gchar* text,
-                  guint8       out_uuid[VIVID_DMABUF_DEVICE_UUID_BYTES])
-{
-    if (!text || !*text || !out_uuid)
-        return FALSE;
-
-    gchar compact[(VIVID_DMABUF_DEVICE_UUID_BYTES * 2) + 1] = {0};
-    guint cursor = 0;
-    for (const gchar* p = text; *p; p++) {
-        if (*p == '-')
-            continue;
-        if (!g_ascii_isxdigit(*p) || cursor >= sizeof(compact) - 1)
-            return FALSE;
-        compact[cursor++] = *p;
-    }
-    if (cursor != VIVID_DMABUF_DEVICE_UUID_BYTES * 2)
-        return FALSE;
-
-    for (guint i = 0; i < VIVID_DMABUF_DEVICE_UUID_BYTES; i++) {
-        gchar byte_text[3] = { compact[i * 2], compact[i * 2 + 1], '\0' };
-        gchar* end = NULL;
-        const guint64 value = g_ascii_strtoull(byte_text, &end, 16);
-        if (!end || *end != '\0' || value > 0xff)
-            return FALSE;
-        out_uuid[i] = (guint8)value;
-    }
-    return TRUE;
-}
-
-static gboolean
-uuid_bytes_known(const guint8 uuid[VIVID_DMABUF_DEVICE_UUID_BYTES])
-{
-    for (guint i = 0; i < VIVID_DMABUF_DEVICE_UUID_BYTES; i++) {
-        if (uuid[i] != 0)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static gboolean
-dmabuf_identity_fill_render_node(VividDmaBufDeviceIdentity* identity,
-                                 const gchar*               render_node)
-{
-    if (!identity)
-        return FALSE;
-
-    identity->drm_render_major = 0;
-    identity->drm_render_minor = 0;
-    g_strlcpy(identity->render_node,
-              render_node ? render_node : "",
-              sizeof(identity->render_node));
-
-    if (!render_node || !*render_node)
-        return FALSE;
-
-    struct stat st;
-    if (stat(render_node, &st) != 0 || !S_ISCHR(st.st_mode))
-        return FALSE;
-
-    identity->drm_render_major = (guint32)major(st.st_rdev);
-    identity->drm_render_minor = (guint32)minor(st.st_rdev);
-    return TRUE;
-}
-
-static void
-dmabuf_identity_fill_from_gpu(VividDmaBufDeviceIdentity* identity,
-                              const VividGpuDevice*      gpu)
-{
-    if (!identity || !gpu)
-        return;
-
-    memcpy(identity->device_uuid,
-           gpu->uuid,
-           MIN((gsize)sizeof(identity->device_uuid),
-               (gsize)sizeof(gpu->uuid)));
-    memcpy(identity->driver_uuid,
-           gpu->driver_uuid,
-           MIN((gsize)sizeof(identity->driver_uuid),
-               (gsize)sizeof(gpu->driver_uuid)));
-    identity->drm_render_major = gpu->drm_render_major;
-    identity->drm_render_minor = gpu->drm_render_minor;
-    g_strlcpy(identity->render_node,
-              gpu->render_node,
-              sizeof(identity->render_node));
-
-    /*
-     * VK_EXT_physical_device_drm is authoritative when present, but keeping a
-     * stat() fallback makes same-device negotiation robust on stacks that
-     * resolve a render node yet leave the DRM properties unset. The fallback
-     * records kernel device numbers only; path strings remain diagnostics.
-     */
-    if ((identity->drm_render_major == 0 && identity->drm_render_minor == 0) &&
-        gpu->render_node[0]) {
-        (void)dmabuf_identity_fill_render_node(identity, gpu->render_node);
-    }
-}
-
-static void
-consumer_dmabuf_caps_parse_uuid(ConsumerDmaBufCaps* caps,
-                                JsonObject*          object,
-                                const gchar*         member,
-                                gchar**              out_text,
-                                guint8               out_uuid[VIVID_DMABUF_DEVICE_UUID_BYTES])
-{
-    (void)caps;
-
-    const gchar* text = vivid_json_get_string(object, member, "");
-    g_clear_pointer(out_text, g_free);
-    *out_text = g_strdup(text ? text : "");
-    if (text && *text && !hex_uuid_to_bytes(text, out_uuid)) {
-        g_warning("VividProducer: consumer caps ignored malformed %s='%s'",
-                  member,
-                  text);
-        memset(out_uuid, 0, VIVID_DMABUF_DEVICE_UUID_BYTES);
-    }
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_sync_caps(ConsumerDmaBufCaps* caps,
-                                     JsonObject*          object,
-                                     GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_SYNC_CAPS))
-        return TRUE;
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_SYNC_CAPS);
-    if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         VIVID_JSON_DMABUF_CAPS_SYNC_CAPS);
-        return FALSE;
-    }
-
-    JsonArray* values = json_node_get_array(member);
-    const guint length = json_array_get_length(values);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* node = json_array_get_element(values, i);
-        if (!node ||
-            !JSON_NODE_HOLDS_VALUE(node) ||
-            json_node_get_value_type(node) != G_TYPE_STRING) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be a string",
-                             VIVID_JSON_DMABUF_CAPS_SYNC_CAPS,
-                             i);
-            return FALSE;
-        }
-        const gchar* cap = json_node_get_string(node);
-        if (g_strcmp0(cap, "implicit") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_IMPLICIT;
-        } else if (g_strcmp0(cap, "explicit-sync-fd") == 0) {
-            caps->sync_explicit_acquire = TRUE;
-        } else if (g_strcmp0(cap, "drm-syncobj-release") == 0 ||
-                   g_strcmp0(cap, "release-syncobj") == 0 ||
-                   g_strcmp0(cap, "syncobj-binary") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
-            caps->sync_release_syncobj = TRUE;
-        } else if (g_strcmp0(cap, "syncobj-timeline") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE;
-        } else {
-            g_message("VividProducer: consumer caps ignored unknown syncCaps[%u]=%s",
-                      i,
-                      cap ? cap : "(null)");
-        }
-    }
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_color_caps(ConsumerDmaBufCaps* caps,
-                                      JsonObject*          object,
-                                      GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_COLOR_CAPS))
-        return TRUE;
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_COLOR_CAPS);
-    if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         VIVID_JSON_DMABUF_CAPS_COLOR_CAPS);
-        return FALSE;
-    }
-
-    JsonArray* values = json_node_get_array(member);
-    const guint length = json_array_get_length(values);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* node = json_array_get_element(values, i);
-        if (!node ||
-            !JSON_NODE_HOLDS_VALUE(node) ||
-            json_node_get_value_type(node) != G_TYPE_STRING) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be a string",
-                             VIVID_JSON_DMABUF_CAPS_COLOR_CAPS,
-                             i);
-            return FALSE;
-        }
-        const gchar* cap = json_node_get_string(node);
-        if (g_strcmp0(cap, "srgb") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_SRGB;
-        } else if (g_strcmp0(cap, "linear") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_LINEAR;
-        } else if (g_strcmp0(cap, "bt601") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_BT601;
-        } else if (g_strcmp0(cap, "bt709") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_BT709;
-        } else if (g_strcmp0(cap, "bt2020") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_BT2020;
-        } else if (g_strcmp0(cap, "full-range") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_RANGE_FULL;
-        } else if (g_strcmp0(cap, "limited-range") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_RANGE_LIMITED;
-        } else if (g_strcmp0(cap, "premultiplied-alpha") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_ALPHA_PREMULTIPLIED;
-        } else if (g_strcmp0(cap, "straight-alpha") == 0) {
-            caps->peer_caps.color_caps |= VIVID_DMABUF_COLOR_CAP_ALPHA_STRAIGHT;
-        } else {
-            g_message("VividProducer: consumer caps ignored unknown colorCaps[%u]=%s",
-                      i,
-                      cap ? cap : "(null)");
-        }
-    }
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_relay_modes(ConsumerDmaBufCaps* caps,
-                                       JsonObject*          object,
-                                       GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_RELAY_MODES)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must advertise %s",
-                         VIVID_JSON_DMABUF_CAPS_RELAY_MODES,
-                         DMABUF_RELAY_MODE_SHADOW_COPY);
-        return FALSE;
-    }
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_RELAY_MODES);
-    if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         VIVID_JSON_DMABUF_CAPS_RELAY_MODES);
-        return FALSE;
-    }
-
-    JsonArray* values = json_node_get_array(member);
-    const guint length = json_array_get_length(values);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* node = json_array_get_element(values, i);
-        if (!node ||
-            !JSON_NODE_HOLDS_VALUE(node) ||
-            json_node_get_value_type(node) != G_TYPE_STRING) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be a string",
-                             VIVID_JSON_DMABUF_CAPS_RELAY_MODES,
-                             i);
-            return FALSE;
-        }
-
-        const gchar* mode = json_node_get_string(node);
-        if (g_strcmp0(mode, DMABUF_RELAY_MODE_SHADOW_COPY) == 0) {
-            caps->relay_shadow_copy = TRUE;
-            caps->peer_caps.relay_modes |= VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
-        } else {
-            g_message("VividProducer: consumer caps ignored unknown relayModes[%u]=%s",
-                      i,
-                      mode ? mode : "(null)");
-        }
-    }
-
-    if (!caps->relay_shadow_copy) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must contain %s",
-                         VIVID_JSON_DMABUF_CAPS_RELAY_MODES,
-                         DMABUF_RELAY_MODE_SHADOW_COPY);
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static void
-consumer_dmabuf_caps_parse_render_node_identity(ConsumerDmaBufCaps* caps)
-{
-    const gboolean drm_identity_known =
-        dmabuf_identity_fill_render_node(&caps->peer_caps.identity,
-                                         caps->render_node);
-
-    if (uuid_bytes_known(caps->peer_caps.identity.device_uuid)) {
-        caps->identity_mode = g_strdup("uuid");
-        return;
-    }
-
-    if (drm_identity_known) {
-        caps->identity_mode = g_strdup("drm-render-node");
-        g_message("VividProducer: consumer backend=%s did not provide "
-                  "deviceUuid; using renderNode=%s DRM identity %u:%u for "
-                  "DMA-BUF same-device negotiation",
-                  caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                  caps->render_node,
-                  caps->peer_caps.identity.drm_render_major,
-                  caps->peer_caps.identity.drm_render_minor);
-        return;
-    }
-
-    if (caps->render_node && *caps->render_node) {
-        caps->identity_mode = g_strdup("render-node-only");
-        g_message("VividProducer: consumer backend=%s did not provide "
-                  "deviceUuid; renderNode=%s could not be resolved to a DRM "
-                  "character-device identity and is diagnostic only. The "
-                  "DMA-BUF picker will use the conservative cross-GPU path",
-                  caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                  caps->render_node);
-        return;
-    }
-
-    caps->identity_mode = g_strdup("unknown");
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_extent_caps(ConsumerDmaBufCaps* caps,
-                                       JsonObject*          object,
-                                       GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_EXTENT_MAX))
-        return TRUE;
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_EXTENT_MAX);
-    if (!member || !JSON_NODE_HOLDS_OBJECT(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an object",
-                         VIVID_JSON_DMABUF_CAPS_EXTENT_MAX);
-        return FALSE;
-    }
-
-    JsonObject* extent = json_node_get_object(member);
-    guint64 width = 0;
-    guint64 height = 0;
-    if ((json_object_has_member(extent, VIVID_JSON_EXTENT_MAX_WIDTH) &&
-         (!vivid_json_read_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_WIDTH), &width) ||
-          width > G_MAXUINT32)) ||
-        (json_object_has_member(extent, VIVID_JSON_EXTENT_MAX_HEIGHT) &&
-         (!vivid_json_read_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_HEIGHT), &height) ||
-          height > G_MAXUINT32))) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s width/height must be uint32",
-                         VIVID_JSON_DMABUF_CAPS_EXTENT_MAX);
-        return FALSE;
-    }
-
-    caps->peer_caps.extent_max_w = (guint32)width;
-    caps->peer_caps.extent_max_h = (guint32)height;
-    return TRUE;
-}
-
-static gboolean
-uint32_array_contains(GArray* array, guint32 value)
-{
-    if (!array)
-        return FALSE;
-    for (guint i = 0; i < array->len; i++) {
-        if (g_array_index(array, guint32, i) == value)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static void
-uint32_array_append_unique(GArray* array, guint32 value)
-{
-    if (!array || uint32_array_contains(array, value))
-        return;
-    g_array_append_val(array, value);
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_uint32_array(GArray*      array,
-                                        JsonObject*  object,
-                                        const gchar* member,
-                                        GError**     error)
-{
-    if (!array || !object || !json_object_has_member(object, member))
-        return TRUE;
-
-    JsonNode* array_node = json_object_get_member(object, member);
-    if (!array_node || !JSON_NODE_HOLDS_ARRAY(array_node)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         member);
-        return FALSE;
-    }
-
-    JsonArray* values = json_node_get_array(array_node);
-    const guint length = json_array_get_length(values);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* node = json_array_get_element(values, i);
-        guint64 value = 0;
-        if (!vivid_json_read_uint64(node, &value) || value > G_MAXUINT32) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be uint32",
-                             member,
-                             i);
-            return FALSE;
-        }
-        uint32_array_append_unique(array, (guint32)value);
-    }
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_memory_hints(ConsumerDmaBufCaps* caps,
-                                        JsonObject*          object,
-                                        GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_MEMORY_HINTS))
-        return TRUE;
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_MEMORY_HINTS);
-    if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         VIVID_JSON_DMABUF_CAPS_MEMORY_HINTS);
-        return FALSE;
-    }
-
-    JsonArray* hints = json_node_get_array(member);
-    const guint length = json_array_get_length(hints);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* node = json_array_get_element(hints, i);
-        if (!node ||
-            !JSON_NODE_HOLDS_VALUE(node) ||
-            json_node_get_value_type(node) != G_TYPE_STRING) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be a string",
-                             VIVID_JSON_DMABUF_CAPS_MEMORY_HINTS,
-                             i);
-            return FALSE;
-        }
-        const gchar* hint = json_node_get_string(node);
-        if (g_strcmp0(hint, "host-visible") == 0) {
-            caps->hint_host_visible = TRUE;
-            caps->peer_caps.memory_hints |= VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
-        } else if (g_strcmp0(hint, "device-local") == 0) {
-            caps->hint_device_local = TRUE;
-            caps->peer_caps.memory_hints |= VIVID_DMABUF_MEMORY_HINT_DEVICE_LOCAL;
-        } else if (g_strcmp0(hint, "implicit-linear") == 0) {
-            caps->hint_implicit_linear = TRUE;
-            caps->peer_caps.memory_hints |= VIVID_DMABUF_MEMORY_HINT_LINEAR_ONLY_RESERVED;
-        } else {
-            g_message("VividProducer: consumer caps ignored unknown memoryHints[%u]=%s",
-                      i,
-                      hint ? hint : "(null)");
-        }
-    }
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_parse_modifiers(ConsumerDmaBufCaps* caps,
-                                     JsonObject*          object,
-                                     GError**             error)
-{
-    if (!caps || !object || !json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_MODIFIERS))
-        return TRUE;
-
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_MODIFIERS);
-    if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be an array",
-                         VIVID_JSON_DMABUF_CAPS_MODIFIERS);
-        return FALSE;
-    }
-
-    JsonArray* values = json_node_get_array(member);
-    const guint length = json_array_get_length(values);
-    for (guint i = 0; i < length; i++) {
-        JsonNode* entry_node = json_array_get_element(values, i);
-        if (!entry_node || !JSON_NODE_HOLDS_OBJECT(entry_node)) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] must be an object",
-                             VIVID_JSON_DMABUF_CAPS_MODIFIERS,
-                             i);
-            return FALSE;
-        }
-        JsonObject* entry = json_node_get_object(entry_node);
-        guint64 fourcc = 0;
-        guint64 modifier = 0;
-        guint64 plane_count = 0;
-        if (!vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_FOURCC), &fourcc) ||
-            !vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_MODIFIER), &modifier) ||
-            !vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_PLANE_COUNT), &plane_count) ||
-            plane_count == 0 ||
-            plane_count > VIVID_DISPLAY_DMABUF_MAX_PLANES ||
-            fourcc > G_MAXUINT32) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s[%u] requires uint32 fourcc, uint64 modifier, and planeCount in 1..%u",
-                             VIVID_JSON_DMABUF_CAPS_MODIFIERS,
-                             i,
-                             VIVID_DISPLAY_DMABUF_MAX_PLANES);
-            return FALSE;
-        }
-        ConsumerDmaBufModifier cap = {
-            .fourcc = (guint32)fourcc,
-            .modifier = modifier,
-            .plane_count = (guint32)plane_count,
-        };
-        g_array_append_val(caps->modifiers, cap);
-        uint32_array_append_unique(caps->fourccs, cap.fourcc);
-        vivid_dmabuf_peer_caps_add_modifier(&caps->peer_caps,
-                                            cap.fourcc,
-                                            cap.modifier == DRM_FORMAT_MOD_INVALID
-                                                ? DRM_FORMAT_MOD_LINEAR
-                                                : cap.modifier,
-                                            cap.plane_count);
-        if (cap.modifier == DRM_FORMAT_MOD_LINEAR ||
-            cap.modifier == DRM_FORMAT_MOD_INVALID)
-            uint32_array_append_unique(caps->implicit_linear_fourccs, cap.fourcc);
-    }
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_parse(ConsumerDmaBufCaps* caps, JsonObject* root, GError** error)
-{
-    consumer_dmabuf_caps_clear(caps);
-    consumer_dmabuf_caps_init(caps);
-
-    JsonNode* caps_node = root && json_object_has_member(root, VIVID_JSON_CONSUMER_CAPS_DMABUF_CAPS)
-        ? json_object_get_member(root, VIVID_JSON_CONSUMER_CAPS_DMABUF_CAPS)
-        : NULL;
-    if (!caps_node || !JSON_NODE_HOLDS_OBJECT(caps_node)) {
-        set_buffer_error(error,
-                         "consumer protocol error: missing required object dmabufCaps.version=%u",
-                         DMABUF_CAPS_VERSION);
-        return FALSE;
-    }
-    JsonObject* object = json_node_get_object(caps_node);
-
-    guint64 version_value = 0;
-    if (!vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_VERSION),
-                                &version_value) ||
-        version_value > G_MAXUINT32) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.%s must be uint32 and equal %u",
-                         VIVID_JSON_DMABUF_CAPS_VERSION,
-                         DMABUF_CAPS_VERSION);
-        return FALSE;
-    }
-
-    const guint32 version = (guint32)version_value;
-    if (version != DMABUF_CAPS_VERSION) {
-        set_buffer_error(error,
-                         "consumer protocol error: dmabufCaps.version=%u is unsupported; "
-                         "this producer requires version=%u",
-                         version,
-                         DMABUF_CAPS_VERSION);
-        return FALSE;
-    }
-
-    caps->present = TRUE;
-    caps->version = version;
-    caps->backend = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_BACKEND, ""));
-    caps->probe = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_PROBE, ""));
-    caps->render_node = g_strdup(vivid_json_get_string(object,
-                                                       VIVID_JSON_DMABUF_CAPS_RENDER_NODE,
-                                                       ""));
-    caps->vendor = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_VENDOR, ""));
-    caps->pci_address = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_PCI_ADDRESS, ""));
-    caps->skips_external_only_modifiers =
-        vivid_json_get_boolean(object, VIVID_JSON_DMABUF_CAPS_SKIPS_EXTERNAL_ONLY_MODIFIERS, FALSE);
-
-    if (!consumer_dmabuf_caps_parse_uint32_array(caps->fourccs,
-                                                 object,
-                                                 VIVID_JSON_DMABUF_CAPS_FOURCCS,
-                                                 error) ||
-        !consumer_dmabuf_caps_parse_uint32_array(caps->implicit_linear_fourccs,
-                                                 object,
-                                                 VIVID_JSON_DMABUF_CAPS_IMPLICIT_LINEAR_FOURCCS,
-                                                 error) ||
-        !consumer_dmabuf_caps_parse_modifiers(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_memory_hints(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_sync_caps(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_color_caps(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_relay_modes(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_extent_caps(caps, object, error)) {
-        return FALSE;
-    }
-    consumer_dmabuf_caps_parse_uuid(caps,
-                                    object,
-                                    VIVID_JSON_DMABUF_CAPS_DEVICE_UUID,
-                                    &caps->device_uuid,
-                                    caps->peer_caps.identity.device_uuid);
-    consumer_dmabuf_caps_parse_uuid(caps,
-                                    object,
-                                    VIVID_JSON_DMABUF_CAPS_DRIVER_UUID,
-                                    &caps->driver_uuid,
-                                    caps->peer_caps.identity.driver_uuid);
-    if (caps->peer_caps.color_caps == 0)
-        caps->peer_caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
-
-    /*
-     * v2/v3 caps are authoritative. Empty format sets are logged and rejected
-     * instead of upgraded into a synthetic LINEAR path: CompatLinear is a
-     * negotiated scheme, not an old-client fallback.
-     */
-    consumer_dmabuf_caps_parse_render_node_identity(caps);
-
-    for (guint i = 0; caps->implicit_linear_fourccs &&
-         i < caps->implicit_linear_fourccs->len; i++) {
-        const guint32 fourcc =
-            g_array_index(caps->implicit_linear_fourccs, guint32, i);
-        if (!uint32_array_contains(caps->fourccs, fourcc)) {
-            set_buffer_error(error,
-                             "consumer protocol error: dmabufCaps.%s contains fourcc=0x%08x missing from dmabufCaps.%s",
-                             VIVID_JSON_DMABUF_CAPS_IMPLICIT_LINEAR_FOURCCS,
-                             fourcc,
-                             VIVID_JSON_DMABUF_CAPS_FOURCCS);
-            return FALSE;
-        }
-        vivid_dmabuf_peer_caps_add_modifier(&caps->peer_caps,
-                                            fourcc,
-                                            DRM_FORMAT_MOD_LINEAR,
-                                            1);
-    }
-
-    if (caps->peer_caps.formats.n_modifiers == 0) {
-        set_buffer_error(error,
-                         "consumer backend=%s sent dmabufCaps.version=%u but no importable "
-                         "(fourcc, modifier, planeCount) tuples",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         version);
-        return FALSE;
-    }
-
-    if (!caps->sync_explicit_acquire ||
-        !caps->sync_release_syncobj ||
-        (caps->peer_caps.sync_caps & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY) == 0) {
-        set_buffer_error(error,
-                         "consumer backend=%s dmabufCaps.version=%u lacks required "
-                         "explicit acquire sync_file and drm_syncobj release support "
-                         "syncCaps=0x%x explicitAcquire=%s releaseSyncobj=%s",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         version,
-                         caps->peer_caps.sync_caps,
-                         caps->sync_explicit_acquire ? "true" : "false",
-                         caps->sync_release_syncobj ? "true" : "false");
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-static gboolean
-consumer_dmabuf_caps_supports_fourcc(const ConsumerDmaBufCaps* caps, guint32 fourcc)
-{
-    return !caps || !caps->present || uint32_array_contains(caps->fourccs, fourcc);
-}
-
-static gboolean
-consumer_dmabuf_caps_supports_implicit_linear(const ConsumerDmaBufCaps* caps, guint32 fourcc)
-{
-    return !caps || !caps->present ||
-        uint32_array_contains(caps->implicit_linear_fourccs, fourcc);
-}
-
-static gboolean
-consumer_dmabuf_caps_supports_modifier(const ConsumerDmaBufCaps* caps,
-                                       guint32                   fourcc,
-                                       guint64                   modifier)
-{
-    if (!caps || !caps->present)
-        return TRUE;
-    if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
-        return consumer_dmabuf_caps_supports_implicit_linear(caps, fourcc);
-
-    for (guint i = 0; caps->modifiers && i < caps->modifiers->len; i++) {
-        const ConsumerDmaBufModifier cap =
-            g_array_index(caps->modifiers, ConsumerDmaBufModifier, i);
-        if (cap.fourcc == fourcc && cap.modifier == modifier)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static gboolean
-dmabuf_modifier_is_implicit_linear(guint64 modifier)
-{
-    return modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID;
-}
-
 static const gchar*
 output_dmabuf_path_name(OutputDmaBufPath path)
 {
@@ -1871,7 +1104,7 @@ renderer_caps_to_peer_caps(const VividProducerRendererDmaBufCaps* renderer_caps,
         return;
 
     if (resolved_gpu)
-        dmabuf_identity_fill_from_gpu(&out_caps->identity, resolved_gpu);
+        vivid_dmabuf_identity_from_gpu(&out_caps->identity, resolved_gpu);
     out_caps->memory_hints =
         renderer_memory_preference_to_dmabuf_hints(renderer_caps->memory_preference);
     out_caps->sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
@@ -1919,7 +1152,7 @@ dmabuf_log_peer_caps(const gchar*              label,
                   cap->fourcc,
                   (guint64)cap->modifier,
                   cap->plane_count,
-                  dmabuf_modifier_is_implicit_linear(cap->modifier) ? "true" : "false");
+                  vivid_dmabuf_modifier_is_linear(cap->modifier) ? "true" : "false");
     }
 }
 
@@ -1932,19 +1165,20 @@ output_negotiate_linear_dmabuf(Output*                                output,
                                VividProducerRendererDmaBufRequest*    request,
                                GError**                               error)
 {
-    const ConsumerDmaBufCaps* caps = output && output->client
-        ? &output->client->dmabuf_caps
+    const VividConsumerDmaBufCaps* caps = output && output->client
+        ? output->client->dmabuf_caps
         : NULL;
-    if (!caps || !caps->present) {
-        set_buffer_error(error,
-                         "consumer has not sent required dmabufCaps.version=3 before output registration");
+    if (!caps) {
+        vivid_set_buffer_error(error,
+                               "consumer has not sent required dmabufCaps.version=%u before output registration",
+                               VIVID_CONSUMER_DMABUF_CAPS_VERSION);
         return FALSE;
     }
     VividGpuDevice resolved_gpu = {0};
     if (!vivid_producer_renderer_resolved_gpu(output_renderer(output), &resolved_gpu)) {
-        set_buffer_error(error,
-                         "render-device '%s' has no resolved GPU identity for DMA-BUF negotiation",
-                         producer->config.render_device ? producer->config.render_device : "auto");
+        vivid_set_buffer_error(error,
+                               "render-device '%s' has no resolved GPU identity for DMA-BUF negotiation",
+                               producer->config.render_device ? producer->config.render_device : "auto");
         return FALSE;
     }
 
@@ -1955,13 +1189,13 @@ output_negotiate_linear_dmabuf(Output*                                output,
         have_renderer_caps =
             vivid_producer_renderer_query_dmabuf_caps(output_renderer(output), &renderer_caps);
         if (!have_renderer_caps) {
-            set_buffer_error(error, "renderer did not publish DMA-BUF format caps");
+            vivid_set_buffer_error(error, "renderer did not publish DMA-BUF format caps");
             return FALSE;
         }
         renderer_caps_to_peer_caps(&renderer_caps, &resolved_gpu, &producer_caps);
     } else {
         vivid_dmabuf_peer_caps_init(&producer_caps);
-        dmabuf_identity_fill_from_gpu(&producer_caps.identity, &resolved_gpu);
+        vivid_dmabuf_identity_from_gpu(&producer_caps.identity, &resolved_gpu);
         producer_caps.memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
         producer_caps.sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
         producer_caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
@@ -1990,7 +1224,7 @@ output_negotiate_linear_dmabuf(Output*                                output,
     if (!allow_optimized_modifier) {
         for (guint32 i = 0; i < producer_caps.formats.n_modifiers; i++) {
             const VividDmaBufModifierCap* cap = &producer_caps.formats.modifiers[i];
-            if (!dmabuf_modifier_is_implicit_linear(cap->modifier))
+            if (!vivid_dmabuf_modifier_is_linear(cap->modifier))
                 vivid_dmabuf_peer_caps_blacklist_modifier(&producer_caps,
                                                           cap->fourcc,
                                                           cap->modifier);
@@ -2013,10 +1247,10 @@ output_negotiate_linear_dmabuf(Output*                                output,
                                      &caps->peer_caps,
                                      &scheme,
                                      &negotiate_error)) {
-        set_buffer_error(error,
-                         "DMA-BUF negotiation failed with consumer backend=%s error=%u",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         negotiate_error);
+        vivid_set_buffer_error(error,
+                               "DMA-BUF negotiation failed with consumer backend=%s error=%u",
+                               caps->backend && *caps->backend ? caps->backend : "(unknown)",
+                               negotiate_error);
         return FALSE;
     }
 
@@ -2331,30 +1565,6 @@ read_u64_le(const guint8* bytes)
 {
     return (guint64)read_u32_le(bytes) |
         ((guint64)read_u32_le(bytes + 4) << 32);
-}
-
-static GQuark
-vivid_producer_buffer_error_quark(void)
-{
-    return g_quark_from_static_string("vivid-producer-buffer-error");
-}
-
-static void
-set_buffer_error(GError** error, const gchar* format, ...)
-{
-    if (!error || *error)
-        return;
-
-    va_list args;
-    va_start(args, format);
-    gchar* message = g_strdup_vprintf(format, args);
-    va_end(args);
-
-    g_set_error_literal(error,
-                        VIVID_PRODUCER_BUFFER_ERROR,
-                        VIVID_PRODUCER_BUFFER_ERROR_FAILED,
-                        message);
-    g_free(message);
 }
 
 static gdouble
@@ -3167,17 +2377,17 @@ create_output_bo(Producer* producer,
               height,
               write_flags,
               write_error);
-    set_buffer_error(error,
-                     "GBM BO allocation failed on render node %s for %ux%u: "
-                     "with linear modifier failed: %s; "
-                     "with GBM_BO_USE_LINEAR|GBM_BO_USE_WRITE failed: %s; "
-                     "with GBM_BO_USE_WRITE failed: %s",
-                     producer->render_node_path ? producer->render_node_path : "(none)",
-                     width,
-                     height,
-                     modifier_error,
-                     linear_error,
-                     write_error);
+    vivid_set_buffer_error(error,
+                           "GBM BO allocation failed on render node %s for %ux%u: "
+                           "with linear modifier failed: %s; "
+                           "with GBM_BO_USE_LINEAR|GBM_BO_USE_WRITE failed: %s; "
+                           "with GBM_BO_USE_WRITE failed: %s",
+                           producer->render_node_path ? producer->render_node_path : "(none)",
+                           width,
+                           height,
+                           modifier_error,
+                           linear_error,
+                           write_error);
     return NULL;
 }
 
@@ -3185,7 +2395,7 @@ static gboolean
 fill_output_buffer(Producer* producer, Output* output, GError** error)
 {
     if (!output->bo) {
-        set_buffer_error(error, "cannot fill output=%u without a GBM BO", output->output_id);
+        vivid_set_buffer_error(error, "cannot fill output=%u without a GBM BO", output->output_id);
         return FALSE;
     }
 
@@ -3206,12 +2416,12 @@ fill_output_buffer(Producer* producer, Output* output, GError** error)
                       map_stride,
                       output->output_id);
             gbm_bo_unmap(output->bo, map_data);
-            set_buffer_error(error,
-                             "gbm_bo_map returned invalid stride=%u for output=%u size=%ux%u",
-                             map_stride,
-                             output->output_id,
-                             output->width,
-                             output->height);
+            vivid_set_buffer_error(error,
+                                   "gbm_bo_map returned invalid stride=%u for output=%u size=%ux%u",
+                                   map_stride,
+                                   output->output_id,
+                                   output->width,
+                                   output->height);
             return FALSE;
         }
 
@@ -3244,10 +2454,10 @@ fill_output_buffer(Producer* producer, Output* output, GError** error)
     g_warning("VividProducer: gbm_bo_write failed for output=%u: %s",
               output->output_id,
               errno != 0 ? g_strerror(errno) : "driver rejected write transfer");
-    set_buffer_error(error,
-                     "gbm_bo_map and gbm_bo_write failed for output=%u: %s",
-                     output->output_id,
-                     errno != 0 ? g_strerror(errno) : "driver rejected write transfer");
+    vivid_set_buffer_error(error,
+                           "gbm_bo_map and gbm_bo_write failed for output=%u: %s",
+                           output->output_id,
+                           errno != 0 ? g_strerror(errno) : "driver rejected write transfer");
     return FALSE;
 }
 
@@ -3995,14 +3205,14 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
                   "render-device='%s' has no resolved GPU render-node=(unresolved) "
                   "vendor=unknown device=(unknown)",
                   producer->config.render_device ? producer->config.render_device : "auto");
-        set_buffer_error(error,
-                         "render-device '%s' has no resolved GPU render node for renderer DMA-BUF output",
-                         producer->config.render_device ? producer->config.render_device : "auto");
+        vivid_set_buffer_error(error,
+                               "render-device '%s' has no resolved GPU render node for renderer DMA-BUF output",
+                               producer->config.render_device ? producer->config.render_device : "auto");
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
 
     if (!vivid_producer_renderer_prefers_dmabuf_buffers(output_renderer(output))) {
-        set_buffer_error(error, "current renderer does not export DMA-BUF buffers");
+        vivid_set_buffer_error(error, "current renderer does not export DMA-BUF buffers");
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
 
@@ -4012,8 +3222,8 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
                                               output_render_scale(output));
     if (!vivid_producer_renderer_is_ready_for_dmabuf_negotiation(
             output_renderer(output))) {
-        set_buffer_error(error,
-                         "renderer worker is still completing its lifecycle transaction");
+        vivid_set_buffer_error(error,
+                               "renderer worker is still completing its lifecycle transaction");
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_NOT_READY;
     }
 
@@ -4033,29 +3243,29 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
 
         vivid_producer_renderer_buffer_set_clear(&set);
         if (prepare_status == VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_NOT_READY) {
-            set_buffer_error(error,
-                             "renderer-owned DMA-BUF preparation is pending for output=%u "
-                             "size=%ux%u status=%u path=%s modifier=0x%016"
-                             G_GINT64_MODIFIER "x",
-                             output->output_id,
-                             output->width,
-                             output->height,
-                             prepare_status,
-                             output_dmabuf_path_name(output->dmabuf_path),
-                             (guint64)request.required_modifier);
+            vivid_set_buffer_error(error,
+                                   "renderer-owned DMA-BUF preparation is pending for output=%u "
+                                   "size=%ux%u status=%u path=%s modifier=0x%016"
+                                   G_GINT64_MODIFIER "x",
+                                   output->output_id,
+                                   output->width,
+                                   output->height,
+                                   prepare_status,
+                                   output_dmabuf_path_name(output->dmabuf_path),
+                                   (guint64)request.required_modifier);
             return prepare_status;
         }
         if (prepare_status != VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED) {
-            set_buffer_error(error,
-                             "renderer-owned DMA-BUF preparation failed for output=%u "
-                             "size=%ux%u status=%u path=%s modifier=0x%016"
-                             G_GINT64_MODIFIER "x",
-                             output->output_id,
-                             output->width,
-                             output->height,
-                             prepare_status,
-                             output_dmabuf_path_name(output->dmabuf_path),
-                             (guint64)request.required_modifier);
+            vivid_set_buffer_error(error,
+                                   "renderer-owned DMA-BUF preparation failed for output=%u "
+                                   "size=%ux%u status=%u path=%s modifier=0x%016"
+                                   G_GINT64_MODIFIER "x",
+                                   output->output_id,
+                                   output->width,
+                                   output->height,
+                                   prepare_status,
+                                   output_dmabuf_path_name(output->dmabuf_path),
+                                   (guint64)request.required_modifier);
             return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
         }
 
@@ -4080,11 +3290,11 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
     }
 
     if (set.n_buffers == 0) {
-        set_buffer_error(error,
-                         "renderer-owned DMA-BUF preparation has no usable scheme for output=%u "
-                         "after %u producer-side blacklist entries",
-                         output->output_id,
-                         output->n_producer_blacklist);
+        vivid_set_buffer_error(error,
+                               "renderer-owned DMA-BUF preparation has no usable scheme for output=%u "
+                               "after %u producer-side blacklist entries",
+                               output->output_id,
+                               output->n_producer_blacklist);
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
 
@@ -4114,9 +3324,9 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
 
     vivid_producer_renderer_buffer_set_clear(&set);
     if (output->n_buffers == 0) {
-        set_buffer_error(error,
-                         "renderer-owned DMA-BUF preparation returned zero buffers for output=%u",
-                         output->output_id);
+        vivid_set_buffer_error(error,
+                               "renderer-owned DMA-BUF preparation returned zero buffers for output=%u",
+                               output->output_id);
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
 
@@ -4131,9 +3341,9 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
         g_warning("VividProducer: refusing GBM diagnostic output because "
                   "render-device='%s' did not resolve to a Vulkan render node",
                   producer->config.render_device ? producer->config.render_device : "auto");
-        set_buffer_error(error,
-                         "render-device '%s' did not resolve to a Vulkan render node",
-                         producer->config.render_device ? producer->config.render_device : "auto");
+        vivid_set_buffer_error(error,
+                               "render-device '%s' did not resolve to a Vulkan render node",
+                               producer->config.render_device ? producer->config.render_device : "auto");
         return FALSE;
     }
 
@@ -4150,20 +3360,20 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
                   producer->config.render_device ? producer->config.render_device : "auto",
                   resolved_gpu.render_node,
                   resolved_gpu.name);
-        set_buffer_error(error,
-                         "GBM diagnostic allocator is on %s but render-device '%s' "
-                         "resolved to %s (%s)",
-                         producer->render_node_path ? producer->render_node_path : "(none)",
-                         producer->config.render_device ? producer->config.render_device : "auto",
-                         resolved_gpu.render_node,
-                         resolved_gpu.name);
+        vivid_set_buffer_error(error,
+                               "GBM diagnostic allocator is on %s but render-device '%s' "
+                               "resolved to %s (%s)",
+                               producer->render_node_path ? producer->render_node_path : "(none)",
+                               producer->config.render_device ? producer->config.render_device : "auto",
+                               resolved_gpu.render_node,
+                               resolved_gpu.name);
         return FALSE;
     }
 
     if (!producer->gbm_device) {
         g_warning("VividProducer: cannot create output without a GBM DMA-BUF allocator");
-        set_buffer_error(error,
-                         "cannot create GBM fallback output because no GBM DMA-BUF allocator is available");
+        vivid_set_buffer_error(error,
+                               "cannot create GBM fallback output because no GBM DMA-BUF allocator is available");
         return FALSE;
     }
 
@@ -4188,12 +3398,12 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
                   output->output_id,
                   output->width,
                   output->height);
-        set_buffer_error(error,
-                         "GBM BO stride=%u is too small for output=%u size=%ux%u",
-                         output->stride,
-                         output->output_id,
-                         output->width,
-                         output->height);
+        vivid_set_buffer_error(error,
+                               "GBM BO stride=%u is too small for output=%u size=%ux%u",
+                               output->stride,
+                               output->output_id,
+                               output->width,
+                               output->height);
         return FALSE;
     }
 
@@ -4211,10 +3421,10 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
         g_warning("VividProducer: unsupported GBM plane count=%u for output=%u",
                   buffer->n_planes,
                   output->output_id);
-        set_buffer_error(error,
-                         "unsupported GBM plane count=%u for output=%u",
-                         buffer->n_planes,
-                         output->output_id);
+        vivid_set_buffer_error(error,
+                               "unsupported GBM plane count=%u for output=%u",
+                               buffer->n_planes,
+                               output->output_id);
         return FALSE;
     }
 
@@ -4227,11 +3437,11 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
                       output->output_id,
                       i,
                       g_strerror(errno));
-            set_buffer_error(error,
-                             "failed to export DMA-BUF fd for output=%u plane=%u: %s",
-                             output->output_id,
-                             i,
-                             g_strerror(errno));
+            vivid_set_buffer_error(error,
+                                   "failed to export DMA-BUF fd for output=%u plane=%u: %s",
+                                   output->output_id,
+                                   i,
+                                   g_strerror(errno));
             return FALSE;
         }
 
@@ -4250,10 +3460,10 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
 static gboolean
 output_validate_consumer_caps(Output* output, GError** error)
 {
-    const ConsumerDmaBufCaps* caps = output && output->client
-        ? &output->client->dmabuf_caps
+    const VividConsumerDmaBufCaps* caps = output && output->client
+        ? output->client->dmabuf_caps
         : NULL;
-    if (!caps || !caps->present)
+    if (!caps)
         return TRUE;
 
     if (!vivid_dmabuf_peer_caps_accepts_extent(&caps->peer_caps,
@@ -4265,21 +3475,21 @@ output_validate_consumer_caps(Output* output, GError** error)
          * us it cannot create textures/images for, which is especially
          * important for cross-GPU CompatLinear paths where retries are costly.
          */
-        set_buffer_error(error,
-                         "consumer backend=%s extentMax=%ux%u cannot import output buffer=%ux%u",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         caps->peer_caps.extent_max_w,
-                         caps->peer_caps.extent_max_h,
-                         output->width,
-                         output->height);
+        vivid_set_buffer_error(error,
+                               "consumer backend=%s extentMax=%ux%u cannot import output buffer=%ux%u",
+                               caps->backend && *caps->backend ? caps->backend : "(unknown)",
+                               caps->peer_caps.extent_max_w,
+                               caps->peer_caps.extent_max_h,
+                               output->width,
+                               output->height);
         return FALSE;
     }
 
-    if (!consumer_dmabuf_caps_supports_fourcc(caps, output->fourcc)) {
-        set_buffer_error(error,
-                         "consumer backend=%s does not advertise fourcc=0x%08x",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         output->fourcc);
+    if (!vivid_consumer_dmabuf_caps_supports_fourcc(caps, output->fourcc)) {
+        vivid_set_buffer_error(error,
+                               "consumer backend=%s does not advertise fourcc=0x%08x",
+                               caps->backend && *caps->backend ? caps->backend : "(unknown)",
+                               output->fourcc);
         return FALSE;
     }
 
@@ -4295,24 +3505,24 @@ output_validate_consumer_caps(Output* output, GError** error)
          * modifier caps. Same-device LINEAR fallback still goes through the
          * strict modifier check below because it came from a real intersection.
          */
-        if (!dmabuf_modifier_is_implicit_linear(output->modifier)) {
-            set_buffer_error(error,
-                             "compat-linear output=%u produced non-linear modifier=0x%016"
-                             G_GINT64_MODIFIER "x",
-                             output->output_id,
-                             (guint64)output->modifier);
+        if (!vivid_dmabuf_modifier_is_linear(output->modifier)) {
+            vivid_set_buffer_error(error,
+                                   "compat-linear output=%u produced non-linear modifier=0x%016"
+                                   G_GINT64_MODIFIER "x",
+                                   output->output_id,
+                                   (guint64)output->modifier);
             return FALSE;
         }
         return TRUE;
     }
 
-    if (!consumer_dmabuf_caps_supports_modifier(caps, output->fourcc, output->modifier)) {
-        set_buffer_error(error,
-                         "consumer backend=%s does not advertise fourcc=0x%08x modifier=0x%016"
-                         G_GINT64_MODIFIER "x",
-                         caps->backend && *caps->backend ? caps->backend : "(unknown)",
-                         output->fourcc,
-                         (guint64)output->modifier);
+    if (!vivid_consumer_dmabuf_caps_supports_modifier(caps, output->fourcc, output->modifier)) {
+        vivid_set_buffer_error(error,
+                               "consumer backend=%s does not advertise fourcc=0x%08x modifier=0x%016"
+                               G_GINT64_MODIFIER "x",
+                               caps->backend && *caps->backend ? caps->backend : "(unknown)",
+                               output->fourcc,
+                               (guint64)output->modifier);
         return FALSE;
     }
 
@@ -4358,9 +3568,9 @@ output_rebuild_buffers(Producer* producer,
             g_warning("VividProducer: renderer DMA-BUF preparation failed for output=%u: %s",
                       output->output_id,
                       renderer_error ? renderer_error->message : "unknown renderer error");
-            set_buffer_error(error,
-                             "renderer DMA-BUF failed (%s)",
-                             renderer_error ? renderer_error->message : "unknown renderer error");
+            vivid_set_buffer_error(error,
+                                   "renderer DMA-BUF failed (%s)",
+                                   renderer_error ? renderer_error->message : "unknown renderer error");
             g_clear_error(&renderer_error);
         }
     } else {
@@ -4959,8 +4169,8 @@ build_bind_buffers_json(Producer* producer, const Output* output)
         json_builder_add_int_value(builder, resolved_gpu.drm_render_minor);
     }
 
-    const ConsumerDmaBufCaps* caps = output->client ? &output->client->dmabuf_caps : NULL;
-    if (caps && caps->present) {
+    const VividConsumerDmaBufCaps* caps = output->client ? output->client->dmabuf_caps : NULL;
+    if (caps) {
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_CONSUMER_BACKEND);
         json_builder_add_string_value(builder,
                                       caps->backend && *caps->backend
@@ -5549,28 +4759,28 @@ client_prepare_rebind_candidate(Client*                     client,
             output->renderer_first_frame_miss_count++;
             if (prepare_state)
                 *prepare_state = OUTPUT_REBIND_PREPARE_NOT_READY;
-            set_buffer_error(error,
-                             "renderer-owned DMA-BUF first frame is not ready for output=%u "
-                             "misses=%u user-playing=%s policy-stopped=%s policy-paused=%s "
-                             "renderer-generation=%" G_GUINT64_FORMAT
-                             " output-renderer-generation=%" G_GUINT64_FORMAT,
-                             output->output_id,
-                             output->renderer_first_frame_miss_count,
-                             client->producer->user_playing ? "true" : "false",
-                             client->producer->policy_stopped ? "true" : "false",
-                             client->producer->policy_paused ? "true" : "false",
-                             candidate->renderer_generation,
-                             output->renderer_generation);
+            vivid_set_buffer_error(error,
+                                   "renderer-owned DMA-BUF first frame is not ready for output=%u "
+                                   "misses=%u user-playing=%s policy-stopped=%s policy-paused=%s "
+                                   "renderer-generation=%" G_GUINT64_FORMAT
+                                   " output-renderer-generation=%" G_GUINT64_FORMAT,
+                                   output->output_id,
+                                   output->renderer_first_frame_miss_count,
+                                   client->producer->user_playing ? "true" : "false",
+                                   client->producer->policy_stopped ? "true" : "false",
+                                   client->producer->policy_paused ? "true" : "false",
+                                   candidate->renderer_generation,
+                                   output->renderer_generation);
             return FALSE;
         }
 
         if (!output_has_buffer_index(candidate, first_frame->buffer_index)) {
-            set_buffer_error(error,
-                             "renderer first frame buffer=%u is not part of output=%u generation=%"
-                             G_GUINT64_FORMAT,
-                             first_frame->buffer_index,
-                             output->output_id,
-                             candidate->generation);
+            vivid_set_buffer_error(error,
+                                   "renderer first frame buffer=%u is not part of output=%u generation=%"
+                                   G_GUINT64_FORMAT,
+                                   first_frame->buffer_index,
+                                   output->output_id,
+                                   candidate->generation);
             return FALSE;
         }
 
@@ -7652,12 +6862,14 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
     if (layout_output_count > 0)
         client->declared_output_count = layout_output_count;
 
-    if (!client->dmabuf_caps.present) {
-        g_warning("VividProducer: refusing REGISTER_OUTPUT before dmabufCaps.version=3");
+    if (!client->dmabuf_caps) {
+        g_warning("VividProducer: refusing REGISTER_OUTPUT before dmabufCaps.version=%u",
+                  VIVID_CONSUMER_DMABUF_CAPS_VERSION);
         send_display_error(client,
                            VIVID_DISPLAY_ERR_CAPS_REQUIRED,
                            FALSE,
-                           "protocol error: send valid dmabufCaps.version=3 before REGISTER_OUTPUT");
+                           "protocol error: send valid dmabufCaps.version=%u before REGISTER_OUTPUT",
+                           VIVID_CONSUMER_DMABUF_CAPS_VERSION);
         return TRUE;
     }
 
@@ -8185,22 +7397,21 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
     if (!object)
         return TRUE;
 
-    GError* parse_error = NULL;
-    if (!consumer_dmabuf_caps_parse(&client->dmabuf_caps, object, &parse_error)) {
+    g_autoptr(GError) parse_error = NULL;
+    g_clear_pointer(&client->dmabuf_caps, vivid_consumer_dmabuf_caps_free);
+    client->dmabuf_caps = vivid_consumer_dmabuf_caps_parse(object, &parse_error);
+    if (!client->dmabuf_caps) {
         g_warning("VividProducer: rejected consumer caps: %s",
                   parse_error ? parse_error->message : "unknown caps parse error");
-        consumer_dmabuf_caps_clear(&client->dmabuf_caps);
-        consumer_dmabuf_caps_init(&client->dmabuf_caps);
         send_display_error(client,
                            VIVID_DISPLAY_ERR_CAPS_INVALID,
                            FALSE,
                            "%s",
                            parse_error ? parse_error->message
                                        : "invalid consumer DMA-BUF caps");
-        g_clear_error(&parse_error);
         return TRUE;
     }
-    const ConsumerDmaBufCaps* caps = &client->dmabuf_caps;
+    const VividConsumerDmaBufCaps* caps = client->dmabuf_caps;
     g_message("VividProducer: consumer caps backend=%s probe=%s render-node=%s "
               "drm-render=%u:%u extentMax=%ux%u fourccs=%u modifiers=%u "
               "implicit-linear=%u hints=[host-visible:%s device-local:%s "
@@ -8212,12 +7423,12 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
               caps->peer_caps.identity.drm_render_minor,
               caps->peer_caps.extent_max_w,
               caps->peer_caps.extent_max_h,
-              caps->fourccs ? caps->fourccs->len : 0,
-              caps->modifiers ? caps->modifiers->len : 0,
-              caps->implicit_linear_fourccs ? caps->implicit_linear_fourccs->len : 0,
-              caps->hint_host_visible ? "true" : "false",
-              caps->hint_device_local ? "true" : "false",
-              caps->hint_implicit_linear ? "true" : "false",
+              caps->fourccs->len,
+              caps->modifiers->len,
+              caps->implicit_linear_fourccs->len,
+              (caps->peer_caps.memory_hints & VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE) ? "true" : "false",
+              (caps->peer_caps.memory_hints & VIVID_DMABUF_MEMORY_HINT_DEVICE_LOCAL) ? "true" : "false",
+              (caps->peer_caps.memory_hints & VIVID_DMABUF_MEMORY_HINT_LINEAR_ONLY_RESERVED) ? "true" : "false",
               caps->skips_external_only_modifiers ? "true" : "false");
 
     for (guint i = 0; i < client->outputs->len; i++) {
@@ -8240,13 +7451,14 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
 static gboolean
 handle_bind_failed(Client* client, const guint8* body, gsize body_len)
 {
-    if (!client->dmabuf_caps.present) {
+    if (!client->dmabuf_caps) {
         g_warning("VividProducer: ignoring BIND_FAILED before valid dmabufCaps.version=%u",
-                  DMABUF_CAPS_VERSION);
+                  VIVID_CONSUMER_DMABUF_CAPS_VERSION);
         send_display_error(client,
                            VIVID_DISPLAY_ERR_CAPS_REQUIRED,
                            FALSE,
-                           "protocol error: BIND_FAILED requires prior dmabufCaps.version=3");
+                           "protocol error: BIND_FAILED requires prior dmabufCaps.version=%u",
+                           VIVID_CONSUMER_DMABUF_CAPS_VERSION);
         return TRUE;
     }
 
@@ -8327,7 +7539,7 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
 
     const guint32 fourcc = (guint32)raw_fourcc;
     const gboolean inserted =
-        vivid_dmabuf_peer_caps_blacklist_modifier(&client->dmabuf_caps.peer_caps,
+        vivid_dmabuf_peer_caps_blacklist_modifier(&client->dmabuf_caps->peer_caps,
                                                   fourcc,
                                                   modifier);
     g_message("VividProducer: consumer BIND_FAILED output=%u generation=%"
@@ -8556,7 +7768,6 @@ client_new(Producer* producer, gint fd)
     client->producer = producer;
     client->fd = fd;
     client->outputs = g_ptr_array_new_with_free_func((GDestroyNotify)output_free);
-    consumer_dmabuf_caps_init(&client->dmabuf_caps);
     vivid_unbind_ack_tracker_init(&client->unbind_acks);
     g_queue_init(&client->outbox);
     client->negotiated_version = VIVID_DISPLAY_PROTOCOL_VERSION;
@@ -8616,7 +7827,7 @@ client_free(Client* client)
 
     client_outbox_clear(client);
     vivid_display_recv_state_clear(&client->recv_state);
-    consumer_dmabuf_caps_clear(&client->dmabuf_caps);
+    vivid_consumer_dmabuf_caps_free(client->dmabuf_caps);
     vivid_unbind_ack_tracker_clear(&client->unbind_acks);
     g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
     if (producer && producer->route_table.links) {

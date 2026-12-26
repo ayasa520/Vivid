@@ -6,7 +6,7 @@ include(CTest)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GBM REQUIRED gbm)
-pkg_check_modules(LIBDRM REQUIRED libdrm)
+pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(EGL REQUIRED egl)
 pkg_check_modules(VULKAN REQUIRED vulkan)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
@@ -23,6 +23,7 @@ set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_route_table.c
   vivid_producer_config.c
   vivid_render_layout.c
+  vivid_dmabuf_caps.c
   vivid_dmabuf_negotiation.c
   vivid_unbind_ack_tracker.c
   vivid_renderer_registry.c
@@ -144,6 +145,15 @@ install(
 )
 
 if(BUILD_TESTING)
+  add_executable(vivid_dmabuf_caps_test
+    tests/vivid_dmabuf_caps_test.c
+    vivid_dmabuf_caps.c
+    vivid_dmabuf_negotiation.c
+    vivid_json.c
+  )
+  target_link_libraries(vivid_dmabuf_caps_test PRIVATE PkgConfig::LIBDRM PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_dmabuf_caps COMMAND vivid_dmabuf_caps_test)
+
   add_executable(vivid_json_test tests/vivid_json_test.c vivid_json.c)
   target_link_libraries(vivid_json_test PRIVATE PkgConfig::JSON_GLIB m)
   add_test(NAME vivid_json COMMAND vivid_json_test)

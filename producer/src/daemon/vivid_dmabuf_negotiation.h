@@ -126,6 +126,8 @@ typedef enum
     VIVID_DMABUF_NEGOTIATE_ERROR_NO_RELAY_MODE,
 } VividDmaBufNegotiateError;
 
+gboolean vivid_dmabuf_uuid_is_known(const guint8 uuid[VIVID_DMABUF_DEVICE_UUID_BYTES]);
+gboolean vivid_dmabuf_modifier_is_linear(guint64 modifier);
 void vivid_dmabuf_peer_caps_init(VividDmaBufPeerCaps* caps);
 gboolean vivid_dmabuf_peer_caps_add_modifier(VividDmaBufPeerCaps* caps,
                                              guint32               fourcc,
