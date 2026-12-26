@@ -18,7 +18,6 @@ enum VividWaylandCompositor {
 
 void vivid_wayland_close_fd(int* fd);
 void vivid_wayland_strlcpy(char* dest, const char* src, size_t dest_size);
-const char* vivid_wayland_transform_string(int32_t wl_transform);
 const char* vivid_wayland_default_socket_path(char* buffer, size_t buffer_size);
 uint64_t vivid_wayland_monotonic_usec(void);
 

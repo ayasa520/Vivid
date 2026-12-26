@@ -269,10 +269,13 @@ output_payload(const VividWaylandOutput* output, uint32_t layout_count, bool is_
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_SCALE
                                      : VIVID_JSON_REGISTER_OUTPUT_SCALE,
                            json_object_new_double(scale));
+    /* The compositor applies wl_output.transform to the layer surface. Its
+     * configured dimensions already describe the upright surface, so only
+     * SET_CONFIG can add a wallpaper transform in those coordinates. */
     json_object_object_add(object,
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_TRANSFORM
                                      : VIVID_JSON_REGISTER_OUTPUT_TRANSFORM,
-                           json_object_new_string(vivid_wayland_transform_string(output->transform)));
+                           json_object_new_string("normal"));
     json_object_object_add(object,
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_REFRESH_RATE_MHZ
                                      : VIVID_JSON_REGISTER_OUTPUT_REFRESH_RATE_MHZ,
@@ -698,6 +701,30 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         generation.render_node[0] ? generation.render_node : "(unknown)");
 }
 
+static uint32_t
+config_transform(const char* name)
+{
+    static const char* const names[] = {
+        "normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270",
+    };
+    for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]) == 0)
+            return i;
+    }
+    return 0;
+}
+
+static VividWaylandRect
+config_rect(json_object* object)
+{
+    return (VividWaylandRect) {
+        .x = json_member_double(object, "x", 0.0),
+        .y = json_member_double(object, "y", 0.0),
+        .w = json_member_double(object, "width", 0.0),
+        .h = json_member_double(object, "height", 0.0),
+    };
+}
+
 static void
 handle_set_config(VividWaylandApp* app, json_object* object)
 {
@@ -737,23 +764,16 @@ handle_set_config(VividWaylandApp* app, json_object* object)
     json_object_object_get_ex(object, VIVID_JSON_SET_CONFIG_DESTINATION, &dest);
     json_object_object_get_ex(object, VIVID_JSON_SET_CONFIG_CLEAR_COLOR, &clear);
 
-    output->source.x = json_member_double(source, "x", 0.0);
-    output->source.y = json_member_double(source, "y", 0.0);
-    output->source.w = json_member_double(source, "width", 0.0);
-    output->source.h = json_member_double(source, "height", 0.0);
-    output->dest.x = json_member_double(dest, "x", 0.0);
-    output->dest.y = json_member_double(dest, "y", 0.0);
-    output->dest.w = json_member_double(dest, "width", 0.0);
-    output->dest.h = json_member_double(dest, "height", 0.0);
-    output->clear_color[0] = 0.0f;
-    output->clear_color[1] = 0.0f;
-    output->clear_color[2] = 0.0f;
-    output->clear_color[3] = 1.0f;
+    generation->layout = (VividWaylandLayout) {
+        .source = config_rect(source),
+        .dest = config_rect(dest),
+        .transform = config_transform(json_str(object, VIVID_JSON_SET_CONFIG_TRANSFORM, "normal")),
+        .clear_color = { 0.0f, 0.0f, 0.0f, 1.0f },
+    };
     if (clear && json_object_array_length(clear) >= 4) {
-        output->clear_color[0] = (float)json_object_get_double(json_object_array_get_idx(clear, 0));
-        output->clear_color[1] = (float)json_object_get_double(json_object_array_get_idx(clear, 1));
-        output->clear_color[2] = (float)json_object_get_double(json_object_array_get_idx(clear, 2));
-        output->clear_color[3] = (float)json_object_get_double(json_object_array_get_idx(clear, 3));
+        for (size_t i = 0; i < 4; i++)
+            generation->layout.clear_color[i] =
+                (float)json_object_get_double(json_object_array_get_idx(clear, i));
     }
     generation->has_config = true;
 }

@@ -528,30 +528,13 @@ vivid_wayland_output_present(VividWaylandOutput* output)
 
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
-    VividWaylandRect source = output->source;
-    VividWaylandRect dest = output->dest;
-    if (dest.w <= 0.0 || dest.h <= 0.0) {
-        dest.x = 0;
-        dest.y = 0;
-        dest.w = (double)surface_w;
-        dest.h = (double)surface_h;
-    }
-    if (source.w <= 0.0 || source.h <= 0.0) {
-        source.x = 0;
-        source.y = 0;
-        source.w = (double)generation->width;
-        source.h = (double)generation->height;
-    }
-
     bool drawn = vivid_wayland_egl_draw_frame(&output->app->egl,
                                               buffer->gl_texture,
                                               surface_w,
                                               surface_h,
                                               generation->width,
                                               generation->height,
-                                              &source,
-                                              &dest,
-                                              output->clear_color);
+                                              &generation->layout);
     if (!drawn) {
         vivid_wayland_producer_send_bind_failed(output->app, generation, 2,
                                                 "EGL shadow-copy draw failed");
@@ -604,9 +587,8 @@ draw_clear_placeholder(VividWaylandOutput* output)
         return;
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
-    float clear[4] = { 0.02f, 0.02f, 0.04f, 1.0f };
-    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, NULL, NULL,
-                                 clear);
+    const VividWaylandLayout placeholder = { .clear_color = { 0.02f, 0.02f, 0.04f, 1.0f } };
+    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, &placeholder);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
 }
@@ -845,13 +827,13 @@ handle_output_geometry(void* data,
     (void)physical_width;
     (void)physical_height;
     (void)subpixel;
-    bool changed = output->transform != transform;
+    (void)transform;
+    bool changed = false;
     if (!output->have_xdg_position) {
-        changed = changed || output->x != x || output->y != y;
+        changed = output->x != x || output->y != y;
         output->x = x;
         output->y = y;
     }
-    output->transform = transform;
     output->have_geometry = true;
     if ((!output->description[0]) && (make || model)) {
         snprintf(output->description,
@@ -977,7 +959,6 @@ add_output(VividWaylandApp* app,
     output->pending_acquire_fd = -1;
     output->pending_release_fd = -1;
     output->scale_int = 1;
-    output->clear_color[3] = 1.0f;
     /* wl_output.done was introduced in version 2; version 1 has no batch marker. */
     output->wl_done = advertised_version < 2;
     output->monitor_index = slot;

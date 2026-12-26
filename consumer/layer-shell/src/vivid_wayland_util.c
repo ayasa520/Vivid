@@ -9,7 +9,6 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <wayland-client-protocol.h>
 
 void
 vivid_wayland_close_fd(int* fd)
@@ -33,30 +32,6 @@ vivid_wayland_strlcpy(char* dest, const char* src, size_t dest_size)
     for (; i + 1 < dest_size && src[i]; i++)
         dest[i] = src[i];
     dest[i] = '\0';
-}
-
-const char*
-vivid_wayland_transform_string(int32_t wl_transform)
-{
-    switch (wl_transform) {
-    case WL_OUTPUT_TRANSFORM_90:
-        return "90";
-    case WL_OUTPUT_TRANSFORM_180:
-        return "180";
-    case WL_OUTPUT_TRANSFORM_270:
-        return "270";
-    case WL_OUTPUT_TRANSFORM_FLIPPED:
-        return "flipped";
-    case WL_OUTPUT_TRANSFORM_FLIPPED_90:
-        return "flipped-90";
-    case WL_OUTPUT_TRANSFORM_FLIPPED_180:
-        return "flipped-180";
-    case WL_OUTPUT_TRANSFORM_FLIPPED_270:
-        return "flipped-270";
-    case WL_OUTPUT_TRANSFORM_NORMAL:
-    default:
-        return "normal";
-    }
 }
 
 const char*

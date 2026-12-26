@@ -38,6 +38,13 @@ typedef struct {
 } VividWaylandRect;
 
 typedef struct {
+    VividWaylandRect source;
+    VividWaylandRect dest;
+    uint32_t transform;
+    float clear_color[4];
+} VividWaylandLayout;
+
+typedef struct {
     EGLDisplay display;
     EGLConfig config;
     EGLContext context;
@@ -93,9 +100,7 @@ bool vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
                                   int surface_h,
                                   int buffer_w,
                                   int buffer_h,
-                                  const VividWaylandRect* source,
-                                  const VividWaylandRect* dest,
-                                  const float clear_color[4]);
+                                  const VividWaylandLayout* layout);
 /*
  * Inserts a fence after everything queued on the current context and exports
  * it as a sync_file. Returns the fd (caller closes it) or -1 when native fence

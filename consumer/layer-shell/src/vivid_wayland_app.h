@@ -60,6 +60,7 @@ typedef struct {
     bool premultiplied;
     bool retired;
     bool has_config;
+    VividWaylandLayout layout;
     uint32_t n_buffers;
     VividWaylandBoundBuffer buffers[VIVID_WAYLAND_MAX_BUFFERS];
 } VividWaylandGeneration;
@@ -85,7 +86,6 @@ typedef struct VividWaylandOutput {
     int32_t refresh_mhz;
     int32_t scale_int;
     uint32_t fractional_120;
-    int32_t transform;
     char name[64];
     char description[256];
     bool have_geometry;
@@ -108,9 +108,6 @@ typedef struct VividWaylandOutput {
 
     VividWaylandGeneration generations[VIVID_WAYLAND_MAX_GENERATIONS];
     uint32_t n_generations;
-    VividWaylandRect source;
-    VividWaylandRect dest;
-    float clear_color[4];
 
     int pending_acquire_fd;
     int pending_release_fd;

@@ -814,9 +814,7 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
                              int surface_h,
                              int buffer_w,
                              int buffer_h,
-                             const VividWaylandRect* source,
-                             const VividWaylandRect* dest,
-                             const float clear_color[4])
+                             const VividWaylandLayout* layout)
 {
     if (!egl || !egl->program || surface_w <= 0 || surface_h <= 0)
         return false;
@@ -824,47 +822,63 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
     glViewport(0, 0, surface_w, surface_h);
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
+    const float* clear_color = layout->clear_color;
     glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
     glClear(GL_COLOR_BUFFER_BIT);
 
     if (!texture || buffer_w <= 0 || buffer_h <= 0)
         return true;
 
-    VividWaylandRect src = source ? *source
-                                  : (VividWaylandRect) { 0, 0, (double)buffer_w, (double)buffer_h };
-    VividWaylandRect dst = dest ? *dest
-                                : (VividWaylandRect) { 0, 0, (double)surface_w, (double)surface_h };
-    if (src.w <= 0.0)
-        src.w = (double)buffer_w;
-    if (src.h <= 0.0)
-        src.h = (double)buffer_h;
-    if (dst.w <= 0.0)
-        dst.w = (double)surface_w;
-    if (dst.h <= 0.0)
-        dst.h = (double)surface_h;
+    /* SET_CONFIG rectangles use top-left coordinates before rotation. Odd
+     * quarter turns exchange the axes of that canvas. The first DMA-BUF row
+     * is the top of the source and maps to texture coordinate v = 0. */
+    const uint32_t transform = layout->transform;
+    const int canvas_w = (transform & 1u) ? surface_h : surface_w;
+    const int canvas_h = (transform & 1u) ? surface_w : surface_h;
+    VividWaylandRect src = layout->source;
+    VividWaylandRect dst = layout->dest;
+    if (src.w <= 0.0 || src.h <= 0.0)
+        src = (VividWaylandRect) { 0, 0, buffer_w, buffer_h };
+    if (dst.w <= 0.0 || dst.h <= 0.0)
+        dst = (VividWaylandRect) { 0, 0, canvas_w, canvas_h };
 
-    /*
-     * SET_CONFIG dest is top-left in output physical pixels. OpenGL NDC is
-     * Y-up, so the dest Y is flipped. Producer DMA-BUF rows are top-left;
-     * GLES samples v=0 at the texture bottom, so UV.v is flipped here.
-     */
-    float x0 = (float)(2.0 * dst.x / (double)surface_w - 1.0);
-    float x1 = (float)(2.0 * (dst.x + dst.w) / (double)surface_w - 1.0);
-    float y_top = (float)(1.0 - 2.0 * dst.y / (double)surface_h);
-    float y_bot = (float)(1.0 - 2.0 * (dst.y + dst.h) / (double)surface_h);
-
-    float u0 = (float)(src.x / (double)buffer_w);
-    float u1 = (float)((src.x + src.w) / (double)buffer_w);
-    float v0 = (float)(src.y / (double)buffer_h);
-    float v1 = (float)((src.y + src.h) / (double)buffer_h);
-    float tmp = v0;
-    v0 = 1.0f - v1;
-    v1 = 1.0f - tmp;
+    const float x0 = (float)(2.0 * dst.x / canvas_w - 1.0);
+    const float x1 = (float)(2.0 * (dst.x + dst.w) / canvas_w - 1.0);
+    const float y_top = (float)(1.0 - 2.0 * dst.y / canvas_h);
+    const float y_bot = (float)(1.0 - 2.0 * (dst.y + dst.h) / canvas_h);
+    const float u0 = (float)(src.x / buffer_w);
+    const float u1 = (float)((src.x + src.w) / buffer_w);
+    const float v0 = (float)(src.y / buffer_h);
+    const float v1 = (float)((src.y + src.h) / buffer_h);
 
     float pos[] = {
         x0, y_bot, x1, y_bot, x0, y_top, x1, y_top,
     };
-    float uv[] = {
+    if (transform) {
+        /* In Y-up clip space a clockwise turn maps (x,y) to (y,-x).
+         * Mirror horizontally in display space after the rotation. */
+        for (size_t i = 0; i < sizeof(pos) / sizeof(pos[0]); i += 2) {
+            const float x = pos[i];
+            const float y = pos[i + 1];
+            switch (transform & 3u) {
+            case 1:
+                pos[i] = y;
+                pos[i + 1] = -x;
+                break;
+            case 2:
+                pos[i] = -x;
+                pos[i + 1] = -y;
+                break;
+            case 3:
+                pos[i] = -y;
+                pos[i + 1] = x;
+                break;
+            }
+            if (transform & 4u)
+                pos[i] = -pos[i];
+        }
+    }
+    const float uv[] = {
         u0, v1, u1, v1, u0, v0, u1, v0,
     };
 
