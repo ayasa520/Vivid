@@ -51,38 +51,16 @@ CONTROL_ACTIONS = {
 WALLPAPER_ENGINE_WORKSHOP_APP_ID = "431960"
 PROJECT_TYPES = {"video", "web", "scene"}
 PROJECT_CONTENT_RATINGS = ("Everyone", "Questionable", "Mature")
-SCENE_PROPERTY_TYPES = {
-    "bool",
-    "color",
-    "combo",
-    "directory",
-    "file",
-    "group",
-    "scenetexture",
-    "slider",
-    "text",
-    "textinput",
-}
-SCENE_PROPERTY_STRING_TYPES = {
-    "color",
-    "combo",
-    "directory",
-    "file",
-    "group",
-    "scenetexture",
-    "text",
-    "textinput",
-}
-SCENE_PROPERTY_EDITABLE_TYPES = {
-    "bool",
+SCENE_PROPERTY_EDITABLE_STRINGS = {
     "color",
     "combo",
     "directory",
     "file",
     "scenetexture",
-    "slider",
     "textinput",
 }
+SCENE_PROPERTY_STRING_TYPES = SCENE_PROPERTY_EDITABLE_STRINGS | {"group", "text"}
+SCENE_PROPERTY_EDITABLE_TYPES = SCENE_PROPERTY_EDITABLE_STRINGS | {"bool", "slider"}
 THUMBNAIL_EXTENSIONS = (".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp")
 LOCAL_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 REMOTE_IMAGE_MAX_BYTES = 16 * 1024 * 1024
@@ -531,14 +509,8 @@ def resolve_project_config_id(project_dir, manifest):
     return f"path:{project_dir}"
 
 
-def normalize_scene_property_type(value):
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in SCENE_PROPERTY_TYPES else (normalized or None)
-
-
 def normalize_scene_property_value(property_type, value, fallback=None):
-    normalized_type = normalize_scene_property_type(property_type)
-    if normalized_type == "bool":
+    if property_type == "bool":
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -550,7 +522,7 @@ def normalize_scene_property_value(property_type, value, fallback=None):
             if lowered in ("1", "true", "on", "yes"):
                 return True
         return bool(fallback)
-    if normalized_type == "slider":
+    if property_type == "slider":
         if isinstance(value, (int, float)):
             return float(value)
         if isinstance(value, str):
@@ -559,11 +531,11 @@ def normalize_scene_property_value(property_type, value, fallback=None):
             except ValueError:
                 pass
         return float(fallback) if isinstance(fallback, (int, float)) else 0.0
-    if normalized_type in SCENE_PROPERTY_STRING_TYPES:
+    if property_type in SCENE_PROPERTY_STRING_TYPES:
         if isinstance(value, list):
             return " ".join(str(item) for item in value)
         if isinstance(value, str):
-            return value.strip() if normalized_type == "color" else value
+            return value.strip() if property_type == "color" else value
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, (int, float)):
@@ -598,7 +570,7 @@ def normalize_scene_property_options(property_data):
 def normalize_scene_property(name, property_data):
     if not isinstance(property_data, dict):
         return None
-    property_type = normalize_scene_property_type(property_data.get("type"))
+    property_type = str(property_data.get("type") or "").strip().lower()
     if not property_type:
         return None
     default_value = normalize_scene_property_value(property_type, property_data.get("value"), "")

@@ -1027,28 +1027,6 @@ const displaySettingsHiddenFromSettingsPage = new Set([
 const browserSortKeys = new Set(['name', 'updated-time', 'type']);
 const contentRatings = ['Everyone', 'Questionable', 'Mature'];
 
-const editablePropertyTypes = new Set([
-  'bool',
-  'color',
-  'combo',
-  'directory',
-  'file',
-  'scenetexture',
-  'slider',
-  'textinput',
-]);
-
-const stringPropertyTypes = new Set([
-  'color',
-  'combo',
-  'directory',
-  'file',
-  'group',
-  'scenetexture',
-  'text',
-  'textinput',
-]);
-
 const allowedMarkupTags = new Set([
   'a',
   'b',
@@ -1978,7 +1956,7 @@ function payloadToOverrides(project, payload) {
   const source = parseJsonObject(payload);
   const overrides = {};
   for (const property of project?.sceneProperties ?? []) {
-    if (!editablePropertyTypes.has(property.type))
+    if (!property.editable)
       continue;
     if (!Object.prototype.hasOwnProperty.call(source, property.name))
       continue;
