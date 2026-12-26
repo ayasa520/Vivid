@@ -1,0 +1,72 @@
+#include "../vivid_route_table.h"
+
+static gboolean
+unexpected_reap(gpointer data)
+{
+    (void)data;
+    g_assert_not_reached();
+}
+
+static void
+test_membership(void)
+{
+    g_autoptr(GPtrArray) shared = g_ptr_array_new();
+    g_autoptr(GPtrArray) single = g_ptr_array_new();
+    RenderRoute clone = { .outputs = shared, .clone_route = TRUE };
+    RenderRoute independent = { .outputs = single };
+    Output first = { 0 }, second = { 0 };
+
+    vivid_route_attach(&clone, &first);
+    vivid_route_attach(&clone, &second);
+    vivid_route_attach(&clone, &first);
+    g_assert_cmpuint(shared->len, ==, 2);
+    g_assert_true(g_ptr_array_index(shared, 0) == &first);
+
+    const guint timer = g_timeout_add_seconds(5, unexpected_reap, NULL);
+    independent.orphan_reap_source_id = timer;
+    vivid_route_attach(&independent, &first);
+    g_assert_cmpuint(independent.orphan_reap_source_id, ==, 0);
+    g_assert_null(g_main_context_find_source_by_id(NULL, timer));
+    g_assert_true(first.route == &independent);
+    g_assert_cmpuint(single->len, ==, 1);
+    g_assert_cmpuint(shared->len, ==, 1);
+    g_assert_true(g_ptr_array_index(shared, 0) == &second);
+
+    vivid_route_detach(&first);
+    vivid_route_detach(&second);
+    g_assert_null(first.route);
+    g_assert_null(second.route);
+    g_assert_cmpuint(single->len, ==, 0);
+    g_assert_cmpuint(shared->len, ==, 0);
+}
+
+static void
+test_connector_identity(void)
+{
+    g_autoptr(GPtrArray) routes = g_ptr_array_new();
+    g_autoptr(GPtrArray) outputs = g_ptr_array_new();
+    RenderRoute first = { .display_key = "DP-1", .outputs = outputs };
+    RenderRoute second = { .display_key = "DP-2" };
+    g_ptr_array_add(routes, &first);
+    g_ptr_array_add(routes, &second);
+
+    Output a = { .consumer_output_id = 1, .display_key = "DP-1" };
+    Output b = { .consumer_output_id = 1, .display_key = "DP-2" };
+    vivid_route_attach(&first, &a);
+    g_assert_true(vivid_route_find_independent(routes, &a) == &first);
+    g_assert_true(vivid_route_find_independent(routes, &b) == &second);
+    a.display_key = "DP-2";
+    g_assert_true(vivid_route_find_independent(routes, &a) == &second);
+    a.display_key = "DP-3";
+    g_assert_null(vivid_route_find_independent(routes, &a));
+    vivid_route_detach(&a);
+}
+
+int
+main(int argc, char** argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/routes/membership", test_membership);
+    g_test_add_func("/routes/connector-identity", test_connector_identity);
+    return g_test_run();
+}

@@ -1,127 +1,41 @@
 #include "vivid_route_table.h"
 
-#include <math.h>
-
-#define OUTPUT_MAX_DIMENSION 8192u
-
-typedef struct
+RenderRoute*
+vivid_route_find_independent(const GPtrArray* routes, const Output* output)
 {
-    gpointer     opaque_client;
-    RenderRoute* route;
-} OutputRouteSlot;
+    /* Consumer IDs are connection-local. The display key identifies the
+     * configured wallpaper across connections and monitor reordering. */
+    RenderRoute* current = output->route;
+    if (current && !current->clone_route &&
+        g_strcmp0(current->display_key, output->display_key) == 0)
+        return current;
 
-static void
-output_set_route(Output* output, RenderRoute* route)
-{
-    if (!output)
-        return;
-
-    ((OutputRouteSlot*)output)->route = route;
-}
-
-void
-vivid_route_table_init(VividRouteTable* table)
-{
-    if (!table)
-        return;
-
-    table->links = g_ptr_array_new_with_free_func(route_link_free);
-    table->next_link_id = 0;
-}
-
-void
-vivid_route_table_clear(VividRouteTable* table)
-{
-    if (!table)
-        return;
-
-    g_clear_pointer(&table->links, g_ptr_array_unref);
-    table->next_link_id = 0;
-}
-
-void
-route_link_free(gpointer data)
-{
-    RouteLink* link = data;
-    if (!link)
-        return;
-    g_free(link);
-}
-
-RouteLink*
-route_link_for_output(VividRouteTable* table, const Output* output)
-{
-    if (!table || !output || !table->links)
-        return NULL;
-
-    for (guint i = 0; i < table->links->len; i++) {
-        RouteLink* link = g_ptr_array_index(table->links, i);
-        if (link && link->output == output)
-            return link;
+    for (guint i = 0; i < routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(routes, i);
+        if (!route->clone_route && g_strcmp0(route->display_key, output->display_key) == 0)
+            return route;
     }
-
     return NULL;
 }
 
-guint
-route_link_count_for_route(VividRouteTable* table, const RenderRoute* route)
+void
+vivid_route_detach(Output* output)
 {
-    if (!table || !route || !table->links)
-        return 0;
+    if (!output->route)
+        return;
 
-    guint count = 0;
-    for (guint i = 0; i < table->links->len; i++) {
-        RouteLink* link = g_ptr_array_index(table->links, i);
-        if (link && link->route == route && link->enabled)
-            count++;
-    }
-
-    return count;
+    g_ptr_array_remove(output->route->outputs, output);
+    output->route = NULL;
 }
 
 void
-route_link_detach_output(VividRouteTable* table, Output* output)
+vivid_route_attach(RenderRoute* route, Output* output)
 {
-    if (!table || !output || !table->links)
+    if (output->route == route)
         return;
 
-    for (gint i = (gint)table->links->len - 1; i >= 0; i--) {
-        RouteLink* link = g_ptr_array_index(table->links, (guint)i);
-        if (!link || link->output != output)
-            continue;
-        g_ptr_array_remove_index(table->links, (guint)i);
-        output_set_route(output, NULL);
-        return;
-    }
-
-    output_set_route(output, NULL);
-}
-
-RouteLink*
-route_link_attach(VividRouteTable* table, Output* output, RenderRoute* route)
-{
-    if (!table || !output || !route)
-        return NULL;
-
-    RouteLink* existing = route_link_for_output(table, output);
-    if (existing && existing->route == route) {
-        output_set_route(output, route);
-        producer_route_cancel_orphan_reap(route);
-        return existing;
-    }
-
-    if (!table->links)
-        vivid_route_table_init(table);
-
-    route_link_detach_output(table, output);
-
-    RouteLink* link = g_new0(RouteLink, 1);
-    link->link_id = ++table->next_link_id;
-    link->route = route;
-    link->output = output;
-    link->enabled = TRUE;
-    g_ptr_array_add(table->links, link);
-    output_set_route(output, route);
-    producer_route_cancel_orphan_reap(route);
-    return link;
+    vivid_route_detach(output);
+    g_clear_handle_id(&route->orphan_reap_source_id, g_source_remove);
+    g_ptr_array_add(route->outputs, output);
+    output->route = route;
 }

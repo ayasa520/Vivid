@@ -56,26 +56,7 @@
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
 
-typedef struct _Producer Producer;
-typedef struct _Client Client;
-typedef struct _Output Output;
-typedef struct _RenderRoute RenderRoute;
 typedef struct _ReleaseGroup ReleaseGroup;
-typedef struct _RenderRouteReleaseGateContext RenderRouteReleaseGateContext;
-
-typedef enum
-{
-    OUTPUT_MEMORY_GBM,
-    OUTPUT_MEMORY_RENDERER_DMABUF,
-} OutputMemoryKind;
-
-typedef enum
-{
-    OUTPUT_DMABUF_PATH_UNNEGOTIATED,
-    OUTPUT_DMABUF_PATH_OPTIMIZED_SAME_DEVICE,
-    OUTPUT_DMABUF_PATH_COMPAT_LINEAR,
-    OUTPUT_DMABUF_PATH_COMPAT_CPU_READBACK_RESERVED,
-} OutputDmaBufPath;
 
 typedef enum
 {
@@ -90,19 +71,6 @@ typedef enum
     OUTPUT_REBIND_RESULT_NOT_READY,
     OUTPUT_REBIND_RESULT_FAILED,
 } OutputRebindResult;
-
-typedef struct
-{
-    guint32 index;
-    gsize   size;
-    guint32 n_planes;
-    gint    plane_fds[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-    guint32 plane_strides[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-    guint32 plane_offsets[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-    guint64 release_point;
-    guint64 release_sequence;
-    gint64  release_created_usec;
-} OutputBuffer;
 
 typedef struct
 {
@@ -140,79 +108,12 @@ typedef enum
     CLIENT_PROTOCOL_READY,
 } ClientProtocolState;
 
-struct _Output
-{
-    Client* client;
-    RenderRoute* route;
-    guint32 consumer_output_id;
-    guint32 monitor_index;
-    guint32 output_id;
-    gint32 display_x;
-    gint32 display_y;
-    guint32 logical_width;
-    guint32 logical_height;
-    guint32 target_width;
-    guint32 target_height;
-    guint32 width;
-    guint32 height;
-    gdouble scale;
-    guint32 refresh_rate_mhz;
-    guint64 generation;
-    guint64 sequence;
-    guint64 next_renderer_retry_time_usec;
-    guint64 renderer_generation;
-    guint32 renderer_first_frame_miss_count;
-    gboolean needs_renderer_rebind;
-    gboolean needs_renderer_first_frame;
-    gboolean active;
-    OutputMemoryKind memory_kind;
-    OutputDmaBufPath dmabuf_path;
-    VividProducerDmaBufMemoryPreference memory_preference;
-    gboolean consumer_same_render_node;
-    guint32 n_producer_blacklist;
-    VividDmaBufModifierCap producer_blacklist[VIVID_DMABUF_NEGOTIATION_MAX_BLACKLIST];
-    struct gbm_bo* bo;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    guint32 stride;
-    guint32 n_buffers;
-    gchar* desktop;
-    gchar* display_key;
-    gchar* display_name;
-    guint32 register_transform;
-    VividRenderLayout layout;
-    guint32 window_state_flags;
-    VividPolicyContribution policy;
-    OutputBuffer buffers[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
-};
-
 typedef struct
 {
     VividFillMode       fillmode;
     VividLayoutLocation location;
     guint32             transform;
 } OutputLayoutParams;
-
-struct _RenderRoute
-{
-    Producer* producer;
-    guint32 route_id;
-    gchar* display_key;
-    gboolean clone_route;
-    gboolean owns_renderer;
-    gboolean policy_paused;
-    VividAutoAction synthesized_action;
-    VividProducerRenderer* renderer;
-    VividRendererReleaseGate release_gate;
-    RenderRouteReleaseGateContext* release_gate_context;
-    guint32 width;
-    guint32 height;
-    gdouble scale;
-    guint   frame_source_id;
-    gboolean frame_source_is_worker_event;
-    guint   orphan_reap_source_id;
-};
 
 /*
  * The renderer backends copy the release-gate callback into work items that
@@ -284,7 +185,6 @@ struct _Producer
     guint64 next_config_generation;
     GPtrArray* routes;
     GPtrArray* release_gate_contexts;
-    VividRouteTable route_table;
     guint32 next_route_id;
     GPtrArray* clients;
     GMainLoop* loop;
@@ -340,7 +240,6 @@ static void route_schedule_worker_progress(RenderRoute* route);
 static void route_renderer_progress(VividProducerRenderer* renderer,
                                     gpointer user_data);
 static void route_schedule_orphan_reap(RenderRoute* route);
-static void producer_destroy_orphan_route(RenderRoute* route);
 static void producer_sync_route_frame_sources(Producer* producer);
 static void producer_evaluate_pending_control_acks(Producer* producer);
 static void producer_maybe_finish_shutdown(Producer* producer);
@@ -496,6 +395,7 @@ producer_render_route_new(Producer* producer, gboolean clone_route, gboolean own
 {
     RenderRoute* route = g_new0(RenderRoute, 1);
     route->producer = producer;
+    route->outputs = g_ptr_array_new();
     route->route_id = ++producer->next_route_id;
     route->clone_route = clone_route;
     route->owns_renderer = owns_renderer;
@@ -532,7 +432,7 @@ render_route_free(RenderRoute* route)
         return;
 
     route_stop_frame_source(route);
-    producer_route_cancel_orphan_reap(route);
+    g_clear_handle_id(&route->orphan_reap_source_id, g_source_remove);
     render_route_release_gate_context_disable(route->release_gate_context);
     if (route->renderer) {
         vivid_producer_renderer_set_progress_callback(route->renderer, NULL, NULL);
@@ -540,56 +440,38 @@ render_route_free(RenderRoute* route)
     }
     if (route->owns_renderer)
         vivid_producer_renderer_free(route->renderer);
+    g_ptr_array_unref(route->outputs);
     g_free(route->display_key);
     g_free(route);
 }
 
 static void
-producer_resync_set_config_for_output(Producer* producer, Output* output)
+output_resync_config(Output* output)
 {
-    if (!producer || !output || !output->active || !output->client)
-        return;
-
-    if (output->n_buffers > 0)
+    if (output->active && output->n_buffers > 0)
         send_set_config(output->client, output);
 }
 
 static void
-producer_resync_route_set_configs(Producer* producer, RenderRoute* route)
+route_resync_configs(RenderRoute* route)
 {
-    if (!producer || !route || !producer->route_table.links)
+    if (!route)
         return;
 
-    for (guint i = 0; i < producer->route_table.links->len; i++) {
-        RouteLink* link = g_ptr_array_index(producer->route_table.links, i);
-        if (!link || link->route != route || !link->output)
-            continue;
-        producer_resync_set_config_for_output(producer, link->output);
-    }
+    for (guint i = 0; i < route->outputs->len; i++)
+        output_resync_config(g_ptr_array_index(route->outputs, i));
 }
 
 static RenderRoute*
 producer_independent_route_for_output(Producer* producer, Output* output)
 {
-    /* Consumer output IDs are local to a connection. Only the connector key
-     * identifies the configured project across clients and reconnects. */
-    RenderRoute* current = output->route;
-    if (current && !current->clone_route &&
-        g_strcmp0(current->display_key, output->display_key) == 0)
-        return current;
-
-    for (guint i = 0; i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        if (!route->clone_route && g_strcmp0(route->display_key, output->display_key) == 0) {
-            route_link_attach(&producer->route_table, output, route);
-            return route;
-        }
+    RenderRoute* route = vivid_route_find_independent(producer->routes, output);
+    if (!route) {
+        route = producer_render_route_new(producer, FALSE, TRUE);
+        route->display_key = g_strdup(output->display_key);
+        producer_render_route_apply_config(route);
     }
-
-    RenderRoute* route = producer_render_route_new(producer, FALSE, TRUE);
-    route->display_key = g_strdup(output->display_key);
-    producer_render_route_apply_config(route);
-    route_link_attach(&producer->route_table, output, route);
+    vivid_route_attach(route, output);
     return route;
 }
 
@@ -861,12 +743,6 @@ producer_output_should_be_active(Producer* producer, Output* output)
     return primary && producer_output_has_wallpaper(producer, primary);
 }
 
-static gboolean
-render_route_is_used(const Producer* producer, const RenderRoute* route)
-{
-    return route_link_count_for_route(&((Producer*)producer)->route_table, route) > 0;
-}
-
 static void
 producer_prune_unused_routes(Producer* producer)
 {
@@ -875,7 +751,7 @@ producer_prune_unused_routes(Producer* producer)
 
     for (gint i = (gint)producer->routes->len - 1; i >= 0; i--) {
         RenderRoute* route = g_ptr_array_index(producer->routes, (guint)i);
-        if (!route || render_route_is_used(producer, route))
+        if (route->outputs->len > 0)
             continue;
 
         /*
@@ -1819,7 +1695,7 @@ producer_renderer_startup_state(Producer* producer, gchar** out_error)
     for (guint i = 0; producer && producer->routes && i < producer->routes->len; i++) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
         if (!route || !route->renderer ||
-            route_link_count_for_route(&producer->route_table, route) == 0 ||
+            route->outputs->len == 0 ||
             !vivid_producer_renderer_requires_worker(route->renderer)) {
             continue;
         }
@@ -3472,6 +3348,7 @@ output_free(Output* output)
 {
     if (!output)
         return;
+    vivid_route_detach(output);
     output_release_buffers(output);
     g_free(output->desktop);
     g_free(output->display_key);
@@ -3516,7 +3393,7 @@ static void
 producer_resume_outputs_blocked_by_rebind_barrier(Producer* producer,
                                                   guint32   cleared_output_id)
 {
-    if (!producer || !producer->routes || !producer->route_table.links)
+    if (!producer || !producer->routes)
         return;
 
     /*
@@ -3536,14 +3413,9 @@ producer_resume_outputs_blocked_by_rebind_barrier(Producer* producer,
 
         const guint64 renderer_generation =
             vivid_producer_renderer_generation(route->renderer);
-        for (guint link_index = 0;
-             link_index < producer->route_table.links->len;
-             link_index++) {
-            RouteLink* link = g_ptr_array_index(producer->route_table.links,
-                                                link_index);
-            Output* pending_output = link ? link->output : NULL;
-            if (!link || !link->enabled || link->route != route ||
-                !pending_output || !pending_output->active ||
+        for (guint i = 0; i < route->outputs->len; i++) {
+            Output* pending_output = g_ptr_array_index(route->outputs, i);
+            if (!pending_output->active ||
                 pending_output->output_id == cleared_output_id) {
                 continue;
             }
@@ -3711,7 +3583,7 @@ producer_relayout_outputs(Producer* producer)
                     if (!output)
                         continue;
                     output->active = FALSE;
-                    route_link_detach_output(&producer->route_table, output);
+                    vivid_route_detach(output);
                     output->needs_renderer_rebind = FALSE;
                     output->needs_renderer_first_frame = FALSE;
                 }
@@ -3761,7 +3633,7 @@ producer_relayout_outputs(Producer* producer)
             Client* client = g_ptr_array_index(producer->clients, client_index);
             for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
                 Output* output = g_ptr_array_index(client->outputs, output_index);
-                route_link_attach(&producer->route_table, output, route);
+                vivid_route_attach(route, output);
                 const gboolean output_changed = output_apply_layout(output, route);
                 if (route_changed || output_changed) {
                     output->needs_renderer_rebind = TRUE;
@@ -3803,7 +3675,7 @@ producer_relayout_outputs(Producer* producer)
                                   : "false");
                 }
                 output->active = FALSE;
-                route_link_detach_output(&producer->route_table, output);
+                vivid_route_detach(output);
                 output->needs_renderer_rebind = FALSE;
                 output->needs_renderer_first_frame = FALSE;
                 continue;
@@ -4588,17 +4460,12 @@ client_rebind_output(Client* client, Output* output)
     if (output && output->route &&
         vivid_producer_renderer_is_waiting_for_unbind(output->route->renderer)) {
         RenderRoute* route = output->route;
-        Producer* producer = client->producer;
         // A clone can span multiple clients. Notify every live output in the
         // same pass and let normal socket dispatch retire each generation.
         // A slow display must not block control requests or another monitor.
         gboolean pending = FALSE;
-        for (guint i = 0; producer->route_table.links &&
-             i < producer->route_table.links->len; i++) {
-            RouteLink* link = g_ptr_array_index(producer->route_table.links, i);
-            if (!link || link->route != route || !link->output)
-                continue;
-            Output* peer = link->output;
+        for (guint i = 0; i < route->outputs->len; i++) {
+            Output* peer = g_ptr_array_index(route->outputs, i);
             peer->needs_renderer_rebind = TRUE;
             peer->needs_renderer_first_frame = FALSE;
             peer->next_renderer_retry_time_usec = 0;
@@ -5076,23 +4943,6 @@ send_frame_ready(Client* client, Output* output)
     return sent;
 }
 
-static GPtrArray*
-route_collect_outputs(RenderRoute* route, Producer* producer)
-{
-    GPtrArray* outputs = g_ptr_array_new();
-    if (!producer || !producer->route_table.links || !route)
-        return outputs;
-
-    for (guint i = 0; i < producer->route_table.links->len; i++) {
-        RouteLink* link = g_ptr_array_index(producer->route_table.links, i);
-        if (!link || link->route != route || !link->enabled || !link->output)
-            continue;
-        g_ptr_array_add(outputs, link->output);
-    }
-
-    return outputs;
-}
-
 static gboolean
 route_send_frame(RenderRoute* route)
 {
@@ -5100,7 +4950,7 @@ route_send_frame(RenderRoute* route)
         return FALSE;
 
     Producer* producer = route->producer;
-    g_autoptr(GPtrArray) outputs = route_collect_outputs(route, producer);
+    GPtrArray* outputs = route->outputs;
     if (outputs->len == 0)
         return FALSE;
 
@@ -5258,51 +5108,6 @@ route_stop_frame_source(RenderRoute* route)
     route->frame_source_is_worker_event = FALSE;
 }
 
-void
-producer_route_cancel_orphan_reap(RenderRoute* route)
-{
-    if (!route || route->orphan_reap_source_id == 0)
-        return;
-    g_source_remove(route->orphan_reap_source_id);
-    route->orphan_reap_source_id = 0;
-}
-
-static void
-producer_destroy_orphan_route(RenderRoute* route)
-{
-    if (!route || !route->producer)
-        return;
-
-    Producer* producer = route->producer;
-
-    if (producer->route_table.links) {
-        for (gint i = (gint)producer->route_table.links->len - 1; i >= 0; i--) {
-            RouteLink* link = g_ptr_array_index(producer->route_table.links, (guint)i);
-            if (!link || link->route != route)
-                continue;
-            if (link->output)
-                link->output->route = NULL;
-            g_ptr_array_remove_index(producer->route_table.links, (guint)i);
-        }
-    }
-
-    /*
-     * producer->routes uses render_route_free as its GDestroyNotify. Tear down
-     * the route exactly once by removing it from the table; do not free the
-     * renderer or route struct here or render_route_free will double-free.
-     */
-    for (guint i = 0; producer->routes && i < producer->routes->len; i++) {
-        if (g_ptr_array_index(producer->routes, i) == route) {
-            g_ptr_array_remove_index(producer->routes, i);
-            return;
-        }
-    }
-
-    g_warning("VividProducer: orphan route=%u missing from route table",
-              route->route_id);
-    render_route_free(route);
-}
-
 static gboolean
 route_orphan_reap_timeout(gpointer user_data)
 {
@@ -5311,7 +5116,7 @@ route_orphan_reap_timeout(gpointer user_data)
         return G_SOURCE_REMOVE;
 
     route->orphan_reap_source_id = 0;
-    if (route_link_count_for_route(&route->producer->route_table, route) > 0)
+    if (route->outputs->len > 0)
         return G_SOURCE_REMOVE;
 
     /*
@@ -5331,7 +5136,7 @@ route_orphan_reap_timeout(gpointer user_data)
     g_message("VividProducer: reaping orphan render route=%u clone=%s",
               route->route_id,
               route->clone_route ? "true" : "false");
-    producer_destroy_orphan_route(route);
+    g_ptr_array_remove(route->producer->routes, route);
     return G_SOURCE_REMOVE;
 }
 
@@ -5389,7 +5194,7 @@ route_ensure_frame_source(RenderRoute* route)
 {
     if (!route)
         return;
-    if (!render_route_is_used(route->producer, route)) {
+    if (route->outputs->len == 0) {
         route_stop_frame_source(route);
         route_complete_empty_unbind(route);
         return;
@@ -5443,7 +5248,7 @@ route_frame_tick(RenderRoute* route)
     if (producer_clone_route_waiting_for_primary(producer) && route->clone_route)
         return G_SOURCE_CONTINUE;
 
-    g_autoptr(GPtrArray) outputs = route_collect_outputs(route, producer);
+    GPtrArray* outputs = route->outputs;
     if (outputs->len == 0)
         return G_SOURCE_CONTINUE;
 
@@ -5508,15 +5313,11 @@ route_worker_progress_dispatch(gpointer user_data)
      * edge that arrives just before the old deadline cannot be lost forever in
      * an otherwise timer-free renderer route.
      */
-    g_autoptr(GPtrArray) progress_outputs =
-        route_collect_outputs(route, route->producer);
-    for (guint i = 0; i < progress_outputs->len; i++) {
-        Output* output = g_ptr_array_index(progress_outputs, i);
-        if (output_needs_renderer_rebind(
-                output,
-                vivid_producer_renderer_generation(route->renderer))) {
+    const guint64 generation = vivid_producer_renderer_generation(route->renderer);
+    for (guint i = 0; i < route->outputs->len; i++) {
+        Output* output = g_ptr_array_index(route->outputs, i);
+        if (output_needs_renderer_rebind(output, generation))
             output->next_renderer_retry_time_usec = 0;
-        }
     }
 
     /*
@@ -5573,7 +5374,7 @@ route_renderer_progress(VividProducerRenderer* renderer, gpointer user_data)
     RenderRoute* route = user_data;
     if (!route || route->renderer != renderer || !route->producer)
         return;
-    if (!render_route_is_used(route->producer, route)) {
+    if (route->outputs->len == 0) {
         route_complete_empty_unbind(route);
         producer_maybe_finish_shutdown(route->producer);
         return;
@@ -5822,67 +5623,30 @@ producer_synthesize_policy_from_outputs(Producer* producer)
     const gboolean old_pause = producer->policy_paused;
     const gboolean old_stop = producer->policy_stopped;
 
-    if (producer->route_table.links) {
-        for (guint link_index = 0; link_index < producer->route_table.links->len; link_index++) {
-            RouteLink* link = g_ptr_array_index(producer->route_table.links, link_index);
-            Output* output = link ? link->output : NULL;
-            if (!link || !link->enabled || !output)
-                continue;
-
-            const VividAutoAction effective_action = output->policy.action;
-
-            if (output->policy.global_mute ||
-                effective_action == VIVID_AUTO_ACTION_MUTE) {
-                mute = TRUE;
-            }
-            if (output->policy.global_stop ||
-                effective_action >= VIVID_AUTO_ACTION_STOP) {
-                stop = TRUE;
-            }
-            if (output->policy.global_pause)
-                pause = TRUE;
+    for (guint i = 0; i < producer->routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(producer->routes, i);
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            const VividPolicyContribution* policy = &output->policy;
+            mute |= policy->global_mute || policy->action == VIVID_AUTO_ACTION_MUTE;
+            stop |= policy->global_stop || policy->action >= VIVID_AUTO_ACTION_STOP;
+            pause |= policy->global_pause;
         }
     }
 
-    for (guint route_index = 0; producer->routes && route_index < producer->routes->len;
-         route_index++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, route_index);
-        if (!route)
-            continue;
-
+    for (guint i = 0; i < producer->routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(producer->routes, i);
         gboolean route_paused = pause;
         VividAutoAction route_action = VIVID_AUTO_ACTION_NONE;
-        guint route_output_count = 0;
-
-        if (producer->route_table.links) {
-            for (guint link_index = 0; link_index < producer->route_table.links->len;
-                 link_index++) {
-                RouteLink* link =
-                    g_ptr_array_index(producer->route_table.links, link_index);
-                Output* output = link ? link->output : NULL;
-                if (!link || !link->enabled || !output || link->route != route)
-                    continue;
-
-                const VividAutoAction effective_action = output->policy.action;
-                route_output_count++;
-                if (route->clone_route) {
-                    route_action = route_output_count == 1
-                        ? effective_action
-                        : vivid_auto_action_max(route_action, effective_action);
-                } else {
-                    route_action = effective_action;
-                }
-
-                if (!route_paused && output->policy.route_pause) {
-                    if (route->clone_route) {
-                        pause = TRUE;
-                        route_paused = TRUE;
-                    } else {
-                        route_paused = TRUE;
-                    }
-                }
-            }
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            route_action = route->clone_route && j > 0
+                ? vivid_auto_action_max(route_action, output->policy.action)
+                : output->policy.action;
+            route_paused |= output->policy.route_pause;
         }
+        if (route->clone_route)
+            pause |= route_paused;
 
         route->synthesized_action = route_action;
         /* Compare the final decision with the previous one. Clearing each route
@@ -5986,7 +5750,7 @@ producer_apply_playback_policy(Producer* producer)
     const gboolean clone_renderer_idle =
         !producer_uses_clone_routes(producer) ||
         !clone_route ||
-        !render_route_is_used(producer, clone_route);
+        clone_route->outputs->len == 0;
 
     vivid_producer_renderer_set_playback_stopped(producer->renderer,
                                                  producer->policy_stopped ||
@@ -5999,7 +5763,7 @@ producer_apply_playback_policy(Producer* producer)
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
         if (!route || !route->owns_renderer || !route->renderer)
             continue;
-        const gboolean route_idle = !render_route_is_used(producer, route);
+        const gboolean route_idle = route->outputs->len == 0;
         vivid_producer_renderer_set_playback_stopped(route->renderer,
                                                      producer->policy_stopped ||
                                                          route_idle);
@@ -6083,7 +5847,7 @@ producer_apply_config_to_global_renderer(Producer* producer)
                       ? per_output_project_path
                       : "(none)");
         RenderRoute* clone_route = producer_find_clone_route(producer);
-        producer_resync_route_set_configs(producer, clone_route);
+        route_resync_configs(clone_route);
     }
 }
 
@@ -6155,7 +5919,7 @@ producer_render_route_apply_config(RenderRoute* route)
                                          per_output_project_path,
                                          per_output_user_properties);
 
-    producer_resync_route_set_configs(route->producer, route);
+    route_resync_configs(route);
 }
 
 static void
@@ -6171,9 +5935,7 @@ producer_apply_config_to_routes(Producer* producer)
         producer_render_route_apply_config(route);
         vivid_producer_renderer_set_playback_stopped(route->renderer,
                                                      producer->policy_stopped ||
-                                                         !render_route_is_used(
-                                                             producer,
-                                                             route));
+                                                         route->outputs->len == 0);
         vivid_producer_renderer_set_playback_paused(
             route->renderer,
             producer->policy_paused || route->policy_paused ||
@@ -6842,7 +6604,7 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
         client_evaluate_window_policy(client);
     } else if (output->route && output->register_transform != previous_transform &&
                output_apply_layout(output, output->route)) {
-        producer_resync_set_config_for_output(client->producer, output);
+        output_resync_config(output);
     }
 
     g_message("VividProducer: updated output=%u consumer-output=%u reconfigure=%s "
@@ -7481,12 +7243,6 @@ client_free(Client* client)
     vivid_consumer_dmabuf_caps_free(client->dmabuf_caps);
     vivid_unbind_ack_tracker_clear(&client->unbind_acks);
     g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
-    if (producer && producer->route_table.links) {
-        for (guint i = 0; i < client->outputs->len; i++) {
-            Output* output = g_ptr_array_index(client->outputs, i);
-            route_link_detach_output(&producer->route_table, output);
-        }
-    }
     g_ptr_array_unref(client->outputs);
     if (producer) {
         producer_apply_playback_policy(producer);
@@ -7768,7 +7524,6 @@ main(int argc, char** argv)
     producer.release_gate_contexts =
         g_ptr_array_new_with_free_func(render_route_release_gate_context_free);
     producer.routes = g_ptr_array_new_with_free_func((GDestroyNotify)render_route_free);
-    vivid_route_table_init(&producer.route_table);
     g_mutex_init(&producer.release_lock);
 
     vivid_producer_config_init(&producer.config, config_path);
@@ -7807,7 +7562,6 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
-    vivid_route_table_clear(&producer.route_table);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);
     producer_release_coordinator_stop(&producer);
     producer_close_dmabuf_allocator(&producer);

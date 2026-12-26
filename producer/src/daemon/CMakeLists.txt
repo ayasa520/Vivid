@@ -166,6 +166,11 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_render_layout_test PRIVATE PkgConfig::GLIB)
   add_test(NAME vivid_render_layout COMMAND vivid_render_layout_test)
 
+  add_executable(vivid_route_table_test tests/vivid_route_table_test.c vivid_route_table.c)
+  target_include_directories(vivid_route_table_test PRIVATE ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS})
+  target_link_libraries(vivid_route_table_test PRIVATE PkgConfig::JSON_GLIB)
+  add_test(NAME vivid_route_table COMMAND vivid_route_table_test)
+
   add_executable(vivid_dmabuf_negotiation_test
     tests/vivid_dmabuf_negotiation_test.c
     vivid_dmabuf_negotiation.c
