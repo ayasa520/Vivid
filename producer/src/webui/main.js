@@ -1253,10 +1253,6 @@ function updateStateOutput() {
   scheduleStateOutputRender();
 }
 
-function cloneJson(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-}
-
 function parseJsonObject(value) {
   if (!value)
     return {};
@@ -2083,28 +2079,29 @@ function savedProjectsForDisplay(displayKey) {
   return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
 }
 
-function storedProjectEntry(displayKey, projectPath) {
-  if (!displayKey || !projectPath)
-    return {};
-  const entry = savedProjectsForDisplay(displayKey)[projectPath];
-  return entry && typeof entry === 'object' && !Array.isArray(entry) ? cloneJson(entry) : {};
+function storedOverridesForProject(displayKey, project) {
+  const stored = savedProjectsForDisplay(displayKey)[project.path];
+  const payload = stored?.['user-properties'] ?? stored?.userProperties;
+  return payload ? payloadToOverrides(project, payload) : {};
 }
 
-function writeStoredProjectEntry(displayKey, project, payload) {
-  if (!displayKey || !project?.path)
+function setStoredPayloadForProject(displayKey, project, payload) {
+  if (!displayKey)
     return;
-  const projects = {...perOutputProjects()};
-  const entry = {...perOutputEntryByKey(displayKey)};
-  const saved = {...savedProjectsForDisplay(displayKey)};
-  saved[project.path] = {
+  const entry = {
+    ...perOutputEntryByKey(displayKey),
+    'project-path': project.path,
     'project-type': project.type,
-    'user-properties': cloneJson(payload ?? {}),
+    'saved-projects': {
+      ...savedProjectsForDisplay(displayKey),
+      [project.path]: {'project-type': project.type, 'user-properties': payload},
+    },
   };
-  entry['saved-projects'] = saved;
+  delete entry.savedProjects;
   delete entry['user-properties'];
   delete entry.userProperties;
-  projects[displayKey] = entry;
-  app.global['per-output-projects'] = projects;
+  app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: entry};
+  updateStateOutput();
 }
 
 function sortedLiveOutputs() {
@@ -2513,61 +2510,12 @@ function activeProjectPath() {
   return projectPathFromOutputEntry(entry);
 }
 
-function activeUserPropertiesForProject(project) {
-  if (!project || activeProjectPath() !== project.path)
-    return undefined;
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  const stored = storedProjectEntry(displayKey, project.path);
-  const storedProperties = stored?.['user-properties'] ?? stored?.userProperties;
-  if (storedProperties !== undefined && typeof storedProperties === 'object')
-    return storedProperties;
-  return undefined;
-}
-
-function updatePerOutputProjectEntry(project) {
-  const key = outputDisplayKey(wallpaperTargetOutput());
-  if (!key || !project)
-    return false;
-
-  const projects = {...perOutputProjects()};
-  const previous = projects[key] && typeof projects[key] === 'object' ? projects[key] : {};
-  const entry = {
-    ...previous,
-    'project-path': project.path,
-    'project-type': project.type,
-  };
-  delete entry['user-properties'];
-  delete entry.userProperties;
-  projects[key] = entry;
-  app.global['per-output-projects'] = projects;
-  return true;
-}
-
-function storedPayloadForProject(project) {
-  if (!project)
-    return {};
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  const stored = storedProjectEntry(displayKey, project.path);
-  const storedProperties = stored?.['user-properties'] ?? stored?.userProperties;
-  if (storedProperties !== undefined && typeof storedProperties === 'object')
-    return cloneJson(storedProperties);
-  return {};
-}
-
-function setStoredPayloadForProject(project, payload) {
-  if (!project)
-    return;
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  writeStoredProjectEntry(displayKey, project, payload);
-  updatePerOutputProjectEntry(project);
-  updateStateOutput();
-}
-
 function syncSelectedProjectFromState() {
-  const projectPath = activeProjectPath();
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  const projectPath = projectPathFromOutputEntry(perOutputEntryByKey(displayKey));
   app.selectedProject = projectPath ? projectByPath(projectPath) : null;
   app.selectedOverrides = app.selectedProject
-    ? payloadToOverrides(app.selectedProject, storedPayloadForProject(app.selectedProject))
+    ? storedOverridesForProject(displayKey, app.selectedProject)
     : {};
   updateActiveProjectCard(projectPath);
   renderInspector();
@@ -2860,8 +2808,9 @@ function hexToColorString(hex, defaultValue) {
 async function sendWallpaperProperties() {
   if (!app.selectedProject)
     return;
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
   const payload = buildUserPropertyPayload(app.selectedProject, app.selectedOverrides);
-  setStoredPayloadForProject(app.selectedProject, payload);
+  setStoredPayloadForProject(displayKey, app.selectedProject, payload);
   setLocalizedStatus('status.applyingProperties', 'working');
   try {
     await requestJson('/api/wallpaper/properties', {
@@ -2870,7 +2819,7 @@ async function sendWallpaperProperties() {
         projectPath: app.selectedProject.path,
         wallpaperId: app.selectedProject.path,
         projectType: app.selectedProject.type,
-        displayKey: outputDisplayKey(wallpaperTargetOutput()),
+        displayKey,
         properties: payload,
       }),
     });
@@ -3080,7 +3029,7 @@ async function selectProject(project, {openInspector = false} = {}) {
   const displayKey = outputDisplayKey(wallpaperTargetOutput());
 
   app.selectedProject = project;
-  app.selectedOverrides = payloadToOverrides(project, storedPayloadForProject(project));
+  app.selectedOverrides = storedOverridesForProject(displayKey, project);
   updateActiveProjectCard(project.path);
   if (openInspector)
     app.inspectorOpen = true;
@@ -3089,7 +3038,7 @@ async function selectProject(project, {openInspector = false} = {}) {
     dom.inspectorTitle.focus?.();
 
   const payload = buildUserPropertyPayload(project, app.selectedOverrides);
-  setStoredPayloadForProject(project, payload);
+  setStoredPayloadForProject(displayKey, project, payload);
   setLocalizedStatus('status.selectingWallpaper', 'working');
   try {
     await requestJson('/api/wallpaper/select', {
