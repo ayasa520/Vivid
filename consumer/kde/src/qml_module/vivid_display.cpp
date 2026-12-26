@@ -4564,20 +4564,28 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode->appendChildNode(textureNode);
     }
 
-    QSGTexture* texture = nullptr;
+    // A new frame changes the pixels in the persistent shadow. Qt can keep
+    // its texture wrapper (and Vulkan image view) until that storage changes.
+    const QSize size(presentationWidth, presentationHeight);
+    QSGTexture* texture = textureNode->texture();
+    if (texture && texture->textureSize() != size)
+        texture = nullptr;
     if (useVulkan) {
-        texture = QNativeInterface::QSGVulkanTexture::fromNative(
-            ww_vk_blitter_shadow(&m_vkBlitter),
-            ww_vk_blitter_shadow_layout(&m_vkBlitter),
-            quickWindow,
-            QSize(presentationWidth, presentationHeight),
-            QQuickWindow::TextureHasAlphaChannel);
+        using Texture = QNativeInterface::QSGVulkanTexture;
+        const auto image = ww_vk_blitter_shadow(&m_vkBlitter);
+        const auto layout = ww_vk_blitter_shadow_layout(&m_vkBlitter);
+        const auto* current = texture ? texture->nativeInterface<Texture>() : nullptr;
+        if (!current || current->nativeImage() != image || current->nativeImageLayout() != layout) {
+            texture = Texture::fromNative(image, layout, quickWindow, size,
+                                          QQuickWindow::TextureHasAlphaChannel);
+        }
     } else {
-        texture = QNativeInterface::QSGOpenGLTexture::fromNative(
-            m_eglShadowTexture,
-            quickWindow,
-            QSize(presentationWidth, presentationHeight),
-            QQuickWindow::TextureHasAlphaChannel);
+        using Texture = QNativeInterface::QSGOpenGLTexture;
+        const auto* current = texture ? texture->nativeInterface<Texture>() : nullptr;
+        if (!current || current->nativeTexture() != m_eglShadowTexture) {
+            texture = Texture::fromNative(m_eglShadowTexture, quickWindow, size,
+                                          QQuickWindow::TextureHasAlphaChannel);
+        }
     }
     if (!texture) {
         delete transformNode;
@@ -4585,7 +4593,14 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
             signalPendingVulkanFrame(QStringLiteral("texture-node-failed"));
         return nullptr;
     }
-    textureNode->setTexture(texture);
+    if (texture != textureNode->texture()) {
+        textureNode->setTexture(texture);
+        // The same source rect covers different normalized coordinates after
+        // a resize, even when OpenGL reuses the original texture name.
+        textureNode->markDirty(QSGNode::DirtyGeometry);
+    } else {
+        textureNode->markDirty(QSGNode::DirtyMaterial);
+    }
 
     const QRectF bounds = boundingRect();
     const QRectF source = m_sourceRect.width() > 0 && m_sourceRect.height() > 0
@@ -4628,7 +4643,6 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode->markDirty(QSGNode::DirtyMatrix);
     }
 
-    textureNode->markDirty(QSGNode::DirtyGeometry);
     return transformNode;
 }
 
