@@ -1688,40 +1688,43 @@ void VividDisplay::refreshOutputSnapshot()
             this,
             [this, operation](KScreen::ConfigOperation*) {
                 m_outputSnapshotRefreshPending = false;
-                // Resume a connection deferred by tryConnect(). The timer runs
-                // after this callback has installed the snapshot or decided to
-                // use the QScreen fallback.
-                if (m_fd < 0 && !m_reconnectTimer.isActive())
-                    scheduleReconnect(0);
                 operation->deleteLater();
                 if (operation->hasError() || !operation->config()) {
                     qCDebug(lcWallpaperKde,
                             "asynchronous KScreen snapshot unavailable: %s",
                             qPrintable(operation->errorString()));
-                    return;
+                } else {
+                    QVector<OutputSnapshot> snapshots;
+                    const KScreen::ConfigPtr config = operation->config();
+                    const QList<KScreen::OutputPtr> enabledOutputs =
+                        sortedEnabledOutputs(config);
+                    snapshots.reserve(enabledOutputs.size());
+                    for (const KScreen::OutputPtr& output : enabledOutputs) {
+                        OutputSnapshot snapshot;
+                        snapshot.name = output->name().trimmed();
+                        snapshot.displayKey =
+                            displayKeyFromKScreenOutput(output, m_instanceId);
+                        snapshot.vendor = output->vendor().trimmed();
+                        snapshot.model = output->model().trimmed();
+                        snapshot.position = output->pos();
+                        snapshot.logicalSize = config->logicalSizeForOutputInt(*output);
+                        snapshot.scale = std::max<qreal>(1.0, output->scale());
+                        snapshots.append(std::move(snapshot));
+                    }
+                    m_outputSnapshots = std::move(snapshots);
+                    qCDebug(lcWallpaperKde,
+                            "cached asynchronous KScreen snapshot outputs=%lld",
+                            static_cast<long long>(m_outputSnapshots.size()));
                 }
 
-                QVector<OutputSnapshot> snapshots;
-                const KScreen::ConfigPtr config = operation->config();
-                const QList<KScreen::OutputPtr> enabledOutputs =
-                    sortedEnabledOutputs(config);
-                snapshots.reserve(enabledOutputs.size());
-                for (const KScreen::OutputPtr& output : enabledOutputs) {
-                    OutputSnapshot snapshot;
-                    snapshot.name = output->name().trimmed();
-                    snapshot.displayKey =
-                        displayKeyFromKScreenOutput(output, m_instanceId);
-                    snapshot.vendor = output->vendor().trimmed();
-                    snapshot.model = output->model().trimmed();
-                    snapshot.position = output->pos();
-                    snapshot.logicalSize = config->logicalSizeForOutputInt(*output);
-                    snapshot.scale = std::max<qreal>(1.0, output->scale());
-                    snapshots.append(std::move(snapshot));
+                // QML can change several geometry properties together. Use
+                // the final values and the refreshed monitor identity once.
+                if (m_fd < 0) {
+                    if (!m_reconnectTimer.isActive())
+                        scheduleReconnect(0);
+                } else if (!m_connecting) {
+                    sendOutputGeometry(Proto::VIVID_DISPLAY_REQ_UPDATE_OUTPUT);
                 }
-                m_outputSnapshots = std::move(snapshots);
-                qCDebug(lcWallpaperKde,
-                        "cached asynchronous KScreen snapshot outputs=%lld",
-                        static_cast<long long>(m_outputSnapshots.size()));
             });
 }
 
@@ -2161,7 +2164,7 @@ void VividDisplay::finishConnect()
     setConnState(Handshaking);
     sendHello();
     sendConsumerCaps();
-    sendRegisterOutput();
+    sendOutputGeometry(Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT);
     sendWindowState();
     flushOutbox();
     qCInfo(lcWallpaperKde, "connected to %s", qPrintable(effectiveSocketPath()));
@@ -2398,9 +2401,16 @@ bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 time
     return true;
 }
 
-void VividDisplay::sendRegisterOutput()
+void VividDisplay::sendOutputGeometry(quint16 opcode)
 {
-    m_outputGeometry = resolveOutputGeometry();
+    const bool registering = opcode == Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT;
+    auto geometry = resolveOutputGeometry();
+    if (!registering && (geometry.displayKey != m_outputGeometry.displayKey ||
+                         geometry.consumerOutputId != m_outputGeometry.consumerOutputId)) {
+        requestReconnect();
+        return;
+    }
+    m_outputGeometry = std::move(geometry);
     if (m_consumerOutputId != m_outputGeometry.consumerOutputId) {
         m_consumerOutputId = m_outputGeometry.consumerOutputId;
         emit consumerOutputIdChanged();
@@ -2410,24 +2420,30 @@ void VividDisplay::sendRegisterOutput()
         emit monitorIndexChanged();
     }
 
-    queueJsonFrame(Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT,
-                   QJsonObject {
-                       { Proto::REGISTER_OUTPUT::consumerOutputId, static_cast<int>(m_outputGeometry.consumerOutputId) },
-                       { Proto::REGISTER_OUTPUT::monitorIndex, static_cast<int>(m_outputGeometry.monitorIndex) },
-                       { Proto::REGISTER_OUTPUT::x, m_displayX },
-                       { Proto::REGISTER_OUTPUT::y, m_displayY },
-                       { Proto::REGISTER_OUTPUT::width, m_logicalWidth },
-                       { Proto::REGISTER_OUTPUT::height, m_logicalHeight },
-                       { Proto::REGISTER_OUTPUT::physicalWidth, m_outputGeometry.physicalWidth },
-                       { Proto::REGISTER_OUTPUT::physicalHeight, m_outputGeometry.physicalHeight },
-                       { Proto::REGISTER_OUTPUT::scale, m_outputGeometry.scale },
-                       { Proto::REGISTER_OUTPUT::transform, QStringLiteral("normal") },
-                       { Proto::REGISTER_OUTPUT::refreshRateMhz, static_cast<int>(m_refreshRateMhz) },
-                       { Proto::REGISTER_OUTPUT::desktop, QStringLiteral("kde-plasma-wallpaper") },
-                       { QStringLiteral("instanceId"), m_instanceId },
-                       { Proto::REGISTER_OUTPUT::displayKey, m_outputGeometry.displayKey },
-                       { Proto::REGISTER_OUTPUT::displayName, m_outputGeometry.displayName },
-                   });
+    QJsonObject payload {
+        { Proto::REGISTER_OUTPUT::consumerOutputId, static_cast<int>(m_outputGeometry.consumerOutputId) },
+        { Proto::REGISTER_OUTPUT::monitorIndex, static_cast<int>(m_outputGeometry.monitorIndex) },
+        { Proto::REGISTER_OUTPUT::x, m_displayX },
+        { Proto::REGISTER_OUTPUT::y, m_displayY },
+        { Proto::REGISTER_OUTPUT::width, m_logicalWidth },
+        { Proto::REGISTER_OUTPUT::height, m_logicalHeight },
+        { Proto::REGISTER_OUTPUT::physicalWidth, m_outputGeometry.physicalWidth },
+        { Proto::REGISTER_OUTPUT::physicalHeight, m_outputGeometry.physicalHeight },
+        { Proto::REGISTER_OUTPUT::scale, m_outputGeometry.scale },
+        { Proto::REGISTER_OUTPUT::transform, QStringLiteral("normal") },
+        { Proto::REGISTER_OUTPUT::refreshRateMhz, static_cast<int>(m_refreshRateMhz) },
+        { Proto::REGISTER_OUTPUT::desktop, QStringLiteral("kde-plasma-wallpaper") },
+        { Proto::REGISTER_OUTPUT::displayName, m_outputGeometry.displayName },
+    };
+    if (registering) {
+        payload.insert(QStringLiteral("instanceId"), m_instanceId);
+        payload.insert(Proto::REGISTER_OUTPUT::displayKey, m_outputGeometry.displayKey);
+    } else {
+        // The producer may have matched an older wallpaper by instance ID.
+        // A geometry update must preserve that choice of display key.
+        payload.insert(Proto::UPDATE_OUTPUT::outputId, static_cast<int>(m_outputId));
+    }
+    queueJsonFrame(opcode, payload);
 }
 
 void VividDisplay::sendWindowState()
@@ -4500,8 +4516,6 @@ void VividDisplay::geometryPropertyChanged()
     emit displayGeometryChanged();
     if (isComponentComplete())
         refreshOutputSnapshot();
-    if (m_fd >= 0 || m_connecting)
-        requestReconnect();
 }
 
 bool VividDisplay::eventFilter(QObject* object, QEvent* event)

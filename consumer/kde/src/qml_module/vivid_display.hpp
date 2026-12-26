@@ -344,7 +344,7 @@ private:
     void sendHello();
     void sendConsumerCaps();
     void sendBindFailed(const Generation& generation, quint32 reason, const QString& message);
-    void sendRegisterOutput();
+    void sendOutputGeometry(quint16 opcode);
     void sendWindowState();
     QString displayKeyForScreenName(const QString& screenName) const;
     void sendPointerMotion(float x, float y, quint64 timeUsec);
