@@ -113,6 +113,13 @@ void vivid_scene_producer_set_audio_samples_f32(VividSceneProducer* self,
 void vivid_scene_producer_set_release_gate(VividSceneProducer*          self,
                                             const VividRendererReleaseGate* gate);
 
+/* Register before configuration. Scene loading continues on the scene looper
+ * after configure returns, so the callback must remain valid until teardown. */
+typedef void (*VividSceneLoadErrorCallback)(const gchar* message, gpointer user_data);
+void vivid_scene_producer_set_load_error_callback(VividSceneProducer* self,
+                                                  VividSceneLoadErrorCallback callback,
+                                                  gpointer user_data);
+
 /*
  * Invoked from the scene render thread whenever a new frame becomes visible
  * to next_frame(). The callback must only wake the relay thread and return.

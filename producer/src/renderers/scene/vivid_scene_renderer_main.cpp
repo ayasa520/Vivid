@@ -223,6 +223,14 @@ bool publish_scene_caps(SceneWorker* worker,
         error);
 }
 
+void scene_load_error(const gchar* message, gpointer user_data)
+{
+    vivid_renderer_host_report_error(static_cast<VividRendererHost*>(user_data),
+                                     VIVID_RENDERER_ERROR_BACKEND_INIT,
+                                     VIVID_RENDERER_STAGE_BACKEND_INIT,
+                                     message);
+}
+
 gboolean scene_initialize(VividRendererHost* host,
                           const VividRendererHostInit* init,
                           guint64 request_id,
@@ -260,6 +268,7 @@ gboolean scene_initialize(VividRendererHost* host,
     const VividRendererReleaseGate gate =
         vivid_renderer_worker_common_release_gate(&worker->common);
     vivid_scene_producer_set_release_gate(worker->producer, &gate);
+    vivid_scene_producer_set_load_error_callback(worker->producer, scene_load_error, host);
     vivid_scene_producer_set_frame_callback(worker->producer,
                                             scene_frame_event,
                                             worker);

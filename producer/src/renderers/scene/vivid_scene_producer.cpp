@@ -113,6 +113,7 @@ struct _VividSceneProducer
     bool release_gate_valid { false };
     VividSceneProducerFrameCallback frame_callback { nullptr };
     gpointer frame_callback_user_data { nullptr };
+    std::shared_ptr<wallpaper::SceneLoadErrorCallback> load_error_callback;
     bool logged_waiting_for_frame { false };
     guint64 missed_frame_count { 0 };
     gint64 last_missed_frame_summary_usec { 0 };
@@ -494,6 +495,10 @@ vivid_scene_producer_configure(VividSceneProducer* self,
     scene_apply_frame_ready_callback(self);
 
     if (project_changed || !self->scene_ready) {
+        if (self->load_error_callback) {
+            self->scene->setPropertyObject(wallpaper::PROPERTY_LOAD_ERROR_CALLBACK,
+                                           self->load_error_callback);
+        }
         configure_scene_wallpaper(*self->scene,
                                   self->project,
                                   self->volume,
@@ -700,6 +705,17 @@ vivid_scene_producer_set_release_gate(VividSceneProducer*          self,
         self->release_gate_valid = false;
     }
     scene_apply_release_gate_callback(self);
+}
+
+void
+vivid_scene_producer_set_load_error_callback(VividSceneProducer* self,
+                                             VividSceneLoadErrorCallback callback,
+                                             gpointer user_data)
+{
+    self->load_error_callback = std::make_shared<wallpaper::SceneLoadErrorCallback>(
+        [callback, user_data](const std::string& message) {
+            callback(message.c_str(), user_data);
+        });
 }
 
 void
