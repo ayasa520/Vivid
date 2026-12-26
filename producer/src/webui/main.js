@@ -2576,7 +2576,7 @@ class SceneConditionParser {
 
     while (true) {
       this.skipWhitespace();
-      const operator = this.consumeOperator(['==', '!=', '<=', '>=', '<', '>']);
+      const operator = this.consumeOperator(['===', '!==', '==', '!=', '<=', '>=', '<', '>']);
       if (!operator)
         break;
 
@@ -2584,12 +2584,13 @@ class SceneConditionParser {
       if (right === undefined)
         return undefined;
 
-      if (operator === '==') {
-        value = this.areEqual(value, right);
+      if (operator === '===' || operator === '!==') {
+        value = operator === '===' ? value === right : value !== right;
         continue;
       }
-      if (operator === '!=') {
-        value = !this.areEqual(value, right);
+      if (operator === '==' || operator === '!=') {
+        const equal = this.areEqual(value, right);
+        value = operator === '==' ? equal : !equal;
         continue;
       }
 
@@ -2638,10 +2639,33 @@ class SceneConditionParser {
       if (identifier === 'false')
         return false;
       this.consume('.value');
-      return this.readProperty(identifier);
+      const value = this.readProperty(identifier);
+      if (typeof value === 'string' && this.consume('.'))
+        return this.parseTextOperation(value);
+      return value;
     }
 
     return this.parseNumber();
+  }
+
+  parseTextOperation(value) {
+    const operation = this.parseIdentifier();
+    if (operation === 'length')
+      return value.length;
+    this.skipWhitespace();
+    if (!this.consume('('))
+      return undefined;
+    const argument = this.parseOr();
+    this.skipWhitespace();
+    if (argument === undefined || !this.consume(')'))
+      return undefined;
+    switch (operation) {
+    case 'startsWith': return value.startsWith(argument);
+    case 'endsWith': return value.endsWith(argument);
+    case 'includes': return value.includes(argument);
+    case 'indexOf': return value.indexOf(argument);
+    default: return undefined;
+    }
   }
 
   parseQuotedString() {
