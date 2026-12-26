@@ -236,7 +236,7 @@ private:
         quint32 fourcc { 0 };
         quint64 modifier { 0 };
         quint32 planesPerBuffer { 0 };
-        QString renderNode;
+        int drmFd { -1 };
         QString negotiatedPath;
         QString memorySource;
         QString memoryHint;
@@ -304,7 +304,7 @@ private:
          * previous copy still waits on it. */
         int acquireSyncFd { -1 };
         int releaseSyncobjFd { -1 };
-        QString renderNode;
+        int drmFd { -1 };
         QString releaseContext;
     };
 
@@ -321,7 +321,7 @@ private:
         quint64 generation { 0 };
         quint64 sequence { 0 };
         int syncobjFd { -1 };
-        QString renderNode;
+        int drmFd { -1 };
         QString context;
     };
 

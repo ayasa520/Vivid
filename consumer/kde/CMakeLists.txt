@@ -18,6 +18,7 @@ find_package(KF6Screen REQUIRED)
 find_package(Vulkan REQUIRED)
 qt_policy(SET QTP0001 NEW)
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(GBM IMPORTED_TARGET gbm)
 pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
@@ -141,6 +142,7 @@ target_link_libraries(vivid-display-qml PRIVATE
     Vulkan::Vulkan
     ${CMAKE_DL_LIBS}
     PkgConfig::EGL
+    PkgConfig::DRM
     PkgConfig::GLESV2
     PkgConfig::PULSE
     vivid_display_protocol
@@ -151,6 +153,7 @@ if(GBM_FOUND)
 endif()
 target_include_directories(vivid-display-qml PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/qml_module"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     "${VIVID_PROTOCOL_DIR}"
 )
 target_compile_definitions(vivid-display-qml PRIVATE

@@ -49,7 +49,6 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
@@ -62,6 +61,7 @@
 #include <utility>
 #include <vector>
 
+#include "vivid_drm_sync.h"
 #include "vivid_protocol_cpp.hpp"
 #include "vivid_protocol_meta.hpp"
 #include "vivid_protocol_json_fields.hpp"
@@ -218,195 +218,35 @@ void closeRecvStateFds(VividDisplayRecvState* state)
     }
 }
 
-/*
- * Minimal DRM syncobj uAPI mirror. This follows waywallen-display's approach:
- * use the kernel ioctl ABI directly so the KDE consumer does not need libdrm
- * headers or a libdrm link dependency just to signal the release syncobj. Keep
- * these layouts in lockstep with <linux/drm.h>.
- */
-struct VividDrmSyncobjHandle {
-    quint32 handle;
-    quint32 flags;
-    qint32 fd;
-    quint32 pad;
-};
-
-struct VividDrmSyncobjDestroy {
-    quint32 handle;
-    quint32 pad;
-};
-
-struct VividDrmSyncobjArray {
-    quint64 handles;
-    quint32 countHandles;
-    quint32 pad;
-};
-
-#ifndef DRM_IOCTL_BASE
-#define DRM_IOCTL_BASE 'd'
-#endif
-
-#define VIVID_DRM_IOCTL_SYNCOBJ_DESTROY \
-    _IOWR(DRM_IOCTL_BASE, 0xC0, struct VividDrmSyncobjDestroy)
-#define VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE \
-    _IOWR(DRM_IOCTL_BASE, 0xC2, struct VividDrmSyncobjHandle)
-#define VIVID_DRM_IOCTL_SYNCOBJ_SIGNAL \
-    _IOWR(DRM_IOCTL_BASE, 0xC5, struct VividDrmSyncobjArray)
-/* FD_TO_HANDLE flag: replace an existing handle's fence with the fence carried
- * by a sync_file fd instead of importing a syncobj fd. */
-#define VIVID_DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE (1u << 0)
-
-/*
- * Resolves the daemon's release syncobj fd into a local handle, runs `op` on
- * it and drops the handle again. The handle references the same kernel object
- * the daemon waits on, so whatever fence state `op` installs is what the
- * daemon observes.
- */
-template<typename Op>
-bool withReleaseSyncobjHandle(const QString& renderNode,
-                              int syncobjFd,
-                              const QString& context,
-                              const char* opName,
-                              Op&& op)
+bool finishRelease(int drmFd, int syncobjFd, int syncFileFd, const QString& context)
 {
-    if (renderNode.isEmpty() || syncobjFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "cannot %s release syncobj context=%s render-node=%s fd=%d",
-                  opName,
-                  qPrintable(context),
-                  qPrintable(renderNode.isEmpty() ? QStringLiteral("(missing)") : renderNode),
-                  syncobjFd);
-        return false;
-    }
-
-    const int drmFd = ::open(qPrintable(renderNode), O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "open(%s) for release syncobj %s failed context=%s: %s",
-                  qPrintable(renderNode),
-                  opName,
-                  qPrintable(context),
-                  strerror(errno));
-        return false;
-    }
-    VividDrmSyncobjHandle import {
-        .handle = 0,
-        .flags = 0,
-        .fd = syncobjFd,
-        .pad = 0,
-    };
-    errno = 0;
-    if (::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import) != 0) {
-        const int error = errno;
-        qCWarning(lcWallpaperKde,
-                  "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE(%s) failed context=%s: %s",
-                  qPrintable(renderNode),
-                  qPrintable(context),
-                  strerror(error));
-        ::close(drmFd);
-        return false;
-    }
-
-    errno = 0;
-    const bool opOk = op(drmFd, import.handle);
-    const int opError = errno;
-
-    VividDrmSyncobjDestroy destroy {
-        .handle = import.handle,
-        .pad = 0,
-    };
-    errno = 0;
-    if (::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_DESTROY, &destroy) != 0) {
-        const int destroyError = errno;
-        qCWarning(lcWallpaperKde,
-                  "drmSyncobjDestroy(release handle=%u) failed context=%s: %s",
-                  import.handle,
-                  qPrintable(context),
-                  strerror(destroyError));
-    }
-    ::close(drmFd);
-
-    if (!opOk) {
-        qCWarning(lcWallpaperKde,
-                  "release syncobj %s(%s handle=%u) failed context=%s: %s",
-                  opName,
-                  qPrintable(renderNode),
-                  import.handle,
-                  qPrintable(context),
-                  strerror(opError));
-        return false;
-    }
-    return true;
+    const int rc = vivid_drm_sync_release(drmFd, syncobjFd, syncFileFd);
+    if (rc < 0)
+        qCWarning(lcWallpaperKde, "frame release failed context=%s: %s",
+                  qPrintable(context), strerror(-rc));
+    return rc == 0;
 }
 
-bool signalReleaseSyncobj(const QString& renderNode, int syncobjFd, const QString& context)
+bool signalReleaseSyncobj(int drmFd, int syncobjFd, const QString& context)
 {
-    return withReleaseSyncobjHandle(
-        renderNode, syncobjFd, context, "signal", [](int drmFd, quint32 handle) {
-            quint32 handles[1] = { handle };
-            VividDrmSyncobjArray signal {
-                .handles = reinterpret_cast<quintptr>(handles),
-                .countHandles = 1,
-                .pad = 0,
-            };
-            return ::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_SIGNAL, &signal) == 0;
-        });
-}
-
-/*
- * Makes the release syncobj complete when the fence inside `syncFileFd`
- * signals, i.e. when the consumer's GPU copy of the producer image is done.
- * Neither fd is consumed. This is the explicit-sync counterpart of the host
- * signal above and never waits on this thread.
- */
-bool attachReleaseSyncFile(const QString& renderNode,
-                           int syncobjFd,
-                           int syncFileFd,
-                           const QString& context)
-{
-    if (syncFileFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "cannot attach release fence context=%s: invalid sync_file fd",
-                  qPrintable(context));
-        return false;
-    }
-    return withReleaseSyncobjHandle(
-        renderNode, syncobjFd, context, "import-sync-file", [syncFileFd](int drmFd, quint32 handle) {
-            VividDrmSyncobjHandle attach {
-                .handle = handle,
-                .flags = VIVID_DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
-                .fd = syncFileFd,
-                .pad = 0,
-            };
-            return ::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &attach) == 0;
-        });
+    return finishRelease(drmFd, syncobjFd, -1, context);
 }
 
 struct VulkanReleaseSignalContext {
-    QString renderNode;
+    int drmFd;
     QString context;
 };
 
 int signalReleaseSyncobjFromVulkanBlit(int releaseSyncobjFd, void* userData)
 {
-    auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    if (!context) {
-        return -EINVAL;
-    }
-    const bool signaled =
-        signalReleaseSyncobj(context->renderNode, releaseSyncobjFd, context->context);
-    return signaled ? 0 : -EIO;
+    const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
+    return signalReleaseSyncobj(context->drmFd, releaseSyncobjFd, context->context) ? 0 : -EIO;
 }
 
 int attachReleaseSyncFileFromVulkanBlit(int releaseSyncobjFd, int syncFileFd, void* userData)
 {
-    auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    if (!context) {
-        return -EINVAL;
-    }
-    const bool attached =
-        attachReleaseSyncFile(context->renderNode, releaseSyncobjFd, syncFileFd, context->context);
-    return attached ? 0 : -EIO;
+    const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
+    return finishRelease(context->drmFd, releaseSyncobjFd, syncFileFd, context->context) ? 0 : -EIO;
 }
 
 const ww_vk_blit_release_ops_t kVulkanBlitReleaseOps {
@@ -2360,7 +2200,7 @@ void VividDisplay::closeTransport(bool keepLastFrame)
                    Proto::VIVID_DISPLAY_CODEC_FRAME_DONE) {
             if (m_recvState.opcode == Proto::VIVID_DISPLAY_EVT_FRAME_READY &&
                 m_recvState.n_fds == Proto::VIVID_DISPLAY_FRAME_READY_FD_COUNT) {
-                signalReleaseSyncobj(m_generations.constLast().renderNode,
+                signalReleaseSyncobj(m_generations.constLast().drmFd,
                                      m_recvState.fds[1],
                                      QStringLiteral("transport-drain"));
             }
@@ -2786,7 +2626,7 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
     generation.fourcc = jsonUInt32(object.value(QStringLiteral("fourcc")));
     generation.modifier = jsonUInt64(object.value(QStringLiteral("modifier")), DrmFormatModInvalid);
     generation.planesPerBuffer = jsonUInt32(object.value(QStringLiteral("planesPerBuffer")));
-    generation.renderNode = jsonStringMember(object, Proto::BIND_BUFFERS::producerRenderNode);
+    const QString renderNode = jsonStringMember(object, Proto::BIND_BUFFERS::producerRenderNode);
     generation.negotiatedPath = jsonStringMember(object, QStringLiteral("negotiatedPath"));
     generation.memorySource = jsonStringMember(object, QStringLiteral("memorySource"));
     generation.memoryHint = jsonStringMember(object, QStringLiteral("memoryHint"));
@@ -2885,6 +2725,16 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
         generation.buffers.push_back(buffer);
     }
 
+    generation.drmFd = vivid_drm_sync_open(qPrintable(renderNode));
+    if (generation.drmFd < 0) {
+        const QString message = QStringLiteral("Cannot open %1 for frame releases: %2")
+                                    .arg(renderNode, formatErrno(-generation.drmFd));
+        closeGenerationFds(generation);
+        setLastError(message);
+        sendBindFailed(generation, 2, message);
+        return;
+    }
+
     /*
      * waywallen completes Vulkan DMA-BUF import while handling BIND_BUFFERS.
      * Keep the same invariant here: once SET_CONFIG / FRAME_READY are
@@ -2971,9 +2821,9 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
            qPrintable(generation.memoryHint.isEmpty()
                           ? QStringLiteral("(unknown)")
                           : generation.memoryHint),
-           qPrintable(generation.renderNode.isEmpty()
+           qPrintable(renderNode.isEmpty()
                           ? QStringLiteral("(unknown)")
-                          : generation.renderNode),
+                          : renderNode),
            generation.producerDrmRenderMajor,
            generation.producerDrmRenderMinor,
            qPrintable(generation.consumerRenderNode.isEmpty()
@@ -3103,7 +2953,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                 "dropping FRAME_READY for released generation=%llu buffer=%u",
                 static_cast<unsigned long long>(generation),
                 bufferIndex);
-        signalReleaseSyncobj(generationState->renderNode,
+        signalReleaseSyncobj(generationState->drmFd,
                              releaseFd,
                              QStringLiteral("released-generation"));
         closeFrameFds();
@@ -3116,7 +2966,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
         if (generationState)
-            signalReleaseSyncobj(generationState->renderNode, releaseFd, QStringLiteral("unknown-buffer"));
+            signalReleaseSyncobj(generationState->drmFd, releaseFd, QStringLiteral("unknown-buffer"));
         closeFrameFds();
         return;
     }
@@ -3126,7 +2976,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   outputId,
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
-        signalReleaseSyncobj(generationState->renderNode, releaseFd, QStringLiteral("pending-config"));
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, QStringLiteral("pending-config"));
         closeFrameFds();
         return;
     }
@@ -3147,7 +2997,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
          * as an fd; the blitter imports it into a ring semaphore there. */
         signalPendingVulkanFrame(QStringLiteral("superseded"));
         if (!m_vkBackendReady) {
-            signalReleaseSyncobj(generationState->renderNode,
+            signalReleaseSyncobj(generationState->drmFd,
                                  releaseFd,
                                  QStringLiteral("vulkan-backend-not-ready"));
             closeFrameFds();
@@ -3162,7 +3012,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             m_pendingVulkanFrame.bufferIndex = bufferIndex;
             m_pendingVulkanFrame.acquireSyncFd = acquireFd;
             m_pendingVulkanFrame.releaseSyncobjFd = releaseFd;
-            m_pendingVulkanFrame.renderNode = generationState->renderNode;
+            m_pendingVulkanFrame.drmFd = generationState->drmFd;
             m_pendingVulkanFrame.releaseContext = syncContext;
         }
         acquireFd = -1;
@@ -3196,7 +3046,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             m_pendingEglRelease.generation = generation;
             m_pendingEglRelease.sequence = sequence;
             m_pendingEglRelease.syncobjFd = releaseFd;
-            m_pendingEglRelease.renderNode = generationState->renderNode;
+            m_pendingEglRelease.drmFd = generationState->drmFd;
             m_pendingEglRelease.context = syncContext;
         }
         acquireFd = -1;
@@ -3204,7 +3054,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
         closeFd(superseded.acquireSyncFd);
 
     } else {
-        signalReleaseSyncobj(generationState->renderNode,
+        signalReleaseSyncobj(generationState->drmFd,
                              releaseFd,
                              QStringLiteral("backend-not-ready"));
         closeFrameFds();
@@ -3378,7 +3228,6 @@ void VividDisplay::queueGenerationResources(Generation& generation, const QStrin
     Generation pending;
     pending.id = generation.id;
     pending.outputId = generation.outputId;
-    pending.renderNode = generation.renderNode;
     pending.retired = true;
     pending.resourcesQueued = true;
     pending.buffers = std::move(generation.buffers);
@@ -3419,14 +3268,11 @@ void VividDisplay::closeGenerationFds(Generation& generation)
     if (pendingMatches)
         signalPendingVulkanFrame(QStringLiteral("generation-close"));
 
-    for (Buffer& buffer : generation.buffers) {
-        for (Plane& plane : buffer.planes) {
-            if (plane.fd >= 0) {
-                ::close(plane.fd);
-                plane.fd = -1;
-            }
-        }
-    }
+    // Pending frames borrow the pool's DRM file through their final release.
+    closeFd(generation.drmFd);
+    for (Buffer& buffer : generation.buffers)
+        for (Plane& plane : buffer.planes)
+            closeFd(plane.fd);
 }
 
 void VividDisplay::discardPendingEglFrame(quint64 generation)
@@ -3465,7 +3311,7 @@ void VividDisplay::signalPendingEglRelease(const QString& reason,
     const QString context = pending.context.isEmpty()
         ? reason
         : QStringLiteral("%1 %2").arg(pending.context, reason);
-    signalReleaseSyncobj(pending.renderNode, pending.syncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.syncobjFd, context);
     closeFd(pending.syncobjFd);
 }
 
@@ -3485,7 +3331,7 @@ void VividDisplay::signalPendingVulkanFrame(const QString& reason)
     const QString context = pending.releaseContext.isEmpty()
         ? reason
         : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-    signalReleaseSyncobj(pending.renderNode, pending.releaseSyncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, context);
     closeFd(pending.releaseSyncobjFd);
 }
 
@@ -4280,10 +4126,10 @@ void VividDisplay::renderThreadBlitEgl()
             if (m_pendingEglRelease.syncobjFd >= 0 &&
                 m_pendingEglRelease.generation == pending.generation &&
                 m_pendingEglRelease.sequence == pending.sequence &&
-                attachReleaseSyncFile(m_pendingEglRelease.renderNode,
-                                      m_pendingEglRelease.syncobjFd,
-                                      drawFenceFd,
-                                      m_pendingEglRelease.context)) {
+                finishRelease(m_pendingEglRelease.drmFd,
+                              m_pendingEglRelease.syncobjFd,
+                              drawFenceFd,
+                              m_pendingEglRelease.context)) {
                 attached = std::move(m_pendingEglRelease);
                 m_pendingEglRelease = PendingEglRelease {};
             }
@@ -4314,7 +4160,7 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
         const QString context = pending.releaseContext.isEmpty()
             ? reason
             : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-        signalReleaseSyncobj(pending.renderNode, pending.releaseSyncobjFd, context);
+        signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, context);
         closeFd(pending.releaseSyncobjFd);
     };
 
@@ -4383,7 +4229,7 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
      * the copy by queue submission order and the blitter's final barrier.
      */
     VulkanReleaseSignalContext signalContext {
-        pending.renderNode,
+        pending.drmFd,
         pending.releaseContext.isEmpty()
             ? QStringLiteral("qt-render-thread-shadow-copy-complete")
             : QStringLiteral("%1 qt-render-thread-shadow-copy-complete")
@@ -4455,7 +4301,7 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
     auto releasePendingVulkanFrame = [&](const QString& reason) {
         closeFd(pendingVulkanFrame.acquireSyncFd);
         if (pendingVulkanFrame.releaseSyncobjFd >= 0) {
-            signalReleaseSyncobj(pendingVulkanFrame.renderNode,
+            signalReleaseSyncobj(pendingVulkanFrame.drmFd,
                                  pendingVulkanFrame.releaseSyncobjFd,
                                  reason);
             closeFd(pendingVulkanFrame.releaseSyncobjFd);

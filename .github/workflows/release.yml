@@ -271,7 +271,7 @@ jobs:
           libopengl-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev
           libxcb-xfixes0-dev libwayland-dev libxcb1-dev libxcb-randr0-dev
           libxcb-dpms0-dev libxkbcommon-dev
-          libglvnd-dev libgbm-dev libpulse-dev libvulkan-dev
+          libglvnd-dev libgbm-dev libdrm-dev libpulse-dev libvulkan-dev
       - uses: actions/checkout@v4
       - name: Prepare Qt 6.8 SDK
         shell: bash
