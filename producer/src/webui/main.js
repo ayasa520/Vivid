@@ -1210,13 +1210,9 @@ function settingOptions(definition, currentValue = '') {
 }
 
 function rebuildSelectOptions(definition, control, currentValue = '') {
-  control.replaceChildren();
-  for (const [value, text] of settingOptions(definition, currentValue)) {
-    const option = document.createElement('option');
-    option.value = value;
-    option.textContent = text;
-    control.append(option);
-  }
+  const options = settingOptions(definition, currentValue);
+  control.replaceChildren(...options.map(([value, text]) => new Option(text, value)));
+  setSelectValue(control, currentValue);
 }
 
 function isStateOutputVisible() {
@@ -1718,7 +1714,6 @@ function applySettingControlValue(definition, value) {
     break;
   case 'select':
     rebuildSelectOptions(definition, control, value);
-    control.value = value !== undefined && value !== null ? `${value}` : '';
     break;
   case 'list':
     control.value = Array.isArray(value) ? value.join(', ') : `${value ?? ''}`;
@@ -1896,9 +1891,7 @@ function updateSettingTexts() {
     if (note)
       note.textContent = settingNote(definition);
     if (definition.type === 'select') {
-      const currentValue = control.value;
-      rebuildSelectOptions(definition, control, currentValue);
-      control.value = currentValue;
+      rebuildSelectOptions(definition, control, control.value);
     } else if (definition.type === 'rules') {
       renderApplicationRulesControl(control, definition, readApplicationRules(control));
     }
@@ -2449,22 +2442,12 @@ function closeDisplayMenus() {
     .forEach(menu => menu.classList.remove('is-open'));
 }
 
-function syncDisplayModeSelect() {
-  if (!dom.displayModeSelect)
-    return;
-  dom.displayModeSelect.value = multiDisplayMode();
-  const wrapper = dom.displayModeSelect.closest('.custom-select');
-  const text = wrapper?.querySelector('.custom-select-trigger-text');
-  const selected = dom.displayModeSelect.options[dom.displayModeSelect.selectedIndex];
-  if (text && selected)
-    text.textContent = selected.textContent;
-}
-
 function renderDisplayModal() {
   if (!dom.displayCanvas)
     return;
   const outputs = sortedLiveOutputs();
-  syncDisplayModeSelect();
+  if (dom.displayModeSelect)
+    setSelectValue(dom.displayModeSelect, multiDisplayMode());
   if (dom.displayRemoveWallpaperButton)
     dom.displayRemoveWallpaperButton.disabled = !activeProjectPath();
   dom.displayCanvas.classList.toggle('is-empty', outputs.length === 0);
@@ -3126,7 +3109,7 @@ function syncBrowserControlsFromState() {
   const sortKey = browserSortKeys.has(app.global['project-browser-sort-key'])
     ? app.global['project-browser-sort-key']
     : 'name';
-  dom.projectSort.value = sortKey;
+  setSelectValue(dom.projectSort, sortKey);
 
   app.browserFilterState = normalizeBrowserFilterState(
     app.global['project-browser-filter-state'],
@@ -3415,8 +3398,9 @@ function showView(viewId) {
 function refreshLocalizedUi() {
   localizeStaticDocument();
   renderGpuWarning();
+  selectViews.get(dom.projectSort)?.();
   if (dom.languageSelect)
-    dom.languageSelect.value = app.locale;
+    setSelectValue(dom.languageSelect, app.locale);
   renderThemeButton();
   updateSettingTexts();
   if (app.statusLocalization) {
@@ -3515,8 +3499,15 @@ function installEventHandlers() {
 /* ===================================================
    Custom Select Dropdown
    =================================================== */
+const selectViews = new WeakMap();
+
+function setSelectValue(select, value) {
+  select.value = value ?? '';
+  selectViews.get(select)?.();
+}
+
 function enhanceSelect(nativeSelect) {
-  if (nativeSelect.dataset.enhanced === '1') return;
+  if (selectViews.has(nativeSelect)) return;
 
   const wrapper = document.createElement('div');
   wrapper.className = 'custom-select';
@@ -3550,14 +3541,12 @@ function enhanceSelect(nativeSelect) {
   nativeSelect.style.cssText = 'position:absolute;overflow:hidden;width:1px;height:1px;clip:rect(0,0,0,0);opacity:0;pointer-events:none';
   nativeSelect.tabIndex = -1;
   nativeSelect.setAttribute('aria-hidden', 'true');
-  nativeSelect.dataset.enhanced = '1';
 
   let isOpen = false;
   let activeIndex = -1;
 
   function syncText() {
-    const idx = nativeSelect.selectedIndex;
-    text.textContent = idx >= 0 ? nativeSelect.options[idx].textContent : '';
+    text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
   }
 
   function renderOptions() {
@@ -3572,7 +3561,6 @@ function enhanceSelect(nativeSelect) {
         evt.preventDefault();
         nativeSelect.value = option.value;
         nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-        syncText();
         close();
       });
       dropdown.append(item);
@@ -3614,7 +3602,6 @@ function enhanceSelect(nativeSelect) {
       if (activeIndex >= 0 && activeIndex < dropdown.children.length) {
         nativeSelect.value = nativeSelect.options[activeIndex].value;
         nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-        syncText();
       }
       close();
       return;
@@ -3641,31 +3628,18 @@ function enhanceSelect(nativeSelect) {
   trigger.addEventListener('keydown', onKey);
   trigger.addEventListener('blur', close);
 
-  new MutationObserver(() => {
+  nativeSelect.addEventListener('change', syncText);
+  selectViews.set(nativeSelect, () => {
     syncText();
     if (isOpen) renderOptions();
-  }).observe(nativeSelect, {childList: true, subtree: true, attributes: true, attributeFilter: ['value']});
+  });
 
   syncText();
 }
 
 function enhanceAllSelects(root = document) {
-  root.querySelectorAll('select:not([data-enhanced="1"])').forEach(enhanceSelect);
+  root.querySelectorAll('select').forEach(enhanceSelect);
 }
-
-/* Patch rebuildSelectOptions so custom dropdowns stay in sync */
-const _origRebuild = rebuildSelectOptions;
-rebuildSelectOptions = function(def, ctrl, val) {
-  _origRebuild(def, ctrl, val);
-  if (ctrl.dataset.enhanced === '1') {
-    const wrap = ctrl.closest('.custom-select');
-    if (wrap) {
-      const txt = wrap.querySelector('.custom-select-trigger-text');
-      const sel = ctrl.options[ctrl.selectedIndex];
-      if (txt && sel) txt.textContent = sel.textContent;
-    }
-  }
-};
 
 app.locale = detectInitialLocale();
 app.themeMode = detectInitialThemeMode();
