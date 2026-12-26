@@ -181,8 +181,8 @@ export class DisplayHelperService {
 
     _spawn() {
         const gjs = GLib.find_program_in_path('gjs') ?? 'gjs';
-        const outputsJson = this._buildOutputLayoutJson();
-        this._outputLayoutJson = outputsJson;
+        const outputs = this._buildOutputLayout();
+        this._outputLayoutJson = JSON.stringify(outputs);
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE |
                 Gio.SubprocessFlags.STDOUT_PIPE |
@@ -204,7 +204,7 @@ export class DisplayHelperService {
             '--socket',
             this.socketPath,
             '--outputs-json',
-            outputsJson,
+            this._outputLayoutJson,
         ];
 
         const runSerial = this._runSerial;
@@ -244,7 +244,7 @@ export class DisplayHelperService {
                 }
             });
             logger.warn(`display helper started pid=${this._helperPid ?? 'unknown'} ` +
-                `socket=${this.socketPath} outputs=${this._outputLayoutCount(outputsJson)}`);
+                `socket=${this.socketPath} outputs=${outputs.length}`);
         } catch (error) {
             logger.warn(`failed to start display helper: ${error}`);
             this._scheduleSpawnRetry('spawn-failed', runSerial);
@@ -256,15 +256,14 @@ export class DisplayHelperService {
             return;
 
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
-            const outputsJson = this._buildOutputLayoutJson();
+            const outputs = this._buildOutputLayout();
+            const outputsJson = JSON.stringify(outputs);
             if (outputsJson === this._outputLayoutJson)
                 return;
 
-            logger.warn(`display helper monitor layout changed ` +
-                `old=${this._outputLayoutCount(this._outputLayoutJson)} ` +
-                `new=${this._outputLayoutCount(outputsJson)}`);
+            logger.debug(`display helper monitor layout changed outputs=${outputs.length}`);
             this._outputLayoutJson = outputsJson;
-            this._restartHelper('monitors-changed');
+            this._queueMessage({type: 'outputs', outputs}, 'outputs');
         });
     }
 
@@ -279,7 +278,7 @@ export class DisplayHelperService {
         this._monitorsChangedId = 0;
     }
 
-    _buildOutputLayoutJson() {
+    _buildOutputLayout() {
         const outputs = [];
         const shellMonitorCount = Number(global.display?.get_n_monitors?.() ?? 0);
         const layoutMonitors = Main.layoutManager?.monitors ?? [];
@@ -325,16 +324,7 @@ export class DisplayHelperService {
                 displayName: shellMonitorDisplayName(index, layout),
             });
         }
-        return JSON.stringify(outputs);
-    }
-
-    _outputLayoutCount(json) {
-        try {
-            const outputs = JSON.parse(json || '[]');
-            return Array.isArray(outputs) ? outputs.length : 0;
-        } catch (_e) {
-            return 0;
-        }
+        return outputs;
     }
 
     _scheduleSpawnRetry(reason, runSerial = this._runSerial) {
@@ -352,27 +342,6 @@ export class DisplayHelperService {
             }
         );
         logger.warn(`display helper spawn retry scheduled reason=${reason} delay=${HELPER_RESTART_DELAY_MS}ms`);
-    }
-
-    _restartHelper(reason) {
-        if (!this._started)
-            return;
-
-        const subprocess = this._subprocess;
-        const helperPid = this._helperPid;
-        this._runSerial++;
-        this._clearRestartSource();
-        this._writeQueue = [];
-        this._writePending = false;
-        this._stdin = null;
-        this._stdout = null;
-        this._stdoutStream = null;
-        this._subprocess = null;
-        this._helperPid = null;
-
-        this._terminateSubprocess(subprocess, helperPid, reason);
-        this._reapStaleHelpers(reason);
-        this._spawn();
     }
 
     _queueMessage(message, queueKey = null) {

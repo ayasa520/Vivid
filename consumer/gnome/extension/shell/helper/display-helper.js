@@ -32,6 +32,7 @@ import {
     VIVID_DISPLAY_PROTOCOL_VERSION,
     VIVID_DISPLAY_REQ_AUDIO_SAMPLES_BIN,
     VIVID_DISPLAY_REQ_BIND_FAILED,
+    VIVID_DISPLAY_REQ_BYE,
     VIVID_DISPLAY_REQ_CONSUMER_CAPS,
     VIVID_DISPLAY_REQ_HELLO,
     VIVID_DISPLAY_REQ_MEDIA_STATE,
@@ -2636,12 +2637,36 @@ class OutputWindow {
     }
 }
 
+function createOutputs(app, display, layout) {
+    const monitors = [];
+    if (Array.isArray(layout)) {
+        for (const [index, payload] of layout.entries())
+            monitors.push(monitorInfoFromPayload(payload, index, display));
+    } else {
+        const gdkMonitors = display.get_monitors();
+        for (let i = 0; i < gdkMonitors.get_n_items(); i++) {
+            const monitor = gdkMonitors.get_item(i);
+            if (monitor)
+                monitors.push(monitorInfoFromGdkMonitor(monitor, i));
+        }
+    }
+
+    log(`monitor layout count=${monitors.length}`);
+    return monitors.map(info => {
+        log(`monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
+            `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
+            `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
+            `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
+        return new OutputWindow(app, info);
+    });
+}
+
 class DisplayConnection {
     constructor(app, opts, outputs) {
         this._app = app;
         this._opts = opts;
-        this._outputs = outputs;
-        this._outputsByConsumerId = new Map(outputs.map(output => [output.consumerOutputId, output]));
+        this._setOutputs(outputs);
+        this._pendingLayout = null;
         this._outputsByBackendId = new Map();
         this._socketClient = null;
         this._connection = null;
@@ -2664,7 +2689,12 @@ class DisplayConnection {
             onMediaState: payload => this.sendMediaState(payload),
             onAudioSamples: samples => this.sendAudioSamples(samples),
         });
-        for (const output of this._outputs)
+    }
+
+    _setOutputs(outputs) {
+        this._outputs = outputs;
+        this._outputsByConsumerId = new Map(outputs.map(output => [output.consumerOutputId, output]));
+        for (const output of outputs)
             output.setBindFailedReporter(payload => this._sendBindFailed(payload));
     }
 
@@ -2712,7 +2742,18 @@ class DisplayConnection {
         if (!message || typeof message !== 'object')
             return;
 
-        if (message.type === 'pointer') {
+        if (message.type === 'outputs' && Array.isArray(message.outputs)) {
+            // Output registrations live for one connection. BYE stops the
+            // producer while the receiver drains any final frame releases.
+            // A pending connect already picks up the latest layout.
+            if (this._connection) {
+                if (!this._pendingLayout)
+                    this._queueFrame(encodeFrame(VIVID_DISPLAY_REQ_BYE));
+                this._pendingLayout = message.outputs;
+            } else {
+                this._setOutputs(createOutputs(this._app, Gdk.Display.get_default(), message.outputs));
+            }
+        } else if (message.type === 'pointer') {
             this._sendPointerEvent(message.event);
         } else if (message.type === 'window-state') {
             this._lastWindowState = message.payload ?? {};
@@ -2827,8 +2868,13 @@ class DisplayConnection {
         this._suppressedSocketDiagnostics = 0;
         this._coalescedPointerMotionCount = 0;
 
-        if (reconnect)
+        if (reconnect && this._pendingLayout) {
+            this._setOutputs(createOutputs(this._app, Gdk.Display.get_default(), this._pendingLayout));
+            this._pendingLayout = null;
+            this._connect();
+        } else if (reconnect) {
             this._scheduleReconnect();
+        }
     }
 
     sendMediaState(payload) {
@@ -2996,7 +3042,7 @@ class DisplayConnection {
     }
 
     _queueFrame(bytes, options = {}) {
-        if (!this._output)
+        if (!this._output || this._pendingLayout)
             return false;
 
         const queueKey = options.queueKey ?? null;
@@ -3293,34 +3339,7 @@ app.connect('activate', application => {
         return;
     }
 
-    const outputs = [];
-
-    if (Array.isArray(opts.outputs) && opts.outputs.length > 0) {
-        log(`Shell monitor layout count=${opts.outputs.length}`);
-        for (let i = 0; i < opts.outputs.length; i++) {
-            const info = monitorInfoFromPayload(opts.outputs[i], i, display);
-            log(`Shell monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
-                `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
-                `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
-                `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
-            outputs.push(new OutputWindow(application, info));
-        }
-    } else {
-        const monitors = display.get_monitors();
-        log(`GDK monitor count=${monitors.get_n_items()}`);
-        for (let i = 0; i < monitors.get_n_items(); i++) {
-            const monitor = monitors.get_item(i);
-            if (monitor) {
-                const info = monitorInfoFromGdkMonitor(monitor, i);
-                log(`GDK monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
-                    `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
-                    `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
-                    `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
-                outputs.push(new OutputWindow(application, info));
-            }
-        }
-    }
-
+    const outputs = createOutputs(application, display, opts.outputs);
     if (outputs.length === 0) {
         log('no monitor layout available');
         application.quit();
