@@ -233,7 +233,6 @@ private:
         quint64 size { 0 };
         QVector<Plane> planes;
         EGLImageKHR eglImage { EGL_NO_IMAGE_KHR };
-        EGLDisplay eglDisplay { EGL_NO_DISPLAY };
         GLuint glTexture { 0 };
         bool importAttempted { false };
         ww_vk_imported_image_t vkImage {};
@@ -269,6 +268,8 @@ private:
         bool hasConfig { false };
         quint64 configGeneration { 0 };
         QVector<Buffer> buffers;
+        EGLDisplay eglDisplay { EGL_NO_DISPLAY };
+        bool eglFenceExport { false };
         bool eglTexturesReady { false };
         QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
     };
@@ -384,7 +385,7 @@ private:
     std::unique_ptr<FinalGpuCleanup> takeFinalGpuCleanup();
     bool ensureEglShadowResources(int width, int height);
     bool isCurrentGenerationIndex(qsizetype index) const;
-    bool importEglImage(Generation& generation, Buffer& buffer, EGLDisplay eglDisplay);
+    bool importEglPool(Generation& generation);
     bool ensureGenerationEglTextures(Generation& generation);
     bool ensureVulkanBufferImported(Generation& generation, Buffer& buffer);
     bool blitEglShadow(Generation& generation, Buffer& buffer);

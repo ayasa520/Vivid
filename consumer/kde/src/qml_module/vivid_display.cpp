@@ -418,8 +418,6 @@ const EglSyncApi& eglSyncApi()
     return api;
 }
 
-bool extensionListHasToken(const char* extensions, const char* token);
-
 /*
  * Inserts a fence behind everything queued on the current GL context and
  * exports it as a sync_file. Used after the EGL shadow blit so the producer's
@@ -429,24 +427,7 @@ bool extensionListHasToken(const char* extensions, const char* token);
  */
 int exportEglDrawFence(EGLDisplay display, const VividFrameInfo& frame)
 {
-    static bool unavailableLogged = false;
-    if (display == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT)
-        return -1;
-
     const EglSyncApi& api = eglSyncApi();
-    const bool supported = api.createSync && api.destroySync && api.dupNativeFenceFd &&
-        extensionListHasToken(eglQueryString(display, EGL_EXTENSIONS),
-                              "EGL_ANDROID_native_fence_sync");
-    if (!supported) {
-        if (!unavailableLogged) {
-            unavailableLogged = true;
-            qCInfo(lcWallpaperKde,
-                   "EGL_ANDROID_native_fence_sync export unavailable; producer releases "
-                   "stay on the next-frame cadence");
-        }
-        return -1;
-    }
-
     /* Without an fd attribute the sync is created at the current point of the
      * command stream; the fd only materializes once that stream is flushed. */
     const EGLint attrs[] = {
@@ -564,12 +545,6 @@ bool extensionListHasToken(const char* extensions, const char* token)
     }
 
     return false;
-}
-
-bool eglDisplayHasExtension(EGLDisplay display, const char* extension)
-{
-    return display != EGL_NO_DISPLAY &&
-        extensionListHasToken(eglQueryString(display, EGL_EXTENSIONS), extension);
 }
 
 constexpr quint32 DrmFormatXrgb8888 = 0x34325258u; // 'XR24'
@@ -2678,15 +2653,7 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
          * protocol plane fd immediately.  The Qt render thread later creates
          * only the GL texture siblings and performs the shadow copy.
          */
-        const EGLDisplay eglDisplay = qtWindowEglDisplay(window());
-        bool imported = eglDisplay != EGL_NO_DISPLAY;
-        for (Buffer& buffer : generation.buffers) {
-            if (!imported || !importEglImage(generation, buffer, eglDisplay)) {
-                imported = false;
-                break;
-            }
-        }
-        if (!imported) {
+        if (!importEglPool(generation)) {
             const QString message = m_lastError.isEmpty()
                 ? QStringLiteral("EGL DMA-BUF pool import failed during BIND_BUFFERS")
                 : m_lastError;
@@ -3113,6 +3080,7 @@ void VividDisplay::queueGenerationResources(Generation& generation, const QStrin
     pending.retired = true;
     pending.resourcesQueued = true;
     pending.buffers = std::move(generation.buffers);
+    pending.eglDisplay = std::exchange(generation.eglDisplay, EGL_NO_DISPLAY);
     pending.externalBlitter = std::move(generation.externalBlitter);
 
     generation.retired = true;
@@ -3254,11 +3222,7 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
 
     for (Buffer& buffer : generation.buffers) {
         if (destroyImage && buffer.eglImage != EGL_NO_IMAGE_KHR) {
-            const EGLDisplay imageDisplay = buffer.eglDisplay != EGL_NO_DISPLAY
-                ? buffer.eglDisplay
-                : eglGetCurrentDisplay();
-            if (imageDisplay != EGL_NO_DISPLAY &&
-                destroyImage(imageDisplay, buffer.eglImage) == EGL_TRUE) {
+            if (destroyImage(generation.eglDisplay, buffer.eglImage) == EGL_TRUE) {
                 eglImages++;
             } else {
                 const EGLint error = eglGetError();
@@ -3267,7 +3231,7 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
                           "display=%p image=%p egl=0x%x",
                           static_cast<unsigned long long>(generation.id),
                           buffer.index,
-                          static_cast<void*>(imageDisplay),
+                          static_cast<void*>(generation.eglDisplay),
                           static_cast<void*>(buffer.eglImage),
                           static_cast<unsigned>(error));
                 eglImageFailures++;
@@ -3281,7 +3245,6 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
                           static_cast<unsigned>(destroyError));
             }
             buffer.eglImage = EGL_NO_IMAGE_KHR;
-            buffer.eglDisplay = EGL_NO_DISPLAY;
         }
         if (buffer.hasVkImage && backendReady && backend) {
             ww_vk_destroy_imported_image(backend, &buffer.vkImage);
@@ -3601,25 +3564,28 @@ bool VividDisplay::isCurrentGenerationIndex(qsizetype index) const
     return true;
 }
 
-bool VividDisplay::importEglImage(Generation& generation,
-                                  Buffer&     buffer,
-                                  EGLDisplay eglDisplay)
+bool VividDisplay::importEglPool(Generation& generation)
 {
-    if (buffer.eglImage != EGL_NO_IMAGE_KHR)
-        return true;
+    generation.eglDisplay = qtWindowEglDisplay(window());
     const auto createImage = resolveEglProc<EglCreateImageKhr>("eglCreateImageKHR");
-    if (eglDisplay == EGL_NO_DISPLAY || !createImage) {
+    if (generation.eglDisplay == EGL_NO_DISPLAY || !createImage) {
         setLastError(QStringLiteral("EGL DMA-BUF image import is unavailable"));
         return false;
     }
 
-    const bool modifierIsImplicit =
-        generation.modifier == DrmFormatModInvalid ||
-        generation.modifier == DrmFormatModLinear;
-    const bool hasModifierImport =
-        eglDisplayHasExtension(eglDisplay, "EGL_EXT_image_dma_buf_import_modifiers");
-    const bool includeModifier = !modifierIsImplicit;
-    if (!hasModifierImport && !modifierIsImplicit) {
+    // The pool belongs to one EGLDisplay. Keep its capabilities with the
+    // images so a replacement pool can use a different display or driver.
+    const char* extensions = eglQueryString(generation.eglDisplay, EGL_EXTENSIONS);
+    const EglSyncApi& api = eglSyncApi();
+    generation.eglFenceExport = api.createSync && api.destroySync && api.dupNativeFenceFd &&
+        extensionListHasToken(extensions, "EGL_ANDROID_native_fence_sync");
+    if (!generation.eglFenceExport)
+        qCInfo(lcWallpaperKde, "EGL draw fence export unavailable; using next-frame releases");
+
+    const bool includeModifier = generation.modifier != DrmFormatModInvalid &&
+        generation.modifier != DrmFormatModLinear;
+    if (includeModifier &&
+        !extensionListHasToken(extensions, "EGL_EXT_image_dma_buf_import_modifiers")) {
         setLastError(QStringLiteral(
                          "modifier=0x%1 requires EGL_EXT_image_dma_buf_import_modifiers")
                          .arg(static_cast<qulonglong>(generation.modifier), 16, 16, QLatin1Char('0')));
@@ -3627,61 +3593,64 @@ bool VividDisplay::importEglImage(Generation& generation,
     }
 
     QVector<EGLint> attrs;
-    attrs.reserve(6 + buffer.planes.size() * 10);
-    attrs << EGL_WIDTH << generation.width
-          << EGL_HEIGHT << generation.height
-          << EGL_LINUX_DRM_FOURCC_EXT << static_cast<EGLint>(generation.fourcc);
+    attrs.reserve(7 + generation.planesPerBuffer * (includeModifier ? 10 : 6));
+    for (Buffer& buffer : generation.buffers) {
+        attrs.clear();
+        attrs << EGL_WIDTH << generation.width
+              << EGL_HEIGHT << generation.height
+              << EGL_LINUX_DRM_FOURCC_EXT << static_cast<EGLint>(generation.fourcc);
 
-    for (int i = 0; i < buffer.planes.size(); i++) {
-        const Plane& plane = buffer.planes[i];
-        const EGLint fdAttr = i == 0 ? EGL_DMA_BUF_PLANE0_FD_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_FD_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_FD_EXT
-                     : EGL_DMA_BUF_PLANE3_FD_EXT;
-        const EGLint offsetAttr = i == 0 ? EGL_DMA_BUF_PLANE0_OFFSET_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_OFFSET_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_OFFSET_EXT
-                     : EGL_DMA_BUF_PLANE3_OFFSET_EXT;
-        const EGLint pitchAttr = i == 0 ? EGL_DMA_BUF_PLANE0_PITCH_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_PITCH_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_PITCH_EXT
-                     : EGL_DMA_BUF_PLANE3_PITCH_EXT;
-        attrs << fdAttr << plane.fd
-              << offsetAttr << static_cast<EGLint>(plane.offset)
-              << pitchAttr << static_cast<EGLint>(plane.stride);
+        for (int i = 0; i < buffer.planes.size(); i++) {
+            const Plane& plane = buffer.planes[i];
+            const EGLint fdAttr = i == 0 ? EGL_DMA_BUF_PLANE0_FD_EXT
+                : i == 1 ? EGL_DMA_BUF_PLANE1_FD_EXT
+                : i == 2 ? EGL_DMA_BUF_PLANE2_FD_EXT
+                         : EGL_DMA_BUF_PLANE3_FD_EXT;
+            const EGLint offsetAttr = i == 0 ? EGL_DMA_BUF_PLANE0_OFFSET_EXT
+                : i == 1 ? EGL_DMA_BUF_PLANE1_OFFSET_EXT
+                : i == 2 ? EGL_DMA_BUF_PLANE2_OFFSET_EXT
+                         : EGL_DMA_BUF_PLANE3_OFFSET_EXT;
+            const EGLint pitchAttr = i == 0 ? EGL_DMA_BUF_PLANE0_PITCH_EXT
+                : i == 1 ? EGL_DMA_BUF_PLANE1_PITCH_EXT
+                : i == 2 ? EGL_DMA_BUF_PLANE2_PITCH_EXT
+                         : EGL_DMA_BUF_PLANE3_PITCH_EXT;
+            attrs << fdAttr << plane.fd
+                  << offsetAttr << static_cast<EGLint>(plane.offset)
+                  << pitchAttr << static_cast<EGLint>(plane.stride);
 
-        // LINEAR has an implicit import path. Other layouts require explicit
-        // modifiers to describe the auxiliary planes.
-        if (includeModifier) {
-            const EGLint modLo = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT
-                         : EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT;
-            const EGLint modHi = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT
-                         : EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT;
-            attrs << modLo << static_cast<EGLint>(generation.modifier & 0xffffffffull)
-                  << modHi << static_cast<EGLint>((generation.modifier >> 32) & 0xffffffffull);
+            // LINEAR has an implicit import path. Other layouts require explicit
+            // modifiers to describe the auxiliary planes.
+            if (includeModifier) {
+                const EGLint modLo = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
+                    : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT
+                    : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT
+                             : EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT;
+                const EGLint modHi = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
+                    : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT
+                    : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT
+                             : EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT;
+                attrs << modLo << static_cast<EGLint>(generation.modifier & 0xffffffffull)
+                      << modHi << static_cast<EGLint>((generation.modifier >> 32) & 0xffffffffull);
+            }
         }
+        attrs << EGL_NONE;
+
+        EGLImageKHR image =
+            createImage(generation.eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
+                        nullptr, attrs.constData());
+        if (image == EGL_NO_IMAGE_KHR) {
+            setLastError(QStringLiteral("eglCreateImageKHR failed with EGL error 0x%1")
+                             .arg(static_cast<uint>(eglGetError()), 0, 16));
+            return false;
+        }
+
+        buffer.eglImage = image;
+
+        /* EGL_EXT_image_dma_buf_import retains the dma-buf independently; the
+         * protocol descriptors are no longer needed after image creation. */
+        for (Plane& plane : buffer.planes)
+            closeFd(plane.fd);
     }
-    attrs << EGL_NONE;
-
-    EGLImageKHR image =
-        createImage(eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs.constData());
-    if (image == EGL_NO_IMAGE_KHR) {
-        setLastError(QStringLiteral("eglCreateImageKHR failed with EGL error 0x%1")
-                         .arg(static_cast<uint>(eglGetError()), 0, 16));
-        return false;
-    }
-
-    buffer.eglImage = image;
-    buffer.eglDisplay = eglDisplay;
-
-    /* EGL_EXT_image_dma_buf_import retains the dma-buf independently; the
-     * protocol descriptors are no longer needed after image creation. */
-    for (Plane& plane : buffer.planes)
-        closeFd(plane.fd);
 
     return true;
 }
@@ -3942,10 +3911,7 @@ void VividDisplay::renderThreadBlitEgl()
         return;
     }
 
-    const EGLDisplay eglDisplay = buffer->eglDisplay != EGL_NO_DISPLAY
-        ? buffer->eglDisplay
-        : qtWindowEglDisplay(window());
-    if (!enqueueEglAcquireWait(eglDisplay,
+    if (!enqueueEglAcquireWait(generation->eglDisplay,
                                pending.acquireSyncFd,
                                pending.frame)) {
         dropFrame(QStringLiteral("egl-acquire-wait-failed"));
@@ -3994,7 +3960,9 @@ void VividDisplay::renderThreadBlitEgl()
      * If no fence can be exported the pending release stays in place and the
      * next FRAME_READY signals it exactly as before.
      */
-    int drawFenceFd = exportEglDrawFence(eglDisplay, pending.frame);
+    int drawFenceFd = generation->eglFenceExport
+        ? exportEglDrawFence(generation->eglDisplay, pending.frame)
+        : -1;
     if (drawFenceFd >= 0) {
         PendingEglRelease attached;
         {
