@@ -1881,10 +1881,9 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override;
-    void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
-                              bool is_loading,
-                              bool can_go_back,
-                              bool can_go_forward) override;
+    void OnLoadEnd(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   int http_status_code) override;
 
     /* ---- CefDisplayHandler ---- */
     bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
@@ -2558,15 +2557,13 @@ VividWebClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
 }
 
 void
-VividWebClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
-                                      bool is_loading,
-                                      bool can_go_back,
-                                      bool can_go_forward)
+VividWebClient::OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int)
 {
-    if (is_loading)
+    // Initialize each document once. History changes inside a running page
+    // also change the browser loading state, but retain the same JS context.
+    if (!frame || !frame->IsMain())
         return;
-    CefRefPtr<CefFrame> frame = browser ? browser->GetMainFrame() : nullptr;
-    const std::string url = frame ? frame->GetURL().ToString() : std::string();
+    const std::string url = frame->GetURL().ToString();
     if (url.empty() || url == "about:blank")
         return;
     CefRefPtr<VividWebClient> self_ref = this;
