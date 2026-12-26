@@ -327,7 +327,7 @@ static void producer_apply_playback_policy(Producer* producer);
 static void producer_apply_config_to_global_renderer(Producer* producer);
 static void producer_apply_config_to_routes(Producer* producer);
 static void producer_apply_config_to_renderers(Producer* producer);
-static void producer_relayout_outputs(Producer* producer, gboolean mark_rebind);
+static void producer_relayout_outputs(Producer* producer);
 static void producer_rebind_all_outputs(Producer* producer);
 static void producer_disconnect_display_clients(Producer* producer,
                                                 Client* exempt);
@@ -3726,7 +3726,7 @@ producer_primary_output(Producer* producer)
 }
 
 static void
-producer_relayout_outputs(Producer* producer, gboolean mark_rebind)
+producer_relayout_outputs(Producer* producer)
 {
     if (!producer)
         return;
@@ -3817,7 +3817,7 @@ producer_relayout_outputs(Producer* producer, gboolean mark_rebind)
                 Output* output = g_ptr_array_index(client->outputs, output_index);
                 route_link_attach(&producer->route_table, output, route);
                 const gboolean output_changed = output_apply_layout(output, route);
-                if (mark_rebind && (route_changed || output_changed)) {
+                if (route_changed || output_changed) {
                     output->needs_renderer_rebind = TRUE;
                     output->next_renderer_retry_time_usec = 0;
                 }
@@ -3877,7 +3877,7 @@ producer_relayout_outputs(Producer* producer, gboolean mark_rebind)
                                                       route->height,
                                                       route->scale);
             const gboolean output_changed = output_apply_layout(output, route);
-            if (mark_rebind && (route_changed || output_changed)) {
+            if (route_changed || output_changed) {
                 output->needs_renderer_rebind = TRUE;
                 output->next_renderer_retry_time_usec = 0;
                 g_message("VividProducer: independent output relayout marked rebind "
@@ -6495,7 +6495,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     }
 
     vivid_producer_config_schedule_save(&client->producer->config);
-    producer_relayout_outputs(client->producer, TRUE);
+    producer_relayout_outputs(client->producer);
     producer_apply_config_to_renderers(client->producer);
     producer_sync_frame_rate_from_config(client->producer, "control");
     producer_apply_playback_policy(client->producer);
@@ -6611,7 +6611,7 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
         vivid_render_layout_transform_from_string(
             vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_TRANSFORM, "normal"));
     g_ptr_array_add(client->outputs, output);
-    producer_relayout_outputs(client->producer, TRUE);
+    producer_relayout_outputs(client->producer);
     producer_apply_config_to_renderers(client->producer);
     producer_apply_playback_policy(client->producer);
 
@@ -6692,7 +6692,7 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
                 g_warning("VividProducer: failed to allocate DMA-BUF output buffer: %s",
                           error ? error->message : "unknown buffer allocation error");
                 g_ptr_array_remove(client->outputs, output);
-                producer_relayout_outputs(client->producer, TRUE);
+                producer_relayout_outputs(client->producer);
                 g_autofree gchar* message =
                     g_strdup_printf("failed to allocate DMA-BUF output buffer: %s",
                                     error ? error->message : "unknown buffer allocation error");
@@ -6763,27 +6763,30 @@ client_find_output(Client* client, guint32 output_id, guint32 consumer_output_id
 }
 
 static gboolean
-output_update_from_json(Output* output, JsonObject* object)
+output_update_string(JsonObject* object, const gchar* key, gchar** field)
 {
-    if (!output || !object)
+    const gchar* value = vivid_json_get_string(object, key, *field);
+    if (g_strcmp0(*field, value) == 0)
         return FALSE;
 
+    g_free(*field);
+    *field = g_strdup(value);
+    return TRUE;
+}
+
+/* Return whether routing or the metadata sent with BIND_BUFFERS changed.
+ * Position, names and presentation transforms do not affect the buffer pool. */
+static gboolean
+output_update_from_json(Output* output, JsonObject* object)
+{
     const guint32 old_consumer_output_id = output->consumer_output_id;
     const guint32 old_monitor_index = output->monitor_index;
-    const gint32 old_display_x = output->display_x;
-    const gint32 old_display_y = output->display_y;
     const guint32 old_logical_width = output->logical_width;
     const guint32 old_logical_height = output->logical_height;
     const guint32 old_target_width = output->target_width;
     const guint32 old_target_height = output->target_height;
     const gdouble old_scale = output->scale;
     const guint32 old_refresh_rate_mhz = output->refresh_rate_mhz;
-    const guint32 old_transform = output->register_transform;
-    g_autofree gchar* old_desktop = g_strdup(output->desktop ? output->desktop : "");
-    g_autofree gchar* old_display_key =
-        g_strdup(output->display_key ? output->display_key : "");
-    g_autofree gchar* old_display_name =
-        g_strdup(output->display_name ? output->display_name : "");
 
     output->monitor_index =
         vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_MONITOR_INDEX, output->monitor_index);
@@ -6831,40 +6834,24 @@ output_update_from_json(Output* output, JsonObject* object)
         vivid_json_get_uint(object,
                             VIVID_JSON_UPDATE_OUTPUT_REFRESH_RATE_MHZ,
                             output->refresh_rate_mhz);
-    if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP)) {
-        g_free(output->desktop);
-        output->desktop =
-            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP, ""));
-    }
+    output_update_string(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP, &output->desktop);
+    output_update_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME, &output->display_name);
+    const gboolean key_changed =
+        output_update_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY, &output->display_key);
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM)) {
         output->register_transform = vivid_render_layout_transform_from_string(
             vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_TRANSFORM, "normal"));
     }
-    if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY)) {
-        g_free(output->display_key);
-        output->display_key =
-            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY, ""));
-    }
-    if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME)) {
-        g_free(output->display_name);
-        output->display_name =
-            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME, ""));
-    }
 
-    return old_consumer_output_id != output->consumer_output_id ||
+    return key_changed ||
+        old_consumer_output_id != output->consumer_output_id ||
         old_monitor_index != output->monitor_index ||
-        old_display_x != output->display_x ||
-        old_display_y != output->display_y ||
         old_logical_width != output->logical_width ||
         old_logical_height != output->logical_height ||
         old_target_width != output->target_width ||
         old_target_height != output->target_height ||
         old_scale != output->scale ||
-        old_refresh_rate_mhz != output->refresh_rate_mhz ||
-        old_transform != output->register_transform ||
-        g_strcmp0(old_desktop, output->desktop) != 0 ||
-        g_strcmp0(old_display_key, output->display_key) != 0 ||
-        g_strcmp0(old_display_name, output->display_name) != 0;
+        old_refresh_rate_mhz != output->refresh_rate_mhz;
 }
 
 static gboolean
@@ -6901,22 +6888,27 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    const gboolean changed = output_update_from_json(output, object);
-    producer_relayout_outputs(client->producer, changed);
-    if (changed) {
+    const guint32 previous_transform = output->register_transform;
+    const gboolean reconfigure = output_update_from_json(output, object);
+    if (reconfigure) {
+        producer_relayout_outputs(client->producer);
         producer_apply_config_to_renderers(client->producer);
         producer_apply_playback_policy(client->producer);
         output->needs_renderer_rebind = TRUE;
         output->next_renderer_retry_time_usec = 0;
+        client_evaluate_window_policy(client);
+    } else if (output->route && output->register_transform != previous_transform &&
+               output_apply_layout(output, output->route)) {
+        producer_resync_set_config_for_output(client->producer, output);
     }
 
-    g_message("VividProducer: updated output=%u consumer-output=%u changed=%s "
+    g_message("VividProducer: updated output=%u consumer-output=%u reconfigure=%s "
               "active=%s route-id=%u needs-rebind=%s monitor=%u "
               "logical=%ux%u target=%ux%u route=%ux%u scale=%.3f refresh=%u "
               "pos=%d,%d desktop=%s display-key=%s display=%s",
               output->output_id,
               output->consumer_output_id,
-              changed ? "true" : "false",
+              reconfigure ? "true" : "false",
               output->active ? "true" : "false",
               output->route ? output->route->route_id : 0,
               output->needs_renderer_rebind ? "true" : "false",
@@ -6936,9 +6928,6 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
               output->display_name && *output->display_name
                   ? output->display_name
                   : "(unnamed)");
-
-    client_evaluate_window_policy(client);
-
     return TRUE;
 }
 
