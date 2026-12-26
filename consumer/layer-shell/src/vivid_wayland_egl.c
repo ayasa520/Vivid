@@ -149,6 +149,25 @@ link_program(void)
     return program;
 }
 
+#ifdef EGL_EXT_device_persistent_id
+static void
+query_device_uuid(PFNEGLQUERYDEVICEBINARYEXTPROC query, EGLDeviceEXT device,
+                  EGLint name, char out[33])
+{
+    uint8_t bytes[16];
+    EGLint size = 0;
+    if (!query(device, name, sizeof(bytes), bytes, &size) || size != sizeof(bytes))
+        return;
+
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        out[i * 2] = hex[bytes[i] >> 4];
+        out[i * 2 + 1] = hex[bytes[i] & 0xf];
+    }
+    out[32] = '\0';
+}
+#endif
+
 static void
 fill_gpu_identity(VividWaylandEgl* egl)
 {
@@ -161,6 +180,18 @@ fill_gpu_identity(VividWaylandEgl* egl)
         EGLAttrib device_attr = 0;
         if (query_display(egl->display, EGL_DEVICE_EXT, &device_attr) && device_attr != 0) {
             EGLDeviceEXT device = (EGLDeviceEXT)device_attr;
+#ifdef EGL_EXT_device_persistent_id
+            /* EGL identifies the importer directly. Without persistent IDs
+             * the producer matches the DRM device numbers instead. */
+            if (has_ext(query_device(device, EGL_EXTENSIONS), "EGL_EXT_device_persistent_id")) {
+                PFNEGLQUERYDEVICEBINARYEXTPROC query =
+                    (PFNEGLQUERYDEVICEBINARYEXTPROC)eglGetProcAddress("eglQueryDeviceBinaryEXT");
+                if (query) {
+                    query_device_uuid(query, device, EGL_DEVICE_UUID_EXT, egl->identity.device_uuid);
+                    query_device_uuid(query, device, EGL_DRIVER_UUID_EXT, egl->identity.driver_uuid);
+                }
+            }
+#endif
 #ifdef EGL_DRM_RENDER_NODE_FILE_EXT
             const char* render = query_device(device, EGL_DRM_RENDER_NODE_FILE_EXT);
             if (render)
@@ -186,7 +217,6 @@ fill_gpu_identity(VividWaylandEgl* egl)
     }
 
     vivid_wayland_gpu_identity_from_render_node(&egl->identity);
-    vivid_wayland_gpu_identity_probe_vulkan_uuid(&egl->identity);
 
     if (!egl->identity.vendor[0]) {
         const char* vendor = (const char*)glGetString(GL_VENDOR);

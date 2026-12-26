@@ -15,7 +15,6 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
 
 find_package(PkgConfig REQUIRED)
-find_package(Vulkan QUIET)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
@@ -151,10 +150,6 @@ target_compile_options(${VIVID_LAYER_SHELL_TARGET} PRIVATE -Wall -Wextra -Wpedan
 target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     VIVID_LAYER_SHELL_VERSION="${PROJECT_VERSION}"
 )
-if(Vulkan_FOUND)
-    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE WW_HAVE_VULKAN)
-    target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE Vulkan::Vulkan)
-endif()
 if(GBM_FOUND)
     target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_WAYLAND_HAVE_GBM=1)
     target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE PkgConfig::GBM)
@@ -171,7 +166,6 @@ target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     PkgConfig::EGL
     PkgConfig::GLESV2
     PkgConfig::JSONC
-    ${CMAKE_DL_LIBS}
     m
 )
 target_link_options(${VIVID_LAYER_SHELL_TARGET} PRIVATE -Wl,--as-needed)

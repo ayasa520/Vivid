@@ -30,7 +30,6 @@ bool vivid_wayland_attach_release_sync_file(const char* render_node,
 bool vivid_wayland_release_syncobj_supported(const char* render_node,
                                              const char* context);
 void vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity);
-void vivid_wayland_gpu_identity_probe_vulkan_uuid(VividWaylandGpuIdentity* identity);
 void vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ...);
 
 #endif
