@@ -147,10 +147,11 @@ void vivid_producer_renderer_set_audio_samples(VividProducerRenderer* renderer,
 guint64 vivid_producer_renderer_generation(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_project_path(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_user_properties_json(VividProducerRenderer* renderer);
-void vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
-                                                guint32 width,
-                                                guint32 height,
-                                                gdouble scale);
+/* Returns TRUE when the current buffer pool needs renegotiation. */
+gboolean vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
+                                                    guint32 width,
+                                                    guint32 height,
+                                                    gdouble scale);
 gboolean vivid_producer_renderer_is_waiting_for_unbind(
     VividProducerRenderer* renderer);
 /*

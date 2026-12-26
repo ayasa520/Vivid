@@ -7,7 +7,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -59,7 +58,7 @@ struct _VividProducerRenderer
     gboolean playback_stopped;
     guint32 target_width;
     guint32 target_height;
-    gdouble target_scale;
+    gfloat target_scale;
 
     gchar* desired_identity_hash;
     gchar* startup_error;
@@ -349,6 +348,16 @@ settings_json(VividProducerRenderer* renderer,
     return g_steal_pointer(&json);
 }
 
+/* Videos and authored scenes render directly in physical pixels. Only web
+ * content needs the desktop scale to derive its logical viewport. Keep the
+ * latest output scale even while playing a video so switching to a page
+ * initializes it at the current density. */
+static gfloat
+renderer_init_scale(const VividProducerRenderer* renderer)
+{
+    return renderer->project_kind == VIVID_PROJECT_WEB ? renderer->target_scale : 1.0f;
+}
+
 static gchar*
 renderer_build_identity_hash(VividProducerRenderer* renderer)
 {
@@ -369,11 +378,9 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
     g_checksum_update(checksum,
                       renderer->resolved_gpu.driver_uuid,
                       sizeof(renderer->resolved_gpu.driver_uuid));
-    /* Width and height belong to the buffer negotiation. Scale is an
-     * INIT setting and still requires a new worker when it changes. */
-    g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_scale,
-                      sizeof(renderer->target_scale));
+    /* Physical dimensions can change during buffer negotiation. */
+    const gfloat scale = renderer_init_scale(renderer);
+    g_checksum_update(checksum, (const guchar*)&scale, sizeof(scale));
     HASH_TEXT(vivid_renderer_descriptor_identity_defaults_json(
         renderer->descriptor));
 #undef HASH_TEXT
@@ -429,7 +436,7 @@ build_init_payload(VividProducerRenderer* renderer, gsize* out_length)
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_INIT_HEIGHT_OFFSET,
                                   renderer->target_height);
     vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_INIT_SCALE_OFFSET,
-                                  (gfloat)renderer->target_scale);
+                                  renderer_init_scale(renderer));
     vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_INIT_FPS_OFFSET,
                                   (gfloat)renderer->fps);
     guint32 playback_flags = renderer->playback_paused
@@ -903,23 +910,24 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
                        identity_input_changed ? "identity-config" : "runtime-config");
 }
 
-void
+gboolean
 vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
                                           guint32 width,
                                           guint32 height,
                                           gdouble scale)
 {
     if (!renderer)
-        return;
-    scale = MAX(scale, 1.0);
+        return FALSE;
+    const gfloat previous_scale = renderer_init_scale(renderer);
+    renderer->target_scale = (gfloat)MAX(scale, 1.0);
     if (renderer->target_width == width && renderer->target_height == height &&
-        fabs(renderer->target_scale - scale) < 0.0001)
-        return;
+        previous_scale == renderer_init_scale(renderer))
+        return FALSE;
     g_clear_pointer(&renderer->startup_error, g_free);
     renderer->target_width = width;
     renderer->target_height = height;
-    renderer->target_scale = scale;
     renderer_reconcile(renderer, "target-extent");
+    return TRUE;
 }
 
 static void

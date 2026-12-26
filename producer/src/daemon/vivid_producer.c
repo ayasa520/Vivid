@@ -2473,17 +2473,11 @@ output_select_route(Output* output, RenderRoute* route)
 static void
 route_apply_layout(RenderRoute* route, const Output* reference)
 {
-    const gboolean resized = route->width != reference->target_width ||
-        route->height != reference->target_height || route->scale != reference->scale;
-    if (resized) {
-        route->width = reference->target_width;
-        route->height = reference->target_height;
-        route->scale = reference->scale;
-        vivid_producer_renderer_set_target_extent(route->renderer,
-                                                  route->width,
-                                                  route->height,
-                                                  route->scale);
-    }
+    route->width = reference->target_width;
+    route->height = reference->target_height;
+    route->scale = reference->scale;
+    const gboolean resized = vivid_producer_renderer_set_target_extent(
+        route->renderer, route->width, route->height, route->scale);
 
     /* A new route or extent changes buffer ownership. Rotation, cropping and
      * placement only affect SET_CONFIG and can reuse the current pool. */
