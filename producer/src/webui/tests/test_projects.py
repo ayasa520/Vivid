@@ -6,6 +6,38 @@ import unittest
 import vivid_webui_server as webui
 
 
+class WallpaperSettingsTest(unittest.TestCase):
+    def test_edit_and_select_preserve_other_projects_and_outputs(self):
+        key = webui.PER_OUTPUT_PROJECTS
+        state = {"global": {key: {
+            "DP-1": {
+                "project-path": "lake",
+                "project-type": "video",
+                "savedProjects": {
+                    "lake": {"user-properties": {"volume": 20}},
+                    "city": {"user-properties": {"speed": 1}},
+                },
+            },
+            "DP-2": {"project-path": "clouds"},
+        }}}
+        original = json.loads(json.dumps(state))
+        edited = webui.wallpaper_properties_patch(state, "DP-1", "city", "scene", {"speed": 2})
+        self.assertEqual(edited[key]["DP-1"]["project-path"], "lake")
+        self.assertEqual(edited[key]["DP-1"]["project-type"], "video")
+        snapshot = {"global": edited}
+        city = webui.stored_project_entry(snapshot, "DP-1", "city")
+        self.assertEqual(city["user-properties"], {"speed": 2})
+        selected = webui.wallpaper_select_patch(snapshot, "DP-1", "city", "scene",
+                                                city["user-properties"])
+        display = selected[key]["DP-1"]
+        self.assertEqual(display["project-path"], "city")
+        self.assertEqual(display["project-type"], "scene")
+        self.assertEqual(display["saved-projects"]["lake"]["user-properties"], {"volume": 20})
+        self.assertEqual(selected[key]["DP-2"], state["global"][key]["DP-2"])
+        self.assertEqual(edited[key]["DP-1"]["project-path"], "lake")
+        self.assertEqual(state, original)
+
+
 class ProjectLibraryTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

@@ -318,96 +318,61 @@ def per_output_target_key(request, state):
     return validate_display_key(state, primary_display_key(state))
 
 
-def clone_json_object(value):
-    return json.loads(json.dumps(value)) if isinstance(value, dict) else {}
-
-
-def property_payload_count(properties):
-    return len(properties) if isinstance(properties, dict) else 0
+def json_object(value):
+    return value if isinstance(value, dict) else {}
 
 
 SAVED_PROJECTS = "saved-projects"
 
 
-def saved_projects_for_display(state, display_key):
-    global_config = global_config_from_state(state)
-    projects = global_config.get(PER_OUTPUT_PROJECTS)
-    if not isinstance(projects, dict):
-        return {}
-    entry = projects.get(display_key)
-    if not isinstance(entry, dict):
-        return {}
+def per_output_projects(state):
+    return json_object(global_config_from_state(state).get(PER_OUTPUT_PROJECTS))
+
+
+def saved_projects(entry):
     saved = entry.get(SAVED_PROJECTS)
-    if saved is None:
-        saved = entry.get("savedProjects")
-    return clone_json_object(saved)
+    return json_object(entry.get("savedProjects") if saved is None else saved)
 
 
 def stored_project_entry(state, display_key, project_path):
-    if not display_key or not project_path:
-        return {}
-    saved = saved_projects_for_display(state, display_key)
-    entry = saved.get(project_path)
-    return clone_json_object(entry) if isinstance(entry, dict) else {}
-
-
-def per_output_projects_patch(state, display_key, update):
-    if not display_key:
-        raise ValueError("Display connector key is required for wallpaper selection")
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
-    entry.update(update)
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
+    entry = json_object(per_output_projects(state).get(display_key))
+    return json_object(saved_projects(entry).get(project_path))
 
 
 def per_output_projects_remove_patch(state, display_key):
     if not display_key:
         raise ValueError("Display connector key is required for wallpaper removal")
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
+    projects = per_output_projects(state).copy()
     projects.pop(display_key, None)
     return {PER_OUTPUT_PROJECTS: projects}
 
 
+def wallpaper_properties_patch(state, display_key, project_path, project_type, properties):
+    # The snapshot belongs to this request. Copy only the dictionaries we edit
+    # and let the control encoder read the remaining outputs and projects in place.
+    projects = per_output_projects(state).copy()
+    entry = json_object(projects.get(display_key)).copy()
+    saved = saved_projects(entry).copy()
+    project = json_object(saved.get(project_path)).copy()
+    if project_type:
+        project["project-type"] = project_type
+    project["user-properties"] = json_object(properties)
+    saved[project_path] = project
+    entry[SAVED_PROJECTS] = saved
+    entry.pop("savedProjects", None)
+    entry.pop("user-properties", None)
+    entry.pop("userProperties", None)
+    projects[display_key] = entry
+    return {PER_OUTPUT_PROJECTS: projects}
+
+
 def wallpaper_select_patch(state, display_key, project_path, project_type, properties):
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
+    patch = wallpaper_properties_patch(state, display_key, project_path, project_type, properties)
+    entry = patch[PER_OUTPUT_PROJECTS][display_key]
     entry["project-path"] = project_path
     if project_type:
         entry["project-type"] = project_type
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    saved = clone_json_object(entry.get(SAVED_PROJECTS))
-    project_entry = clone_json_object(saved.get(project_path))
-    if project_type:
-        project_entry["project-type"] = project_type
-    project_entry["user-properties"] = clone_json_object(properties)
-    saved[project_path] = project_entry
-    entry[SAVED_PROJECTS] = saved
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
-
-
-def wallpaper_properties_patch(state, display_key, project_path, project_type, properties):
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
-    saved = clone_json_object(entry.get(SAVED_PROJECTS))
-    project_entry = clone_json_object(saved.get(project_path))
-    if project_type:
-        project_entry["project-type"] = project_type
-    project_entry["user-properties"] = clone_json_object(properties)
-    saved[project_path] = project_entry
-    entry[SAVED_PROJECTS] = saved
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
+    return patch
 
 
 def is_local_video(path):
@@ -961,10 +926,6 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                     properties = stored.get("user-properties")
                     if properties is None:
                         properties = stored.get("userProperties")
-                    if properties is None:
-                        properties = {}
-                    if not isinstance(properties, dict):
-                        properties = {}
                     if not project_type:
                         project_type = (
                             stored.get("project-type")
@@ -973,14 +934,13 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                             or ""
                         )
                     properties_source = "saved-projects"
-                elif not isinstance(properties, dict):
-                    properties = {}
+                properties = json_object(properties)
 
                 print(
                     "VividWebUI: wallpaper select "
                     f"display={target_key} project={project_path} "
                     f"properties-source={properties_source} "
-                    f"count={property_payload_count(properties)}",
+                    f"count={len(properties)}",
                     flush=True,
                 )
                 control = producer_control(
@@ -1021,11 +981,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             try:
                 request = self._read_json_body()
                 project_path = request.get("projectPath") or request.get("path") or ""
-                properties = request.get("properties")
-                if properties is None:
-                    properties = {}
-                elif not isinstance(properties, dict):
-                    properties = {}
+                properties = json_object(request.get("properties"))
                 _control, state = self._producer_state()
                 target_key = per_output_target_key(request, state)
                 if not target_key:
@@ -1037,7 +993,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 print(
                     "VividWebUI: wallpaper properties "
                     f"display={target_key} project={project_path} "
-                    f"count={property_payload_count(properties)}",
+                    f"count={len(properties)}",
                     flush=True,
                 )
                 control = producer_control(
