@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "vivid_renderer_manager.h"
+#include "../graphics/vivid_gpu_devices.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -185,10 +186,31 @@ vivid_renderer_manager_free(VividRendererManager* manager)
     g_free(manager);
 }
 
+static gchar**
+worker_environment(guint32 gpu_vendor_id)
+{
+    gchar** env = g_get_environ();
+    if (g_environ_getenv(env, "VK_DRIVER_FILES") ||
+        g_environ_getenv(env, "VK_ADD_DRIVER_FILES") ||
+        g_environ_getenv(env, "VK_ICD_FILENAMES") ||
+        g_environ_getenv(env, "VK_LOADER_DRIVERS_SELECT"))
+        return env;
+
+    /* Enumerating the NVIDIA ICD holds the discrete GPU open for the lifetime
+     * of the Vulkan instance, even when every frame runs on the integrated GPU.
+     * Filter only known unused manifests in this worker. The daemon still
+     * discovers every GPU, and a loader that ignores the filter will use the
+     * same render-node and UUID checks as before. */
+    const gchar* exclude = gpu_vendor_id == VIVID_GPU_VENDOR_ID_NVIDIA
+        ? "lvp_icd*" : "lvp_icd*,nvidia_icd*";
+    return g_environ_setenv(env, "VK_LOADER_DRIVERS_DISABLE", exclude, FALSE);
+}
+
 VividRendererProcess*
 vivid_renderer_manager_spawn(
     VividRendererManager* manager,
     const VividRendererDescriptor* descriptor,
+    guint32 gpu_vendor_id,
     const gchar* route_id,
     const gchar* identity_hash,
     GError** error)
@@ -239,7 +261,7 @@ vivid_renderer_manager_spawn(
         instance_argument,
         NULL,
     };
-    g_auto(GStrv) child_environment = g_get_environ();
+    g_auto(GStrv) child_environment = worker_environment(gpu_vendor_id);
     const gchar* preload = vivid_renderer_descriptor_preload(descriptor);
     if (preload) {
         const gchar* inherited =

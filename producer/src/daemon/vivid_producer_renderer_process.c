@@ -631,6 +631,7 @@ renderer_spawn(VividProducerRenderer* renderer)
     VividRendererProcess* process = vivid_renderer_manager_spawn(
         renderer->manager,
         renderer->descriptor,
+        renderer->resolved_gpu.vendor_id,
         renderer->route_id,
         renderer->desired_identity_hash,
         &error);

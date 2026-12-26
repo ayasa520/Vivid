@@ -32,6 +32,7 @@ void vivid_renderer_manager_free(VividRendererManager* manager);
 VividRendererProcess* vivid_renderer_manager_spawn(
     VividRendererManager* manager,
     const VividRendererDescriptor* descriptor,
+    guint32 gpu_vendor_id,
     const gchar* route_id,
     const gchar* identity_hash,
     GError** error);
