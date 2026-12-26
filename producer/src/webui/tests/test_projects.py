@@ -39,6 +39,35 @@ class WallpaperSettingsTest(unittest.TestCase):
         self.assertEqual(state, original)
 
 
+class StandaloneLibraryTest(unittest.TestCase):
+    def make_scene(self, path):
+        path.mkdir(parents=True)
+        (path / "project.json").write_text(json.dumps({
+            "title": "Sample", "type": "scene", "file": "scene.json",
+        }))
+        (path / "scene.pkg").write_bytes(b"sample")
+        return path
+
+    def test_workshop_library_without_installed_assets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder).resolve()
+            workshop = root / "steamapps" / "workshop" / "content" / "431960"
+            project = self.make_scene(workshop / "42")
+            self.assertFalse(webui.has_wallpaper_engine_install(root))
+            self.assertEqual(webui.wallpaper_engine_project_roots(root), [str(workshop)])
+            for selection in (root, workshop, project):
+                self.assertEqual([p["path"] for p in webui.list_projects(selection)], [str(project)])
+
+    def test_direct_project_hides_its_embedded_video(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.make_scene(pathlib.Path(folder).resolve() / "standalone")
+            (project / "movie.mp4").write_bytes(b"sample")
+            for selection in (project, project.parent):
+                projects = webui.list_projects(selection)
+                self.assertEqual([(p["path"], p["type"]) for p in projects],
+                                 [(str(project), "scene")])
+
+
 class ProjectPreviewTest(unittest.TestCase):
     def test_gif_poster_keeps_the_first_frame_and_its_extensions(self):
         # Two frames sharing a black and white palette and a loop extension.

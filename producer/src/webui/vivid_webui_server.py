@@ -398,8 +398,10 @@ def wallpaper_engine_project_roots(library_path):
         return []
 
     root = pathlib.Path(normalized)
-    if not has_wallpaper_engine_install(normalized):
-        return [normalized] if root.is_dir() or is_local_video(root) else []
+    if is_local_video(root) or (root / "project.json").is_file():
+        return [normalized]
+    if not root.is_dir():
+        return []
 
     candidates = [
         root / "steamapps" / "workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
@@ -420,6 +422,10 @@ def wallpaper_engine_project_roots(library_path):
         if key not in seen and resolved.is_dir():
             roots.append(key)
             seen.add(key)
+    # Workshop content can live in a separate Steam library from the renderer.
+    # Preserve direct directories when no Steam project layout is present.
+    if not roots and not has_wallpaper_engine_install(normalized):
+        return [normalized]
     return roots
 
 
@@ -676,7 +682,10 @@ def list_projects(library_path):
     for root in roots:
         root = pathlib.Path(root)
         try:
-            children = list(root.iterdir()) if root.is_dir() else [root]
+            if root.is_dir() and not (root / "project.json").is_file():
+                children = list(root.iterdir())
+            else:
+                children = [root]
         except OSError:
             continue
         for child in children:
