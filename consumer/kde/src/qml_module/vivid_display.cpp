@@ -70,6 +70,17 @@ namespace Proto = vivid::protocol;
 
 Q_LOGGING_CATEGORY(lcWallpaperKde, "wallpaper.display.kde")
 
+QString VividFrameInfo::description(const QString& reason) const
+{
+    const QString details = QStringLiteral("output=%1 generation=%2 buffer=%3 sequence=%4 target_us=%5")
+                                .arg(outputId)
+                                .arg(generation)
+                                .arg(bufferIndex)
+                                .arg(sequence)
+                                .arg(targetTimeUsec);
+    return reason.isEmpty() ? details : details + QLatin1Char(' ') + reason;
+}
+
 namespace
 {
 constexpr quint64 DrmFormatModInvalid = (1ull << 56) - 1ull;
@@ -218,35 +229,37 @@ void closeRecvStateFds(VividDisplayRecvState* state)
     }
 }
 
-bool finishRelease(int drmFd, int syncobjFd, int syncFileFd, const QString& context)
+bool finishRelease(int drmFd, int syncobjFd, int syncFileFd,
+                   const VividFrameInfo& frame, const QString& reason = {})
 {
     const int rc = vivid_drm_sync_release(drmFd, syncobjFd, syncFileFd);
     if (rc < 0)
         qCWarning(lcWallpaperKde, "frame release failed context=%s: %s",
-                  qPrintable(context), strerror(-rc));
+                  qPrintable(frame.description(reason)), strerror(-rc));
     return rc == 0;
 }
 
-bool signalReleaseSyncobj(int drmFd, int syncobjFd, const QString& context)
+bool signalReleaseSyncobj(int drmFd, int syncobjFd, const VividFrameInfo& frame,
+                          const QString& reason)
 {
-    return finishRelease(drmFd, syncobjFd, -1, context);
+    return finishRelease(drmFd, syncobjFd, -1, frame, reason);
 }
 
 struct VulkanReleaseSignalContext {
     int drmFd;
-    QString context;
+    const VividFrameInfo& frame;
 };
-
-int signalReleaseSyncobjFromVulkanBlit(int releaseSyncobjFd, void* userData)
-{
-    const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    return signalReleaseSyncobj(context->drmFd, releaseSyncobjFd, context->context) ? 0 : -EIO;
-}
 
 int attachReleaseSyncFileFromVulkanBlit(int releaseSyncobjFd, int syncFileFd, void* userData)
 {
     const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    return finishRelease(context->drmFd, releaseSyncobjFd, syncFileFd, context->context) ? 0 : -EIO;
+    return finishRelease(context->drmFd, releaseSyncobjFd, syncFileFd, context->frame,
+                         QStringLiteral("qt-render-thread-shadow-copy-complete")) ? 0 : -EIO;
+}
+
+int signalReleaseSyncobjFromVulkanBlit(int releaseSyncobjFd, void* userData)
+{
+    return attachReleaseSyncFileFromVulkanBlit(releaseSyncobjFd, -1, userData);
 }
 
 const ww_vk_blit_release_ops_t kVulkanBlitReleaseOps {
@@ -413,7 +426,7 @@ bool extensionListHasToken(const char* extensions, const char* token);
  * EGL_ANDROID_native_fence_sync export is unavailable; callers then keep the
  * host-signaled release cadence.
  */
-int exportEglDrawFence(EGLDisplay display, const QString& context)
+int exportEglDrawFence(EGLDisplay display, const VividFrameInfo& frame)
 {
     static bool unavailableLogged = false;
     if (display == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT)
@@ -445,7 +458,7 @@ int exportEglDrawFence(EGLDisplay display, const QString& context)
         qCWarning(lcWallpaperKde,
                   "eglCreateSyncKHR(draw fence) failed egl=0x%x context=%s",
                   static_cast<unsigned>(eglGetError()),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return -1;
     }
     if (auto* gl = QOpenGLContext::currentContext())
@@ -457,20 +470,20 @@ int exportEglDrawFence(EGLDisplay display, const QString& context)
         qCWarning(lcWallpaperKde,
                   "eglDupNativeFenceFDANDROID(draw fence) failed egl=0x%x context=%s",
                   static_cast<unsigned>(dupError),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return -1;
     }
     return fd;
 }
 
-bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& context)
+bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const VividFrameInfo& frame)
 {
     if (syncFd < 0 || display == EGL_NO_DISPLAY) {
         qCWarning(lcWallpaperKde,
                   "invalid EGL acquire fence display=%p fd=%d context=%s",
                   static_cast<void*>(display),
                   syncFd,
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -489,7 +502,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
                   "display=%p current-display=%p context=%s",
                   static_cast<void*>(display),
                   static_cast<void*>(eglGetCurrentDisplay()),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -497,7 +510,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
     if (!api.createSync || !api.waitSync || !api.destroySync) {
         qCWarning(lcWallpaperKde,
                   "EGL native-fence server-wait functions are unavailable context=%s",
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -513,7 +526,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
         qCWarning(lcWallpaperKde,
                   "eglCreateSyncKHR(acquire) failed egl=0x%x context=%s",
                   static_cast<unsigned>(error),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -527,7 +540,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
         qCWarning(lcWallpaperKde,
                   "eglWaitSyncKHR(acquire) failed egl=0x%x context=%s",
                   static_cast<unsigned>(waitError),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
     return true;
@@ -2912,31 +2925,24 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
         return;
     }
 
-    uint32_t outputIdRaw = 0;
-    uint64_t generationRaw = 0;
-    uint32_t bufferIndexRaw = 0;
-    uint64_t sequenceRaw = 0;
-    uint64_t targetTimeUsecRaw = 0;
-    uint32_t flagsRaw = 0;
+    VividFrameInfo frame;
+    uint32_t flags;
     if (vivid_display_frame_ready_body_read(reinterpret_cast<const uint8_t*>(body.constData()),
                                              static_cast<size_t>(body.size()),
-                                             &outputIdRaw,
-                                             &generationRaw,
-                                             &bufferIndexRaw,
-                                             &sequenceRaw,
-                                             &targetTimeUsecRaw,
-                                             &flagsRaw) < 0) {
+                                             &frame.outputId,
+                                             &frame.generation,
+                                             &frame.bufferIndex,
+                                             &frame.sequence,
+                                             &frame.targetTimeUsec,
+                                             &flags) < 0) {
         closeFrameFds();
         setLastError(QStringLiteral("invalid FRAME_READY body layout"));
         return;
     }
 
-    const quint32 outputId = outputIdRaw;
-    const quint64 generation = generationRaw;
-    const quint32 bufferIndex = bufferIndexRaw;
-    const quint64 sequence = sequenceRaw;
-    const quint64 targetTimeUsec = targetTimeUsecRaw;
-
+    const auto outputId = frame.outputId;
+    const auto generation = frame.generation;
+    const auto bufferIndex = frame.bufferIndex;
     if (m_outputId != 0 && outputId != m_outputId) {
         qCWarning(lcWallpaperKde, "FRAME_READY for unknown output=%u current=%u", outputId, m_outputId);
         closeFrameFds();
@@ -2949,8 +2955,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                 "dropping FRAME_READY for released generation=%llu buffer=%u",
                 static_cast<unsigned long long>(generation),
                 bufferIndex);
-        signalReleaseSyncobj(generationState->drmFd,
-                             releaseFd,
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                              QStringLiteral("released-generation"));
         closeFrameFds();
         return;
@@ -2962,7 +2967,8 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
         if (generationState)
-            signalReleaseSyncobj(generationState->drmFd, releaseFd, QStringLiteral("unknown-buffer"));
+            signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
+                                 QStringLiteral("unknown-buffer"));
         closeFrameFds();
         return;
     }
@@ -2972,18 +2978,12 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   outputId,
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
-        signalReleaseSyncobj(generationState->drmFd, releaseFd, QStringLiteral("pending-config"));
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
+                             QStringLiteral("pending-config"));
         closeFrameFds();
         return;
     }
 
-    const QString syncContext =
-        QStringLiteral("output=%1 generation=%2 buffer=%3 sequence=%4 target_us=%5")
-            .arg(outputId)
-            .arg(generation)
-            .arg(bufferIndex)
-            .arg(sequence)
-            .arg(targetTimeUsec);
     if (m_activeBackend == BackendVulkan) {
         /* Match Waywallen's KDE Vulkan hand-off: the socket/GUI thread only
          * replaces the pending frame. It must never submit Vulkan work or wait
@@ -2993,8 +2993,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
          * as an fd; the blitter imports it into a ring semaphore there. */
         signalPendingVulkanFrame(QStringLiteral("superseded"));
         if (!m_vkBackendReady) {
-            signalReleaseSyncobj(generationState->drmFd,
-                                 releaseFd,
+            signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                                  QStringLiteral("vulkan-backend-not-ready"));
             closeFrameFds();
             return;
@@ -3004,12 +3003,10 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             m_currentGeneration = generation;
             m_currentBuffer = bufferIndex;
             m_pendingVulkanFrame.valid = true;
-            m_pendingVulkanFrame.generation = generation;
-            m_pendingVulkanFrame.bufferIndex = bufferIndex;
+            m_pendingVulkanFrame.frame = frame;
             m_pendingVulkanFrame.acquireSyncFd = acquireFd;
             m_pendingVulkanFrame.releaseSyncobjFd = releaseFd;
             m_pendingVulkanFrame.drmFd = generationState->drmFd;
-            m_pendingVulkanFrame.releaseContext = syncContext;
         }
         acquireFd = -1;
         releaseFd = -1;
@@ -3033,25 +3030,19 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             superseded = std::move(m_pendingEglFrame);
 
             m_pendingEglFrame.valid = true;
-            m_pendingEglFrame.generation = generation;
-            m_pendingEglFrame.bufferIndex = bufferIndex;
-            m_pendingEglFrame.sequence = sequence;
+            m_pendingEglFrame.frame = frame;
             m_pendingEglFrame.acquireSyncFd = acquireFd;
-            m_pendingEglFrame.acquireContext = syncContext;
 
-            m_pendingEglRelease.generation = generation;
-            m_pendingEglRelease.sequence = sequence;
+            m_pendingEglRelease.frame = frame;
             m_pendingEglRelease.syncobjFd = releaseFd;
             m_pendingEglRelease.drmFd = generationState->drmFd;
-            m_pendingEglRelease.context = syncContext;
         }
         acquireFd = -1;
         releaseFd = -1;
         closeFd(superseded.acquireSyncFd);
 
     } else {
-        signalReleaseSyncobj(generationState->drmFd,
-                             releaseFd,
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                              QStringLiteral("backend-not-ready"));
         closeFrameFds();
         return;
@@ -3259,7 +3250,7 @@ void VividDisplay::closeGenerationFds(Generation& generation)
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
         pendingMatches = m_pendingVulkanFrame.valid &&
-            m_pendingVulkanFrame.generation == generation.id;
+            m_pendingVulkanFrame.frame.generation == generation.id;
     }
     if (pendingMatches)
         signalPendingVulkanFrame(QStringLiteral("generation-close"));
@@ -3277,7 +3268,7 @@ void VividDisplay::discardPendingEglFrame(quint64 generation)
     {
         QMutexLocker lock(&m_pendingEglMutex);
         if (!m_pendingEglFrame.valid ||
-            (generation != 0 && m_pendingEglFrame.generation != generation)) {
+            (generation != 0 && m_pendingEglFrame.frame.generation != generation)) {
             return;
         }
         pending = std::move(m_pendingEglFrame);
@@ -3294,8 +3285,8 @@ void VividDisplay::signalPendingEglRelease(const QString& reason,
     {
         QMutexLocker lock(&m_pendingEglMutex);
         if (m_pendingEglRelease.syncobjFd < 0 ||
-            (generation != 0 && m_pendingEglRelease.generation != generation) ||
-            (sequence != 0 && m_pendingEglRelease.sequence != sequence)) {
+            (generation != 0 && m_pendingEglRelease.frame.generation != generation) ||
+            (sequence != 0 && m_pendingEglRelease.frame.sequence != sequence)) {
             return;
         }
         pending = std::move(m_pendingEglRelease);
@@ -3304,10 +3295,7 @@ void VividDisplay::signalPendingEglRelease(const QString& reason,
     if (pending.syncobjFd < 0)
         return;
 
-    const QString context = pending.context.isEmpty()
-        ? reason
-        : QStringLiteral("%1 %2").arg(pending.context, reason);
-    signalReleaseSyncobj(pending.drmFd, pending.syncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.syncobjFd, pending.frame, reason);
     closeFd(pending.syncobjFd);
 }
 
@@ -3324,10 +3312,7 @@ void VividDisplay::signalPendingVulkanFrame(const QString& reason)
     if (pending.releaseSyncobjFd < 0)
         return;
 
-    const QString context = pending.releaseContext.isEmpty()
-        ? reason
-        : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-    signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, pending.frame, reason);
     closeFd(pending.releaseSyncobjFd);
 }
 
@@ -4038,7 +4023,7 @@ void VividDisplay::renderThreadBlitEgl()
 
     const auto dropFrame = [&](const QString& reason) {
         closeFd(pending.acquireSyncFd);
-        signalPendingEglRelease(reason, pending.generation, pending.sequence);
+        signalPendingEglRelease(reason, pending.frame.generation, pending.frame.sequence);
     };
 
     if (m_activeBackend != BackendEgl) {
@@ -4046,8 +4031,8 @@ void VividDisplay::renderThreadBlitEgl()
         return;
     }
 
-    Generation* generation = findGeneration(pending.generation);
-    Buffer* buffer = findBuffer(generation, pending.bufferIndex);
+    Generation* generation = findGeneration(pending.frame.generation);
+    Buffer* buffer = findBuffer(generation, pending.frame.bufferIndex);
     if (!generation || !buffer || generation->retired ||
         generation->resourcesQueued ||
         generation->presentationPath != QStringLiteral("shadow-copy")) {
@@ -4056,8 +4041,8 @@ void VividDisplay::renderThreadBlitEgl()
     }
 
     if (m_eglShadowHasContent &&
-        m_eglShadowGeneration == pending.generation &&
-        m_eglShadowSequence == pending.sequence) {
+        m_eglShadowGeneration == pending.frame.generation &&
+        m_eglShadowSequence == pending.frame.sequence) {
         dropFrame(QStringLiteral("duplicate-frame"));
         return;
     }
@@ -4067,7 +4052,7 @@ void VividDisplay::renderThreadBlitEgl()
         : qtWindowEglDisplay(window());
     if (!enqueueEglAcquireWait(eglDisplay,
                                pending.acquireSyncFd,
-                               pending.acquireContext)) {
+                               pending.frame)) {
         dropFrame(QStringLiteral("egl-acquire-wait-failed"));
         return;
     }
@@ -4080,8 +4065,8 @@ void VividDisplay::renderThreadBlitEgl()
             ? QStringLiteral("EGL DMA-BUF texture import or shadow-copy failed")
             : m_lastError;
         signalPendingEglRelease(QStringLiteral("egl-shadow-copy-failed"),
-                                pending.generation,
-                                pending.sequence);
+                                pending.frame.generation,
+                                pending.frame.sequence);
         QMetaObject::invokeMethod(
             this,
             [this, failedGeneration, failure]() {
@@ -4097,12 +4082,12 @@ void VividDisplay::renderThreadBlitEgl()
         return;
     }
 
-    m_eglShadowGeneration = pending.generation;
-    m_eglShadowSequence = pending.sequence;
+    m_eglShadowGeneration = pending.frame.generation;
+    m_eglShadowSequence = pending.frame.sequence;
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
-        m_currentGeneration = pending.generation;
-        m_currentBuffer = pending.bufferIndex;
+        m_currentGeneration = pending.frame.generation;
+        m_currentBuffer = pending.frame.bufferIndex;
     }
 
     /*
@@ -4114,18 +4099,18 @@ void VividDisplay::renderThreadBlitEgl()
      * If no fence can be exported the pending release stays in place and the
      * next FRAME_READY signals it exactly as before.
      */
-    int drawFenceFd = exportEglDrawFence(eglDisplay, pending.acquireContext);
+    int drawFenceFd = exportEglDrawFence(eglDisplay, pending.frame);
     if (drawFenceFd >= 0) {
         PendingEglRelease attached;
         {
             QMutexLocker lock(&m_pendingEglMutex);
             if (m_pendingEglRelease.syncobjFd >= 0 &&
-                m_pendingEglRelease.generation == pending.generation &&
-                m_pendingEglRelease.sequence == pending.sequence &&
+                m_pendingEglRelease.frame.generation == pending.frame.generation &&
+                m_pendingEglRelease.frame.sequence == pending.frame.sequence &&
                 finishRelease(m_pendingEglRelease.drmFd,
                               m_pendingEglRelease.syncobjFd,
                               drawFenceFd,
-                              m_pendingEglRelease.context)) {
+                              m_pendingEglRelease.frame)) {
                 attached = std::move(m_pendingEglRelease);
                 m_pendingEglRelease = PendingEglRelease {};
             }
@@ -4153,17 +4138,14 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
         closeFd(pending.acquireSyncFd);
         if (pending.releaseSyncobjFd < 0)
             return;
-        const QString context = pending.releaseContext.isEmpty()
-            ? reason
-            : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-        signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, context);
+        signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, pending.frame, reason);
         closeFd(pending.releaseSyncobjFd);
     };
 
-    if (pending.generation != generation.id || pending.bufferIndex != buffer.index) {
+    if (pending.frame.generation != generation.id || pending.frame.bufferIndex != buffer.index) {
         setLastError(QStringLiteral("Vulkan pending frame changed generation=%1 buffer=%2 expected generation=%3 buffer=%4")
-                         .arg(pending.generation)
-                         .arg(pending.bufferIndex)
+                         .arg(pending.frame.generation)
+                         .arg(pending.frame.bufferIndex)
                          .arg(generation.id)
                          .arg(buffer.index));
         releaseWithoutCopy(QStringLiteral("pending-frame-mismatch"));
@@ -4224,13 +4206,7 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
      * completion fence. Qt samples only the local shadow image, ordered after
      * the copy by queue submission order and the blitter's final barrier.
      */
-    VulkanReleaseSignalContext signalContext {
-        pending.drmFd,
-        pending.releaseContext.isEmpty()
-            ? QStringLiteral("qt-render-thread-shadow-copy-complete")
-            : QStringLiteral("%1 qt-render-thread-shadow-copy-complete")
-                  .arg(pending.releaseContext),
-    };
+    VulkanReleaseSignalContext signalContext { pending.drmFd, pending.frame };
     const int blitRc = ww_vk_blitter_blit(&m_vkBlitter,
                                           buffer.vkImage.image,
                                           static_cast<uint32_t>(generation.width),
@@ -4272,8 +4248,8 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         pendingVulkanFrame = m_pendingVulkanFrame;
         m_pendingVulkanFrame = PendingVulkanFrame {};
         if (pendingVulkanFrame.valid) {
-            m_currentGeneration = pendingVulkanFrame.generation;
-            m_currentBuffer = pendingVulkanFrame.bufferIndex;
+            m_currentGeneration = pendingVulkanFrame.frame.generation;
+            m_currentBuffer = pendingVulkanFrame.frame.bufferIndex;
         }
         currentGeneration = m_currentGeneration;
         currentBuffer = m_currentBuffer;
@@ -4299,6 +4275,7 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         if (pendingVulkanFrame.releaseSyncobjFd >= 0) {
             signalReleaseSyncobj(pendingVulkanFrame.drmFd,
                                  pendingVulkanFrame.releaseSyncobjFd,
+                                 pendingVulkanFrame.frame,
                                  reason);
             closeFd(pendingVulkanFrame.releaseSyncobjFd);
         }

@@ -44,6 +44,18 @@ extern "C" {
 
 #include "vivid_protocol_cpp.hpp"
 
+// Numeric frame metadata crosses the GUI/render thread handoff. Format
+// diagnostics only if a fence operation actually fails.
+struct VividFrameInfo {
+    uint64_t generation {};
+    uint64_t sequence {};
+    uint64_t targetTimeUsec {};
+    uint32_t outputId {};
+    uint32_t bufferIndex {};
+
+    QString description(const QString& reason = {}) const;
+};
+
 class VividDisplay : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
@@ -296,8 +308,7 @@ private:
 
     struct PendingVulkanFrame {
         bool valid { false };
-        quint64 generation { 0 };
-        quint32 bufferIndex { 0 };
+        VividFrameInfo frame;
         /* Producer acquire sync_file, carried to the render thread unimported.
          * The blitter imports it into one of its ring semaphores right before
          * the copy is submitted, so a semaphore is never re-imported while a
@@ -305,24 +316,18 @@ private:
         int acquireSyncFd { -1 };
         int releaseSyncobjFd { -1 };
         int drmFd { -1 };
-        QString releaseContext;
     };
 
     struct PendingEglFrame {
         bool valid { false };
-        quint64 generation { 0 };
-        quint32 bufferIndex { 0 };
-        quint64 sequence { 0 };
+        VividFrameInfo frame;
         int acquireSyncFd { -1 };
-        QString acquireContext;
     };
 
     struct PendingEglRelease {
-        quint64 generation { 0 };
-        quint64 sequence { 0 };
+        VividFrameInfo frame;
         int syncobjFd { -1 };
         int drmFd { -1 };
-        QString context;
     };
 
     QString effectiveSocketPath() const;
