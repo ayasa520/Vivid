@@ -21,6 +21,7 @@ pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_CURSOR REQUIRED IMPORTED_TARGET wayland-cursor)
 pkg_check_modules(WAYLAND_EGL REQUIRED IMPORTED_TARGET wayland-egl)
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
@@ -142,6 +143,7 @@ add_executable(${VIVID_LAYER_SHELL_TARGET}
 
 target_include_directories(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     "${WAYLAND_GEN_DIR}"
     "${VIVID_PROTOCOL_DIR}"
 )
@@ -164,6 +166,7 @@ target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     PkgConfig::WAYLAND_CURSOR
     PkgConfig::WAYLAND_EGL
     PkgConfig::EGL
+    PkgConfig::DRM
     PkgConfig::GLESV2
     PkgConfig::JSONC
     m

@@ -359,7 +359,7 @@ jobs:
         run: >-
           dnf install -y
           git gcc cmake ninja-build meson pkgconf-pkg-config
-          wayland-devel libglvnd-devel mesa-libEGL-devel mesa-libgbm-devel
+          wayland-devel libglvnd-devel mesa-libEGL-devel mesa-libgbm-devel libdrm-devel
           vulkan-headers vulkan-loader-devel python3.11 curl tar xz
       - uses: actions/checkout@v4
       - name: Build layer-shell consumer

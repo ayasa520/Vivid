@@ -2,6 +2,7 @@
 
 #include "vivid_wayland_app.h"
 
+#include "vivid_drm_sync.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
 
@@ -481,6 +482,7 @@ close_generation_fds(VividWaylandGeneration* generation)
 {
     if (!generation)
         return;
+    vivid_wayland_close_fd(&generation->drm_fd);
     /*
      * Scan every slot rather than only generation->n_buffers. The buffer being
      * decoded can already own one or more stolen SCM_RIGHTS descriptors before
@@ -564,8 +566,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         return;
     }
 
-    VividWaylandGeneration generation;
-    memset(&generation, 0, sizeof(generation));
+    VividWaylandGeneration generation = { .drm_fd = -1 };
     generation.output_id = output_id;
     generation.id = json_u64(object, VIVID_JSON_BIND_BUFFERS_GENERATION, 0);
     generation.width = (int32_t)json_u32(object, VIVID_JSON_BIND_BUFFERS_WIDTH, 0);
@@ -574,14 +575,9 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
     generation.modifier = json_u64(object, VIVID_JSON_BIND_BUFFERS_MODIFIER,
                                    VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID);
     generation.planes_per_buffer = json_u32(object, VIVID_JSON_BIND_BUFFERS_PLANES_PER_BUFFER, 0);
-    vivid_wayland_strlcpy(generation.render_node,
-                          json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, ""),
-                          sizeof(generation.render_node));
-    if (!generation.render_node[0]) {
-        vivid_wayland_strlcpy(generation.render_node,
-                              json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, ""),
-                              sizeof(generation.render_node));
-    }
+    const char* render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, "");
+    if (!*render_node)
+        render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
     vivid_wayland_strlcpy(generation.presentation_path,
                           json_str(object, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH, ""),
                           sizeof(generation.presentation_path));
@@ -614,7 +610,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         vivid_wayland_producer_send_bind_failed(app, &generation, 1, message);
         return;
     }
-    if (!vivid_wayland_release_syncobj_supported(generation.render_node, "bind-buffers")) {
+    generation.drm_fd = vivid_drm_sync_open(render_node);
+    if (generation.drm_fd < 0) {
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(
             app, &generation, 1, "producer render node cannot import and signal release syncobjs");
@@ -700,7 +697,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         generation.planes_per_buffer,
         generation.n_buffers,
         generation.presentation_path,
-        generation.render_node[0] ? generation.render_node : "(unknown)");
+        render_node);
 }
 
 static uint32_t
@@ -818,7 +815,7 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     VividWaylandBoundBuffer* buffer = find_buffer(generation, buffer_index);
     if (!output || !generation || generation->retired || !buffer) {
         if (generation)
-            vivid_wayland_signal_release_syncobj(generation->render_node, release_fd,
+            vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd,
                                                  "unknown-or-retired-generation");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
@@ -828,14 +825,14 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         vivid_wayland_warn("FRAME_READY rejected before SET_CONFIG output=%u generation=%llu",
                            output_id,
                            (unsigned long long)generation_id);
-        vivid_wayland_signal_release_syncobj(generation->render_node, release_fd, "pending-config");
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd, "pending-config");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
     }
 
     if (output->pending_frame) {
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
                                              "superseded");
         vivid_wayland_close_fd(&output->pending_acquire_fd);
         vivid_wayland_close_fd(&output->pending_release_fd);

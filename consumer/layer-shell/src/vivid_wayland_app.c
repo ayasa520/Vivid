@@ -98,6 +98,7 @@ close_generation_gpu(VividWaylandOutput* output, VividWaylandGeneration* generat
         return;
     if (output->egl_surface != EGL_NO_SURFACE)
         vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface);
+    vivid_wayland_close_fd(&generation->drm_fd);
     for (uint32_t i = 0; i < generation->n_buffers; i++) {
         VividWaylandBoundBuffer* buffer = &generation->buffers[i];
         for (uint32_t p = 0; p < buffer->n_planes; p++)
@@ -124,7 +125,7 @@ vivid_wayland_output_retire_generation(VividWaylandOutput* output, uint64_t gene
                 generation = &output->generations[i];
         }
         if (generation)
-            vivid_wayland_signal_release_syncobj(generation->render_node,
+            vivid_wayland_signal_release_syncobj(generation->drm_fd,
                                                  output->pending_release_fd,
                                                  "generation-retired");
         vivid_wayland_close_fd(&output->pending_acquire_fd);
@@ -145,7 +146,7 @@ vivid_wayland_output_retire_generations(VividWaylandOutput* output, const char* 
     if (output->pending_frame) {
         for (uint32_t i = 0; i < output->n_generations; i++) {
             if (output->generations[i].id == output->pending_generation) {
-                vivid_wayland_signal_release_syncobj(output->generations[i].render_node,
+                vivid_wayland_signal_release_syncobj(output->generations[i].drm_fd,
                                                      output->pending_release_fd,
                                                      reason);
                 break;
@@ -472,7 +473,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     VividWaylandBoundBuffer* buffer =
         generation ? live_buffer(generation, output->pending_buffer) : NULL;
     if (!generation || !buffer) {
-        vivid_wayland_signal_release_syncobj(generation ? generation->render_node : "",
+        vivid_wayland_signal_release_syncobj(generation ? generation->drm_fd : -1,
                                              output->pending_release_fd,
                                              "present-missing-buffer");
         vivid_wayland_close_fd(&output->pending_acquire_fd);
@@ -491,7 +492,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     bool acquired =
         vivid_wayland_egl_wait_acquire(&output->app->egl, &output->pending_acquire_fd, context);
     if (!acquired) {
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
                                              "acquire-wait-failed");
         vivid_wayland_close_fd(&output->pending_acquire_fd);
         vivid_wayland_close_fd(&output->pending_release_fd);
@@ -515,7 +516,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
             vivid_wayland_egl_import_image(&output->app->egl, &import, error, sizeof(error));
         if (buffer->egl_image == EGL_NO_IMAGE_KHR) {
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
-            vivid_wayland_signal_release_syncobj(generation->render_node,
+            vivid_wayland_signal_release_syncobj(generation->drm_fd,
                                                  output->pending_release_fd,
                                                  "import-failed");
             vivid_wayland_close_fd(&output->pending_release_fd);
@@ -531,7 +532,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
                                              &generation->texture_target, error, sizeof(error));
         if (!buffer->gl_texture) {
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
-            vivid_wayland_signal_release_syncobj(generation->render_node,
+            vivid_wayland_signal_release_syncobj(generation->drm_fd,
                                                  output->pending_release_fd,
                                                  "texture-failed");
             vivid_wayland_close_fd(&output->pending_release_fd);
@@ -554,7 +555,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     if (!drawn) {
         vivid_wayland_producer_send_bind_failed(output->app, generation, 2,
                                                 "EGL shadow-copy draw failed");
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
                                              "draw-failed");
         vivid_wayland_close_fd(&output->pending_release_fd);
         output->pending_frame = false;
@@ -576,15 +577,15 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     int draw_fence_fd = vivid_wayland_egl_export_draw_fence(&output->app->egl, context);
     bool released = false;
     if (draw_fence_fd >= 0) {
-        released = vivid_wayland_attach_release_sync_file(generation->render_node,
-                                                          output->pending_release_fd,
-                                                          draw_fence_fd,
-                                                          "shadow-copy-fence");
+        released = vivid_wayland_finish_release(generation->drm_fd,
+                                                output->pending_release_fd,
+                                                draw_fence_fd,
+                                                "shadow-copy-fence");
         vivid_wayland_close_fd(&draw_fence_fd);
     }
     if (!released) {
         vivid_wayland_egl_wait_draw_idle(&output->app->egl);
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
                                              "shadow-copy-complete");
     }
     vivid_wayland_close_fd(&output->pending_release_fd);

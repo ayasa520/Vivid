@@ -55,7 +55,7 @@ typedef struct {
     uint32_t fourcc;
     uint64_t modifier;
     uint32_t planes_per_buffer;
-    char render_node[128];
+    int drm_fd;
     char presentation_path[64];
     bool premultiplied;
     bool retired;
