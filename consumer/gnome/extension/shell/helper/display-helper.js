@@ -624,8 +624,6 @@ const MEDIA_PALETTE_RANK_TARGET_LUMINANCE = 0.52;
 
 const WEB_AUDIO_UPDATE_INTERVAL_NS = 33_000_000;
 const WEB_AUDIO_UPDATE_INTERVAL_MS = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INTERVAL_NS / 1_000_000));
-const WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL = 64;
-const WEB_AUDIO_FRAME_LENGTH = WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL * 2;
 const WEB_AUDIO_CAPTURE_POLL_INTERVAL_MS = 5;
 const WEB_AUDIO_CAPTURE_LATENCY_US = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INTERVAL_NS / 1000));
 const WEB_AUDIO_CAPTURE_BUFFER_US = WEB_AUDIO_CAPTURE_LATENCY_US * 2;
@@ -633,13 +631,6 @@ const WEB_AUDIO_CAPTURE_QUEUE_BUFFERS = Math.ceil(
     WEB_AUDIO_CAPTURE_BUFFER_US / WEB_AUDIO_CAPTURE_LATENCY_US
 );
 const WEB_AUDIO_RESTART_DELAY_MS = 1000;
-const WEB_AUDIO_REFERENCE_SAMPLE_RATE = 44100;
-const WEB_AUDIO_WINDOW_PARAMETER = 30.0;
-const WEB_AUDIO_STEP_PARAMETER = 10.0;
-const WEB_AUDIO_INPUT_BIAS = 127.0;
-const WEB_AUDIO_BAND_EXPONENT = 0.25;
-const WEB_AUDIO_WEIGHT_CENTER = 0.5009999871;
-const WEB_AUDIO_OUTPUT_GAIN = 1.0;
 const AUDIO_SAMPLE_MAX_VALUES = VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT;
 
 const cloneArray = values => {
@@ -1362,7 +1353,7 @@ class SceneMediaMonitor {
     }
 }
 
-const buildSilentWebAudioFrame = () => new Array(WEB_AUDIO_FRAME_LENGTH).fill(0);
+const buildSilentWebAudioFrame = () => new Array(AUDIO_SAMPLE_MAX_VALUES).fill(0);
 
 /**
  * Read the PulseAudio default sink mix rate instead of asking GStreamer to choose a
@@ -1404,272 +1395,6 @@ const detectPulseDefaultSinkSampleRate = () => {
     return sampleRate;
 };
 
-/**
- * Execute an unscaled forward or scaled inverse radix-2 FFT in place. Wallpaper
- * Engine uses a sample-rate-derived transform length that is generally not a
- * power of two, so Bluestein wraps this primitive without changing that length.
- */
-const transformRadix2InPlace = (real, imag, inverse) => {
-    const size = Math.min(real.length, imag.length);
-    for (let index = 1, reversed = 0; index < size; index++) {
-        let bit = size >> 1;
-        while (reversed & bit) {
-            reversed ^= bit;
-            bit >>= 1;
-        }
-        reversed ^= bit;
-        if (index < reversed) {
-            const realValue = real[index];
-            real[index] = real[reversed];
-            real[reversed] = realValue;
-            const imagValue = imag[index];
-            imag[index] = imag[reversed];
-            imag[reversed] = imagValue;
-        }
-    }
-
-    for (let blockSize = 2; blockSize <= size; blockSize <<= 1) {
-        const halfSize = blockSize >> 1;
-        const angle = (inverse ? 2 : -2) * Math.PI / blockSize;
-        const phaseRealStep = Math.cos(angle);
-        const phaseImagStep = Math.sin(angle);
-        for (let offset = 0; offset < size; offset += blockSize) {
-            let phaseReal = 1;
-            let phaseImag = 0;
-            for (let index = 0; index < halfSize; index++) {
-                const evenIndex = offset + index;
-                const oddIndex = evenIndex + halfSize;
-                const oddReal = real[oddIndex] * phaseReal - imag[oddIndex] * phaseImag;
-                const oddImag = real[oddIndex] * phaseImag + imag[oddIndex] * phaseReal;
-                real[oddIndex] = real[evenIndex] - oddReal;
-                imag[oddIndex] = imag[evenIndex] - oddImag;
-                real[evenIndex] += oddReal;
-                imag[evenIndex] += oddImag;
-                const nextPhaseReal = phaseReal * phaseRealStep - phaseImag * phaseImagStep;
-                const nextPhaseImag = phaseReal * phaseImagStep + phaseImag * phaseRealStep;
-                phaseReal = nextPhaseReal;
-                phaseImag = nextPhaseImag;
-            }
-        }
-    }
-
-    if (inverse) {
-        for (let index = 0; index < size; index++) {
-            real[index] /= size;
-            imag[index] /= size;
-        }
-    }
-};
-
-/**
- * Precompute the convolution kernel for the exact complex DFT length. The plan
- * is immutable and shared by both channels; only per-channel workspaces mutate
- * while processing captured PCM.
- */
-const createBluesteinPlan = transformSize => {
-    let convolutionSize = 1;
-    while (convolutionSize < transformSize * 2 - 1)
-        convolutionSize <<= 1;
-
-    const chirpReal = new Float64Array(transformSize);
-    const chirpImag = new Float64Array(transformSize);
-    const kernelReal = new Float64Array(convolutionSize);
-    const kernelImag = new Float64Array(convolutionSize);
-    for (let index = 0; index < transformSize; index++) {
-        const angle = Math.PI * ((index * index) % (transformSize * 2)) / transformSize;
-        const cosine = Math.cos(angle);
-        const sine = Math.sin(angle);
-        chirpReal[index] = cosine;
-        chirpImag[index] = -sine;
-        kernelReal[index] = cosine;
-        kernelImag[index] = sine;
-        if (index > 0) {
-            kernelReal[convolutionSize - index] = cosine;
-            kernelImag[convolutionSize - index] = sine;
-        }
-    }
-    transformRadix2InPlace(kernelReal, kernelImag, false);
-    return {convolutionSize, chirpReal, chirpImag, kernelReal, kernelImag};
-};
-
-const createSpectrumConfiguration = sampleRate => {
-    if (!Number.isInteger(sampleRate) || sampleRate <= 0)
-        throw new Error(`invalid audio sample rate ${sampleRate}`);
-
-    const fftSize = Math.trunc(
-        Math.max(sampleRate / WEB_AUDIO_REFERENCE_SAMPLE_RATE, 1.0) *
-        WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL *
-        WEB_AUDIO_WINDOW_PARAMETER
-    );
-    const analysisBinCount = Math.trunc(
-        WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL * WEB_AUDIO_STEP_PARAMETER
-    );
-    const pcmSampleCount = Math.trunc(
-        fftSize - (WEB_AUDIO_STEP_PARAMETER / WEB_AUDIO_WINDOW_PARAMETER) * fftSize
-    );
-
-    return {
-        sampleRate,
-        fftSize,
-        pcmSampleCount,
-        analysisBinCount,
-        plan: createBluesteinPlan(fftSize),
-    };
-};
-
-const createSpectrumProcessorState = configuration => ({
-    real: new Float64Array(configuration.plan.convolutionSize),
-    imag: new Float64Array(configuration.plan.convolutionSize),
-    values: new Float32Array(WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL),
-});
-
-/**
- * Packet boundaries from PulseAudio and GStreamer are transport details. This
- * ring preserves the continuous PCM timeline and lets the independent 33 ms
- * analysis clock take the newest populated Wallpaper Engine window regardless
- * of how the server split or combined capture buffers.
- */
-class StereoPcmRing {
-    constructor(capacityFrames) {
-        this._capacity = Math.max(1, Math.trunc(capacityFrames));
-        this._left = new Float32Array(this._capacity);
-        this._right = new Float32Array(this._capacity);
-        this.reset();
-    }
-
-    get totalFrames() {
-        return this._totalFrames;
-    }
-
-    reset() {
-        this._left.fill(0);
-        this._right.fill(0);
-        this._writeIndex = 0;
-        this._availableFrames = 0;
-        this._totalFrames = 0;
-    }
-
-    appendInterleaved(interleaved, frameCount) {
-        if (!(interleaved instanceof Float32Array) || frameCount <= 0)
-            return 0;
-
-        const availableInputFrames = Math.min(
-            Math.trunc(frameCount),
-            Math.floor(interleaved.length / 2)
-        );
-        for (let frame = 0; frame < availableInputFrames; frame++) {
-            const sourceIndex = frame * 2;
-            const left = Number(interleaved[sourceIndex] ?? 0);
-            this._left[this._writeIndex] = left;
-            this._right[this._writeIndex] = Number(interleaved[sourceIndex + 1] ?? left);
-            this._writeIndex = (this._writeIndex + 1) % this._capacity;
-        }
-
-        this._availableFrames = Math.min(
-            this._capacity,
-            this._availableFrames + availableInputFrames
-        );
-        this._totalFrames += availableInputFrames;
-        return availableInputFrames;
-    }
-
-    copyLatest(leftTarget, rightTarget) {
-        if (!(leftTarget instanceof Float32Array) || !(rightTarget instanceof Float32Array) ||
-            leftTarget.length !== rightTarget.length)
-            throw new Error('invalid PCM snapshot buffers');
-
-        leftTarget.fill(0);
-        rightTarget.fill(0);
-        const copyCount = Math.min(leftTarget.length, this._availableFrames);
-        const targetOffset = leftTarget.length - copyCount;
-        const sourceStart = (
-            this._writeIndex - copyCount + this._capacity
-        ) % this._capacity;
-        for (let frame = 0; frame < copyCount; frame++) {
-            const sourceIndex = (sourceStart + frame) % this._capacity;
-            leftTarget[targetOffset + frame] = this._left[sourceIndex];
-            rightTarget[targetOffset + frame] = this._right[sourceIndex];
-        }
-        return copyCount;
-    }
-}
-
-const processSpectrumFrame = (pcm, state, configuration) => {
-    if (!(pcm instanceof Float32Array) || !(state?.values instanceof Float32Array))
-        return new Float32Array(WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL);
-
-    const real = state.real;
-    const imag = state.imag;
-    const plan = configuration.plan;
-    real.fill(0);
-    imag.fill(0);
-
-    /*
-     * Wallpaper Engine derives both counts from the endpoint rate. It fills the
-     * populated prefix from PCM and leaves the remaining complex slots at the
-     * encoding of a zero sample. This biased reciprocal representation is not a
-     * conventional real-input FFT and materially affects the result.
-     */
-    for (let index = 0; index < configuration.fftSize; index++) {
-        const sample = index < configuration.pcmSampleCount ? Number(pcm[index] ?? 0) : 0;
-        const inputReal = WEB_AUDIO_INPUT_BIAS * (sample + 1);
-        const inputImag = 1 / inputReal;
-        const chirpReal = plan.chirpReal[index];
-        const chirpImag = plan.chirpImag[index];
-        real[index] = inputReal * chirpReal - inputImag * chirpImag;
-        imag[index] = inputReal * chirpImag + inputImag * chirpReal;
-    }
-
-    transformRadix2InPlace(real, imag, false);
-    for (let index = 0; index < plan.convolutionSize; index++) {
-        const valueReal = real[index];
-        const valueImag = imag[index];
-        const kernelReal = plan.kernelReal[index];
-        const kernelImag = plan.kernelImag[index];
-        real[index] = valueReal * kernelReal - valueImag * kernelImag;
-        imag[index] = valueReal * kernelImag + valueImag * kernelReal;
-    }
-    transformRadix2InPlace(real, imag, true);
-
-    for (let index = 0; index < configuration.fftSize; index++) {
-        const valueReal = real[index];
-        const valueImag = imag[index];
-        const chirpReal = plan.chirpReal[index];
-        const chirpImag = plan.chirpImag[index];
-        real[index] = valueReal * chirpReal - valueImag * chirpImag;
-        imag[index] = valueReal * chirpImag + valueImag * chirpReal;
-    }
-
-    const values = state.values;
-    values.fill(0);
-    let previousBand = 0;
-    for (let bin = 1; bin < configuration.analysisBinCount; bin++) {
-        const realValue = real[bin];
-        const imagValue = imag[bin];
-        let magnitudeSquared = realValue * realValue + imagValue * imagValue;
-        if (!Number.isFinite(magnitudeSquared))
-            magnitudeSquared = 0;
-
-        const position = (bin - 1) / (configuration.analysisBinCount - 1);
-        const rawBand = Math.trunc(
-            Math.pow(position, WEB_AUDIO_BAND_EXPONENT) * WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL
-        ) % WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL;
-        const band = Math.min(rawBand, previousBand + 1);
-        previousBand = band;
-
-        const weight = WEB_AUDIO_WEIGHT_CENTER -
-            Math.cos(Math.PI * position) * (1 - WEB_AUDIO_WEIGHT_CENTER);
-        const magnitude = Math.sqrt(magnitudeSquared * weight);
-        values[band] = Math.max(values[band], magnitude);
-    }
-
-    const outputScale = WEB_AUDIO_OUTPUT_GAIN * 0.001 * configuration.analysisBinCount /
-        (configuration.fftSize * 0.5);
-    for (let band = 0; band < values.length; band++)
-        values[band] *= outputScale;
-    return values;
-};
-
 const hasGstElementFactory = factoryName => {
     try {
         return Boolean(Gst?.ElementFactory.find(factoryName));
@@ -1687,19 +1412,12 @@ class WebAudioVisualizerCapture {
         this._busSignalIds = [];
         this._capturePollSourceId = 0;
         this._analysisSourceId = 0;
-        this._processingSourceId = 0;
         this._restartSourceId = 0;
         this._shouldRun = false;
         this._isAvailable = true;
         this._lastFrame = buildSilentWebAudioFrame();
-        this._workingFrame = buildSilentWebAudioFrame();
-        this._configuration = null;
-        this._pcmRing = null;
-        this._leftSampleBuffer = new Float32Array(0);
-        this._rightSampleBuffer = new Float32Array(0);
-        this._leftProcessorState = null;
-        this._rightProcessorState = null;
-        this._lastAnalyzedTotalFrames = 0;
+        this._spectrum = null;
+        this._sampleRate = 0;
     }
 
     get currentFrame() {
@@ -1729,32 +1447,6 @@ class WebAudioVisualizerCapture {
         this._onFrame = null;
     }
 
-    _resetSpectrumState() {
-        this._pcmRing?.reset();
-        this._leftSampleBuffer.fill(0);
-        this._rightSampleBuffer.fill(0);
-        if (this._configuration) {
-            this._leftProcessorState = createSpectrumProcessorState(this._configuration);
-            this._rightProcessorState = createSpectrumProcessorState(this._configuration);
-        }
-        this._workingFrame.fill(0);
-        this._lastAnalyzedTotalFrames = 0;
-    }
-
-    _configureSpectrum(sampleRate) {
-        const configuration = createSpectrumConfiguration(sampleRate);
-        const captureFramesPerTick = Math.ceil(
-            sampleRate * WEB_AUDIO_UPDATE_INTERVAL_MS / 1000
-        );
-        const ringCapacity = configuration.pcmSampleCount + captureFramesPerTick * 2;
-
-        this._configuration = configuration;
-        this._pcmRing = new StereoPcmRing(ringCapacity);
-        this._leftSampleBuffer = new Float32Array(configuration.pcmSampleCount);
-        this._rightSampleBuffer = new Float32Array(configuration.pcmSampleCount);
-        this._resetSpectrumState();
-    }
-
     _startPipeline() {
         if (!Gst || !GstApp) {
             log('audio sample capture unavailable: GStreamer or GstApp typelib is missing');
@@ -1779,7 +1471,8 @@ class WebAudioVisualizerCapture {
 
         try {
             const sampleRate = detectPulseDefaultSinkSampleRate();
-            this._configureSpectrum(sampleRate);
+            this._sampleRate = sampleRate;
+            this._spectrum = DisplayConsumer.AudioSpectrum.new(sampleRate);
             this._pipeline = Gst.parse_launch(
                 'pulsesrc device=@DEFAULT_MONITOR@ client-name=VividWallpaperVisualizer ' +
                 `do-timestamp=true latency-time=${WEB_AUDIO_CAPTURE_LATENCY_US} ` +
@@ -1845,7 +1538,9 @@ class WebAudioVisualizerCapture {
                 GLib.PRIORITY_DEFAULT,
                 WEB_AUDIO_UPDATE_INTERVAL_MS,
                 () => {
-                    this._scheduleSpectrumProcessing();
+                    const frame = this._spectrum.read();
+                    if (frame)
+                        this._emitFrame(frame);
                     return GLib.SOURCE_CONTINUE;
                 }
             );
@@ -1853,7 +1548,7 @@ class WebAudioVisualizerCapture {
     }
 
     _pullAvailableAudioSamples() {
-        if (!this._appsink || !this._configuration || !this._pcmRing)
+        if (!this._appsink || !this._spectrum)
             return;
 
         while (true) {
@@ -1864,9 +1559,9 @@ class WebAudioVisualizerCapture {
             const caps = sample.get_caps?.();
             const structure = caps?.get_structure?.(0);
             const negotiatedRate = Number(structure?.get_value?.('rate') ?? 0);
-            if (negotiatedRate !== this._configuration.sampleRate) {
+            if (negotiatedRate !== this._sampleRate) {
                 log(
-                    `audio sample rate changed expected=${this._configuration.sampleRate} ` +
+                    `audio sample rate changed expected=${this._sampleRate} ` +
                     `negotiated=${negotiatedRate}`
                 );
                 this._scheduleRestart();
@@ -1878,67 +1573,15 @@ class WebAudioVisualizerCapture {
                 continue;
 
             const [mapped, mapInfo] = buffer.map(Gst.MapFlags.READ);
-            if (!mapped || !mapInfo?.data || mapInfo.size < Float32Array.BYTES_PER_ELEMENT) {
-                if (mapped)
-                    buffer.unmap(mapInfo);
+            if (!mapped)
                 continue;
-            }
-
-            const interleaved = new Float32Array(
-                mapInfo.data.buffer,
-                mapInfo.data.byteOffset,
-                Math.floor(mapInfo.size / Float32Array.BYTES_PER_ELEMENT)
-            );
-            this._pcmRing.appendInterleaved(interleaved, Math.floor(interleaved.length / 2));
-            buffer.unmap(mapInfo);
-        }
-    }
-
-    _scheduleSpectrumProcessing() {
-        if (this._processingSourceId || !this._pcmRing ||
-            this._pcmRing.totalFrames === this._lastAnalyzedTotalFrames)
-            return;
-
-        this._processingSourceId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            this._processingSourceId = 0;
             try {
-                this._processLatestAudioWindow();
-            } catch (error) {
-                log(`audio sample processing failed: ${error}`);
+                if (mapInfo.size)
+                    this._spectrum.append(mapInfo.data);
+            } finally {
+                buffer.unmap(mapInfo);
             }
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _processLatestAudioWindow() {
-        if (!this._configuration || !this._pcmRing ||
-            !this._leftProcessorState || !this._rightProcessorState)
-            return;
-
-        const snapshotTotalFrames = this._pcmRing.totalFrames;
-        this._pcmRing.copyLatest(
-            this._leftSampleBuffer,
-            this._rightSampleBuffer
-        );
-
-        const leftValues = processSpectrumFrame(
-            this._leftSampleBuffer,
-            this._leftProcessorState,
-            this._configuration
-        );
-        const rightValues = processSpectrumFrame(
-            this._rightSampleBuffer,
-            this._rightProcessorState,
-            this._configuration
-        );
-        const normalized = this._workingFrame;
-        for (let i = 0; i < WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL; i++) {
-            normalized[i] = leftValues[i];
-            normalized[i + WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL] = rightValues[i];
         }
-
-        this._emitFrame(normalized);
-        this._lastAnalyzedTotalFrames = snapshotTotalFrames;
     }
 
     _emitFrame(frame) {
@@ -1983,13 +1626,7 @@ class WebAudioVisualizerCapture {
             this._analysisSourceId = 0;
         }
 
-        if (this._processingSourceId) {
-            GLib.source_remove(this._processingSourceId);
-            this._processingSourceId = 0;
-        }
-
-        this._pcmRing?.reset();
-        this._lastAnalyzedTotalFrames = 0;
+        this._spectrum = null;
 
         if (this._bus) {
             this._busSignalIds.forEach(signalId => {
