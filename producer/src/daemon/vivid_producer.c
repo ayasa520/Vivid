@@ -8,11 +8,11 @@
 #define _GNU_SOURCE
 
 #include "vivid_auto_policy.h"
+#include "vivid_frame_clock.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
 #include "vivid_window_facts.h"
 
-#include <glib.h>
 #include "vivid_dmabuf_negotiation.h"
 #include "vivid_producer_renderer.h"
 #include "vivid_render_layout.h"
@@ -104,15 +104,6 @@ typedef struct
     gboolean sync_release_syncobj;
     gboolean relay_shadow_copy;
 } ConsumerDmaBufCaps;
-
-typedef struct
-{
-    GSource source;
-    guint fps;
-    guint64 tick_index;
-    gint64 start_time_usec;
-    gint64 next_due_usec;
-} FrameClockSource;
 
 typedef enum
 {
@@ -6350,81 +6341,6 @@ producer_frame_interval_usec(const Producer* producer)
     return (G_USEC_PER_SEC + fps - 1u) / fps;
 }
 
-static gint64
-frame_clock_next_due_usec(const FrameClockSource* clock)
-{
-    /*
-     * Use a cumulative ceiling division instead of a millisecond timeout.
-     * A 60 FPS scene has a 16666.666us period; the old floor(1000 / fps)
-     * timeout ran at 16ms, effectively polling the scene swapchain at 62.5Hz
-     * and periodically finding no completed frame. Cumulative scheduling keeps
-     * the average rate at the configured FPS while alternating the unavoidable
-     * integer microsecond remainder without long-term drift.
-     */
-    const guint64 numerator =
-        clock->tick_index * (guint64)G_USEC_PER_SEC + (guint64)clock->fps - 1u;
-    return clock->start_time_usec + (gint64)(numerator / (guint64)clock->fps);
-}
-
-static gint
-frame_clock_timeout_ms(const FrameClockSource* clock, gint64 now_usec)
-{
-    if (clock->next_due_usec <= now_usec)
-        return 0;
-
-    const gint64 remaining_usec = clock->next_due_usec - now_usec;
-    return (gint)MIN((gint64)G_MAXINT, (remaining_usec + 999) / 1000);
-}
-
-static gboolean
-frame_clock_prepare(GSource* source, gint* timeout_ms)
-{
-    FrameClockSource* clock = (FrameClockSource*)source;
-    const gint64 now_usec = g_get_monotonic_time();
-    if (timeout_ms)
-        *timeout_ms = frame_clock_timeout_ms(clock, now_usec);
-    return clock->next_due_usec <= now_usec;
-}
-
-static gboolean
-frame_clock_check(GSource* source)
-{
-    FrameClockSource* clock = (FrameClockSource*)source;
-    return clock->next_due_usec <= g_get_monotonic_time();
-}
-
-static gboolean
-frame_clock_dispatch(GSource* source, GSourceFunc callback, gpointer user_data)
-{
-    FrameClockSource* clock = (FrameClockSource*)source;
-    if (!callback)
-        return G_SOURCE_REMOVE;
-
-    const gboolean keep_source = callback(user_data);
-    if (!keep_source)
-        return G_SOURCE_REMOVE;
-
-    /*
-     * If the main loop was delayed, skip over missed presentation slots instead
-     * of firing several FRAME_READY messages back-to-back. The consumer wants
-     * the newest desktop frame cadence, not a burst of stale buffer selections.
-     */
-    const gint64 now_usec = g_get_monotonic_time();
-    do {
-        clock->tick_index++;
-        clock->next_due_usec = frame_clock_next_due_usec(clock);
-    } while (clock->next_due_usec <= now_usec);
-
-    return G_SOURCE_CONTINUE;
-}
-
-static GSourceFuncs frame_clock_source_funcs = {
-    frame_clock_prepare,
-    frame_clock_check,
-    frame_clock_dispatch,
-    NULL,
-};
-
 static void
 route_stop_frame_source(RenderRoute* route)
 {
@@ -6541,28 +6457,6 @@ route_clock_tick(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-static guint
-route_add_frame_source(RenderRoute* route)
-{
-    if (!route || !route->producer)
-        return 0;
-
-    const guint fps = producer_frame_rate(route->producer);
-    GSource* source = g_source_new(&frame_clock_source_funcs, sizeof(FrameClockSource));
-    FrameClockSource* clock = (FrameClockSource*)source;
-    clock->fps = fps;
-    clock->tick_index = 1;
-    clock->start_time_usec = g_get_monotonic_time();
-    clock->next_due_usec = frame_clock_next_due_usec(clock);
-
-    g_source_set_priority(source, G_PRIORITY_HIGH);
-    g_source_set_callback(source, route_clock_tick, route, NULL);
-    g_source_set_name(source, "vivid-producer-route-frame-clock");
-    const guint source_id = g_source_attach(source, NULL);
-    g_source_unref(source);
-    return source_id;
-}
-
 // QUIESCED and the last output detaching can arrive in either order. Once
 // both have happened no consumer remains to send UNBIND_DONE, and the
 // worker cannot emit another event until we finish the barrier.
@@ -6618,7 +6512,8 @@ route_ensure_frame_source(RenderRoute* route)
         route_stop_frame_source(route);
     if (route->frame_source_id != 0)
         return;
-    route->frame_source_id = route_add_frame_source(route);
+    route->frame_source_id =
+        vivid_frame_clock_start(producer_frame_rate(route->producer), route_clock_tick, route);
 }
 
 static void

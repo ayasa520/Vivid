@@ -9,7 +9,7 @@ pkg_check_modules(GBM REQUIRED gbm)
 pkg_check_modules(LIBDRM REQUIRED libdrm)
 pkg_check_modules(EGL REQUIRED egl)
 pkg_check_modules(VULKAN REQUIRED vulkan)
-pkg_check_modules(GLIB REQUIRED glib-2.0)
+pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(GIO REQUIRED gio-2.0)
 pkg_check_modules(GIO_UNIX REQUIRED gio-unix-2.0)
 pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
@@ -17,6 +17,7 @@ pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
 set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_producer.c
   vivid_auto_policy.c
+  vivid_frame_clock.c
   vivid_window_facts.c
   vivid_route_table.c
   vivid_producer_config.c
@@ -142,6 +143,10 @@ install(
 )
 
 if(BUILD_TESTING)
+  add_executable(vivid_frame_clock_test tests/vivid_frame_clock_test.c vivid_frame_clock.c)
+  target_link_libraries(vivid_frame_clock_test PRIVATE PkgConfig::GLIB)
+  add_test(NAME vivid_frame_clock COMMAND vivid_frame_clock_test)
+
   add_executable(vivid_dmabuf_negotiation_test
     tests/vivid_dmabuf_negotiation_test.c
     vivid_dmabuf_negotiation.c
