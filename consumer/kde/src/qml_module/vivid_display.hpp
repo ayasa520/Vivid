@@ -93,6 +93,7 @@ public:
         Handshaking,
         Connected,
         Error,
+        GraphicsUnavailable,
     };
     Q_ENUM(ConnState)
 

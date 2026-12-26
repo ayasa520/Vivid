@@ -7,6 +7,7 @@ import "VividDisplayEmbed" 1.0 as Wallpaper
 
 Wallpaper.VividDisplay {
     id: display
+    readonly property bool graphicsUnavailable: connState === Wallpaper.VividDisplay.GraphicsUnavailable
 
     property string socketPathBinding
     property string displayNameBinding

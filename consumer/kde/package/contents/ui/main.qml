@@ -83,7 +83,8 @@ WallpaperItem {
     Loader {
         anchors.centerIn: parent
         width: Math.min(parent.width - 80, 680)
-        active: surfaceLoader.status === Loader.Error
+        active: surfaceLoader.status === Loader.Error ||
+                (surfaceLoader.status === Loader.Ready && surfaceLoader.item.graphicsUnavailable)
         visible: active
         sourceComponent: Rectangle {
             color: Qt.rgba(0, 0, 0, 0.72)
@@ -101,16 +102,18 @@ WallpaperItem {
                     color: "white"
                     font.bold: true
                     wrapMode: Text.WordWrap
-                    text: i18nd("plasma_wallpaper_dev.rikka.vivid.consumer.kde",
+                    text: surfaceLoader.item
+                        ? i18nd("plasma_wallpaper_dev.rikka.vivid.consumer.kde",
+                                "Vivid could not start the wallpaper renderer")
+                        : i18nd("plasma_wallpaper_dev.rikka.vivid.consumer.kde",
                                 "Wallpaper display module failed to load")
                 }
 
                 QQC2.Label {
                     Layout.fillWidth: true
                     color: "#9fc5ff"
-                    font.family: "monospace"
-                    wrapMode: Text.WrapAnywhere
-                    text: surfaceLoader.item ? "" : surfaceLoader.source
+                    wrapMode: Text.Wrap
+                    text: surfaceLoader.item ? surfaceLoader.item.lastError : surfaceLoader.source
                 }
             }
         }
@@ -161,6 +164,7 @@ WallpaperItem {
                     case 2: return "handshaking";
                     case 3: return "connected";
                     case 4: return "error";
+                    case 5: return "graphics unavailable";
                     }
                     return "unknown";
                 }

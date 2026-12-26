@@ -98,7 +98,6 @@ constexpr quint64 DrmFormatModLinear = 0;
 
 constexpr const char BackendKdeEgl[] = "kde-qt6-egl-gl-texture-2d";
 constexpr const char BackendKdeVulkan[] = "kde-qt6-vulkan-shadow-image";
-constexpr const char BackendKdeUnsupported[] = "kde-qt6-unsupported";
 constexpr const char RendererQt6Egl[] = "qt6-egl-image";
 constexpr const char RendererQt6VulkanShadow[] = "qt6-vulkan-shadow-image";
 constexpr const char RendererNone[] = "none";
@@ -206,14 +205,6 @@ QList<KScreen::OutputPtr> sortedEnabledOutputs(const KScreen::ConfigPtr& config)
         return (left ? left->id() : 0) < (right ? right->id() : 0);
     });
     return enabledOutputs;
-}
-
-QList<QByteArray> vulkanDeviceExtensionNames()
-{
-    QList<QByteArray> extensions;
-    for (const char* extension : VulkanDeviceExtensions)
-        extensions.append(QByteArray(extension));
-    return extensions;
 }
 
 quint64 monotonicUsec()
@@ -1368,51 +1359,8 @@ void appendVulkanModifierCap(uint32_t fourcc, uint64_t modifier, uint32_t planeC
     caps->modifiers.append(dmabufModifierEntry(fourcc, modifier, planeCount));
 }
 
-QJsonObject buildEmptyVulkanDmaBufCaps(const QString& diagnostics)
-{
-    return QJsonObject {
-        { QStringLiteral("version"), 3 },
-        { QStringLiteral("backend"), QString::fromLatin1(BackendKdeVulkan) },
-        { QStringLiteral("probe"), QStringLiteral("vulkan-unavailable") },
-        { QStringLiteral("relayModes"), shadowCopyRelayModes() },
-        { QStringLiteral("fourccs"), QJsonArray {} },
-        { QStringLiteral("modifiers"), QJsonArray {} },
-        { QStringLiteral("implicitLinearFourccs"), QJsonArray {} },
-        { QStringLiteral("memoryHints"), hostVisibleMemoryHints() },
-        { QStringLiteral("syncCaps"), syncCaps() },
-        { QStringLiteral("colorCaps"), colorCaps() },
-        { QStringLiteral("extentMax"), unlimitedExtentCaps() },
-        { QStringLiteral("textureTarget"), QString::fromLatin1(TextureTargetVulkanShadow) },
-        { QStringLiteral("diagnostics"), diagnostics },
-    };
-}
-
-QJsonObject buildUnsupportedDmaBufCaps(const QString& diagnostics)
-{
-    return QJsonObject {
-        { QStringLiteral("version"), 3 },
-        { QStringLiteral("backend"), QString::fromLatin1(BackendKdeUnsupported) },
-        { QStringLiteral("probe"), QStringLiteral("unsupported-scene-graph") },
-        { QStringLiteral("relayModes"), QJsonArray {} },
-        { QStringLiteral("fourccs"), QJsonArray {} },
-        { QStringLiteral("modifiers"), QJsonArray {} },
-        { QStringLiteral("implicitLinearFourccs"), QJsonArray {} },
-        { QStringLiteral("memoryHints"), QJsonArray {} },
-        { QStringLiteral("syncCaps"), syncCaps() },
-        { QStringLiteral("colorCaps"), colorCaps() },
-        { QStringLiteral("extentMax"), unlimitedExtentCaps() },
-        { QStringLiteral("textureTarget"), QStringLiteral("none") },
-        { QStringLiteral("diagnostics"), diagnostics },
-    };
-}
-
 QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
 {
-    if (!backend || !backend->loaded) {
-        return buildEmptyVulkanDmaBufCaps(
-            QStringLiteral("Qt scene graph selected Vulkan but Vivid could not bind the Qt Vulkan backend; refusing to advertise EGL caps for a Vulkan scene graph."));
-    }
-
     VulkanCapsAccumulator caps;
     QString diagnostics;
     /* Match Waywallen's KDE Vulkan consumer exactly. Imported producer
@@ -2054,7 +2002,11 @@ void VividDisplay::armSceneGraphReadyConnection()
         return;
 
     auto config = currentWindow->graphicsConfiguration();
-    const QList<QByteArray> extensions = vulkanDeviceExtensionNames();
+    auto extensions = config.deviceExtensions();
+    for (const char* name : VulkanDeviceExtensions) {
+        if (!extensions.contains(name))
+            extensions.append(name);
+    }
     config.setDeviceExtensions(extensions);
     currentWindow->setGraphicsConfiguration(config);
 }
@@ -2254,6 +2206,11 @@ bool VividDisplay::bindVulkanBackend()
                                       false);
     if (rc != 0) {
         qCWarning(lcWallpaperKde, "Vulkan backend bind failed: ww_vk_backend_load rc=%d", rc);
+        if (rc == -ENOSYS) {
+            setLastError(tr("Plasma started Vulkan without the extensions Vivid needs. "
+                            "Keep Vivid selected and restart Plasma. "
+                            "If the problem persists, use OpenGL for Plasma."));
+        }
         return false;
     }
 
@@ -2423,7 +2380,17 @@ void VividDisplay::finishConnect()
         return;
     }
 
+    setLastError(QString());
     configureSceneGraphForProtocol();
+    // The Qt device may already exist when the user selects this wallpaper.
+    // A reconnect cannot enable missing Vulkan extensions on that device.
+    if (m_activeBackend == BackendNone) {
+        closeTransport(false);
+        if (m_lastError.isEmpty())
+            setLastError(tr("Vivid requires an OpenGL or Vulkan renderer with DMA-BUF support."));
+        setConnState(GraphicsUnavailable);
+        return;
+    }
     m_connecting = false;
     if (m_writeNotifier)
         m_writeNotifier->setEnabled(false);
@@ -2432,7 +2399,6 @@ void VividDisplay::finishConnect()
     connect(m_readNotifier, &QSocketNotifier::activated, this, &VividDisplay::onSocketReadable);
 
     setConnState(Handshaking);
-    setLastError(QString());
     sendHello();
     sendConsumerCaps();
     sendRegisterOutput();
@@ -2577,16 +2543,9 @@ void VividDisplay::sendHello()
 
 void VividDisplay::sendConsumerCaps()
 {
-    QJsonObject dmabufCaps;
-    if (m_activeBackend == BackendVulkan) {
-        dmabufCaps = buildVulkanDmaBufCaps(m_vkBackendReady ? &m_vkBackend : nullptr);
-    } else if (m_activeBackend == BackendEgl) {
-        const EGLDisplay eglDisplay = qtWindowEglDisplay(window());
-        dmabufCaps = buildEglDmaBufCaps(eglDisplay);
-    } else {
-        dmabufCaps = buildUnsupportedDmaBufCaps(
-            QStringLiteral("Qt scene graph did not expose a supported OpenGL or Vulkan backend"));
-    }
+    const QJsonObject dmabufCaps = m_activeBackend == BackendVulkan
+        ? buildVulkanDmaBufCaps(&m_vkBackend)
+        : buildEglDmaBufCaps(qtWindowEglDisplay(window()));
     qCInfo(lcWallpaperKde,
            "sending consumer caps backend=%s probe=%s render-node=%s fourccs=%lld modifiers=%lld implicit-linear=%lld relay-modes=%lld memory-hints=%lld",
            qPrintable(dmabufCaps.value(QStringLiteral("backend")).toString(QStringLiteral("(unknown)"))),
