@@ -21,11 +21,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 using vivid::producer::DmabufBufferSetView;
 using vivid::producer::ProducerFrameRoute;
@@ -700,282 +700,93 @@ compute_video_color_parameters(const GstVideoInfo& info)
 }
 #endif
 
-GstElement*
-make_required_element(const char* factory_name, const char* element_name)
+// The demuxer emits its pad signals on the streaming thread. Only the
+// requested gain and the live volume control cross into the renderer thread.
+class VideoAudio
 {
-    GstElement* element = gst_element_factory_make(factory_name, element_name);
-    if (!element) {
-        g_warning("VividVideoProducer: GStreamer element '%s' is unavailable",
-                  factory_name);
+public:
+    void set_level(bool muted, double volume)
+    {
+        std::lock_guard lock(mutex_);
+        gain_ = muted ? 0.0 : std::clamp(volume, 0.0, 1.0);
+        if (volume_)
+            g_object_set(volume_, "volume", gain_, nullptr);
     }
-    return element;
-}
 
-bool
-link_element_sequence(const std::vector<GstElement*>& elements,
-                      const char*                    description)
-{
-    for (std::size_t i = 0; i + 1 < elements.size(); i++) {
-        if (!gst_element_link(elements[i], elements[i + 1])) {
-            g_warning("VividVideoProducer: failed to link %s at element %zu",
-                      description,
-                      i);
-            return false;
+    void listen(GstElement* pipeline)
+    {
+        g_autoptr(GstElement) demux = gst_bin_get_by_name(GST_BIN(pipeline), "demux");
+        g_signal_connect(demux, "pad-added", G_CALLBACK(pad_added), this);
+    }
+
+    // Called after the pipeline reaches NULL and its streaming tasks stop.
+    void reset() { gst_clear_object(&volume_); }
+
+private:
+    static void pad_added(GstElement* demux, GstPad* pad, gpointer data)
+    {
+        if (!g_str_has_prefix(GST_PAD_NAME(pad), "audio_"))
+            return;
+
+        // Select the first audio track. With no audio sink, video-only and
+        // initially muted wallpapers can preroll without an audio server.
+        g_signal_handlers_disconnect_by_data(demux, data);
+        gst_pad_add_probe(pad, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER |
+                                               GST_PAD_PROBE_TYPE_BUFFER_LIST),
+                          start_on_audio, data, nullptr);
+    }
+
+    static GstPadProbeReturn start_on_audio(GstPad* pad, GstPadProbeInfo*, gpointer data)
+    {
+        auto& audio = *static_cast<VideoAudio*>(data);
+        {
+            std::lock_guard lock(audio.mutex_);
+            if (audio.gain_ == 0.0)
+                return GST_PAD_PROBE_DROP;
         }
-    }
-    return true;
-}
 
-struct DemuxPadLinkContext
-{
-    /*
-     * Non-owning: this context is stored as signal data on qtdemux, which is a
-     * child of the pipeline. Holding a strong pipeline reference here creates a
-     * cycle (pipeline -> demux -> signal data -> pipeline), preventing old
-     * GStreamer/NVDEC pipelines from being finalized after video switches.
-     */
-    GstElement* pipeline { nullptr };
-    GstElement** volume_element_slot { nullptr };
-    gchar*      video_path { nullptr };
-    gboolean    audio_linked { FALSE };
-    gboolean    muted { FALSE };
-    gdouble     volume { 1.0 };
+        // Link before this packet is pushed. The pad replays its sticky
+        // caps and segment so audio joins the current video clock without
+        // seeking. Subsequent volume changes reuse the running branch.
+        audio.attach(pad);
+        return GST_PAD_PROBE_REMOVE;
+    }
+
+    void attach(GstPad* pad)
+    {
+        g_autoptr(GError) error = nullptr;
+        GstElement* branch = gst_parse_bin_from_description_full(
+            "queue name=audio_queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 ! "
+            "decodebin ! audioconvert ! audioresample ! volume name=audio_volume ! "
+            "autoaudiosink name=vivid-video-audio-sink",
+            FALSE, nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &error);
+        if (!branch) {
+            g_warning("VividVideoProducer: optional audio unavailable: %s", error->message);
+            return;
+        }
+
+        g_autoptr(GstElement) demux = gst_pad_get_parent_element(pad);
+        g_autoptr(GstObject) pipeline = gst_object_get_parent(GST_OBJECT(demux));
+        g_autoptr(GstElement) queue = gst_bin_get_by_name(GST_BIN(branch), "audio_queue");
+        gst_bin_add(GST_BIN(pipeline), branch);
+        if (!gst_element_sync_state_with_parent(branch) ||
+            !gst_element_link_pads(demux, GST_PAD_NAME(pad), queue, "sink")) {
+            g_warning("VividVideoProducer: failed to link optional audio");
+            gst_element_set_state(branch, GST_STATE_NULL);
+            gst_bin_remove(GST_BIN(pipeline), branch);
+            return;
+        }
+
+        std::lock_guard lock(mutex_);
+        volume_ = gst_bin_get_by_name(GST_BIN(branch), "audio_volume");
+        g_object_set(volume_, "volume", gain_, nullptr);
+        g_message("VividVideoProducer: linked optional audio stream");
+    }
+
+    std::mutex mutex_;
+    double gain_ { 1.0 };
+    GstElement* volume_ { nullptr };
 };
-
-void
-demux_pad_link_context_free(gpointer data, GClosure*)
-{
-    auto* context = static_cast<DemuxPadLinkContext*>(data);
-    if (!context)
-        return;
-
-    g_free(context->video_path);
-    g_free(context);
-}
-
-struct DecodebinPadLinkContext
-{
-    GstElement* audio_convert { nullptr };
-    gchar*      video_path { nullptr };
-};
-
-void
-decodebin_pad_link_context_free(gpointer data, GClosure*)
-{
-    auto* context = static_cast<DecodebinPadLinkContext*>(data);
-    if (!context)
-        return;
-
-    g_clear_object(&context->audio_convert);
-    g_free(context->video_path);
-    g_free(context);
-}
-
-bool
-pad_name_has_prefix(GstPad* pad, const char* prefix)
-{
-    if (!pad || !prefix)
-        return false;
-
-    gchar* name = gst_pad_get_name(pad);
-    const bool matches = name && g_str_has_prefix(name, prefix);
-    g_free(name);
-    return matches;
-}
-
-void audio_decodebin_pad_added(GstElement*, GstPad* pad, gpointer user_data);
-
-bool
-sync_audio_branch_state(const std::vector<GstElement*>& elements)
-{
-    for (GstElement* element : elements) {
-        if (!gst_element_sync_state_with_parent(element)) {
-            g_warning("VividVideoProducer: failed to sync optional audio branch "
-                      "element=%s with parent state",
-                      GST_ELEMENT_NAME(element));
-            return false;
-        }
-    }
-    return true;
-}
-
-bool
-create_optional_audio_branch(DemuxPadLinkContext* context, GstPad* audio_pad)
-{
-    if (!context || !context->pipeline || !audio_pad || context->audio_linked)
-        return false;
-
-    GstElement* audio_queue = make_required_element("queue", "vivid-video-audio-queue");
-    GstElement* audio_decodebin =
-        make_required_element("decodebin", "vivid-video-audio-decodebin");
-    GstElement* audio_convert =
-        make_required_element("audioconvert", "vivid-video-audio-convert");
-    GstElement* audio_resample =
-        make_required_element("audioresample", "vivid-video-audio-resample");
-    GstElement* volume = make_required_element("volume", "audio_volume");
-    GstElement* audio_sink =
-        gst_element_factory_make("autoaudiosink", "vivid-video-audio-sink");
-    if (!audio_sink)
-        audio_sink = make_required_element("fakesink", "vivid-video-audio-sink");
-
-    if (!audio_queue || !audio_decodebin || !audio_convert ||
-        !audio_resample || !volume || !audio_sink) {
-        g_warning("VividVideoProducer: failed to create optional audio branch");
-        g_clear_object(&audio_queue);
-        g_clear_object(&audio_decodebin);
-        g_clear_object(&audio_convert);
-        g_clear_object(&audio_resample);
-        g_clear_object(&volume);
-        g_clear_object(&audio_sink);
-        return false;
-    }
-
-    g_object_set(audio_queue,
-                 "max-size-buffers",
-                 0,
-                 "max-size-bytes",
-                 0,
-                 "max-size-time",
-                 static_cast<guint64>(1000000000),
-                 nullptr);
-    g_object_set(volume,
-                 "mute",
-                 context->muted,
-                 "volume",
-                 context->volume,
-                 nullptr);
-
-    gst_bin_add_many(GST_BIN(context->pipeline),
-                     audio_queue,
-                     audio_decodebin,
-                     audio_convert,
-                     audio_resample,
-                     volume,
-                     audio_sink,
-                     nullptr);
-
-    auto remove_audio_branch = [&]() {
-        gst_element_set_state(audio_queue, GST_STATE_NULL);
-        gst_element_set_state(audio_decodebin, GST_STATE_NULL);
-        gst_element_set_state(audio_convert, GST_STATE_NULL);
-        gst_element_set_state(audio_resample, GST_STATE_NULL);
-        gst_element_set_state(volume, GST_STATE_NULL);
-        gst_element_set_state(audio_sink, GST_STATE_NULL);
-        gst_bin_remove_many(GST_BIN(context->pipeline),
-                            audio_queue,
-                            audio_decodebin,
-                            audio_convert,
-                            audio_resample,
-                            volume,
-                            audio_sink,
-                            nullptr);
-    };
-
-    if (!gst_element_link(audio_queue, audio_decodebin) ||
-        !link_element_sequence({ audio_convert, audio_resample, volume, audio_sink },
-                               "optional audio chain")) {
-        g_warning("VividVideoProducer: failed to link optional audio branch");
-        remove_audio_branch();
-        return false;
-    }
-
-    auto* decodebin_context = g_new0(DecodebinPadLinkContext, 1);
-    decodebin_context->audio_convert = GST_ELEMENT(gst_object_ref(audio_convert));
-    decodebin_context->video_path = g_strdup(context->video_path);
-    g_signal_connect_data(audio_decodebin,
-                          "pad-added",
-                          G_CALLBACK(audio_decodebin_pad_added),
-                          decodebin_context,
-                          decodebin_pad_link_context_free,
-                          GConnectFlags(0));
-
-    /*
-     * Optional audio is created only after qtdemux proves that an audio stream
-     * exists. That keeps video-only MP4 files from carrying an idle sink that
-     * blocks preroll, while still letting audio-capable files join the already
-     * running parent pipeline by synchronizing every new element before the
-     * demux pad starts pushing data into the branch.
-     */
-    if (!sync_audio_branch_state(
-            { audio_queue, audio_decodebin, audio_convert, audio_resample, volume, audio_sink })) {
-        remove_audio_branch();
-        return false;
-    }
-
-    GstPad* sink_pad = gst_element_get_static_pad(audio_queue, "sink");
-    if (!sink_pad) {
-        remove_audio_branch();
-        return false;
-    }
-
-    const GstPadLinkReturn result = gst_pad_link(audio_pad, sink_pad);
-    gst_object_unref(sink_pad);
-    if (result != GST_PAD_LINK_OK) {
-        g_warning("VividVideoProducer: failed to link optional qtdemux audio "
-                  "stream project=%s result=%s",
-                  context->video_path ? context->video_path : "(unknown)",
-                  gst_pad_link_get_name(result));
-        remove_audio_branch();
-        return false;
-    }
-
-    if (context->volume_element_slot) {
-        g_clear_object(context->volume_element_slot);
-        *context->volume_element_slot = GST_ELEMENT(gst_object_ref(volume));
-    }
-    context->audio_linked = TRUE;
-    g_message("VividVideoProducer: linked optional qtdemux audio stream project=%s",
-              context->video_path ? context->video_path : "(unknown)");
-    return true;
-}
-
-void
-demux_pad_added(GstElement*, GstPad* pad, gpointer user_data)
-{
-    auto* context = static_cast<DemuxPadLinkContext*>(user_data);
-    if (!context || !pad)
-        return;
-
-    if (pad_name_has_prefix(pad, "audio_"))
-        create_optional_audio_branch(context, pad);
-}
-
-void
-audio_decodebin_pad_added(GstElement*, GstPad* pad, gpointer user_data)
-{
-    auto* context = static_cast<DecodebinPadLinkContext*>(user_data);
-    if (!context || !pad || !context->audio_convert)
-        return;
-
-    GstPad* sink_pad = gst_element_get_static_pad(context->audio_convert, "sink");
-    if (!sink_pad)
-        return;
-
-    if (gst_pad_is_linked(sink_pad)) {
-        gst_object_unref(sink_pad);
-        return;
-    }
-
-    const GstPadLinkReturn result = gst_pad_link(pad, sink_pad);
-    if (result != GST_PAD_LINK_OK) {
-        gchar* caps_text = nullptr;
-        GstCaps* caps = gst_pad_get_current_caps(pad);
-        if (!caps)
-            caps = gst_pad_query_caps(pad, nullptr);
-        if (caps) {
-            caps_text = gst_caps_to_string(caps);
-            gst_caps_unref(caps);
-        }
-        g_warning("VividVideoProducer: failed to link decoded audio pad "
-                  "project=%s caps=%s result=%s",
-                  context->video_path ? context->video_path : "(unknown)",
-                  caps_text ? caps_text : "(unknown)",
-                  gst_pad_link_get_name(result));
-        g_free(caps_text);
-    }
-
-    gst_object_unref(sink_pad);
-}
 
 } // namespace
 
@@ -990,14 +801,12 @@ struct _VividVideoProducer
 
     bool playing { true };
     bool looping { true };
-    bool muted { false };
-    double volume { 1.0 };
+    VideoAudio audio;
     VideoFillMode fill_mode { VideoFillMode::Cover };
     int fps { 30 };
 
     GstElement* pipeline { nullptr };
     GstElement* appsink { nullptr };
-    GstElement* volume_element { nullptr };
     GAsyncQueue* messages { nullptr };
     bool pipeline_failed { false };
     bool logged_waiting_for_sample { false };
@@ -1044,7 +853,7 @@ stop_pipeline(VividVideoProducer* self)
     }
 
     gst_clear_object(&self->appsink);
-    gst_clear_object(&self->volume_element);
+    self->audio.reset();
     gst_clear_object(&self->pipeline);
     g_clear_pointer(&self->messages, g_async_queue_unref);
     self->pipeline_failed = false;
@@ -1070,20 +879,6 @@ reset_vulkan(VividVideoProducer* self)
     self->height = 0;
     self->render_scale = 1.0;
     self->logged_first_upload = false;
-}
-
-void
-apply_audio_state(VividVideoProducer* self)
-{
-    if (!self || !self->volume_element)
-        return;
-
-    g_object_set(self->volume_element,
-                 "mute",
-                 self->muted,
-                 "volume",
-                 self->volume,
-                 nullptr);
 }
 
 GstStateChangeReturn
@@ -1230,22 +1025,7 @@ start_pipeline(VividVideoProducer* self)
     if (!self->pipeline)
         return false;
 
-    // Create the optional audio branch only after qtdemux exposes an audio
-    // track. An unconnected audio sink would block video-only preroll.
-    g_autoptr(GstElement) demux = gst_bin_get_by_name(GST_BIN(self->pipeline), "demux");
-    auto* demux_context = g_new0(DemuxPadLinkContext, 1);
-    demux_context->pipeline = self->pipeline;
-    demux_context->volume_element_slot = &self->volume_element;
-    demux_context->video_path = g_strdup(self->video_path.c_str());
-    demux_context->muted = self->muted;
-    demux_context->volume = self->volume;
-    g_signal_connect_data(demux,
-                          "pad-added",
-                          G_CALLBACK(demux_pad_added),
-                          demux_context,
-                          demux_pad_link_context_free,
-                          GConnectFlags(0));
-
+    self->audio.listen(self->pipeline);
     self->appsink = gst_bin_get_by_name(GST_BIN(self->pipeline), "sink");
     gst_base_sink_set_last_sample_enabled(GST_BASE_SINK(self->appsink), TRUE);
     self->messages = g_async_queue_new_full([](gpointer message) {
@@ -1763,8 +1543,6 @@ vivid_video_producer_configure(VividVideoProducer* self,
 
     self->video_path = next_path;
     self->render_device = next_render_device;
-    self->muted = !!muted;
-    self->volume = std::clamp(volume, 0.0, 1.0);
     self->fill_mode = parse_fill_mode(fill_mode);
     self->fps = std::clamp(fps, 5, 240);
 
@@ -1799,7 +1577,7 @@ vivid_video_producer_configure(VividVideoProducer* self,
         return FALSE;
     }
 
-    apply_audio_state(self);
+    self->audio.set_level(muted, volume);
     apply_playback_state(self);
     return TRUE;
 }
@@ -1812,9 +1590,7 @@ vivid_video_producer_set_audio_state(VividVideoProducer* self,
     if (!self)
         return;
 
-    self->muted = !!muted;
-    self->volume = std::clamp(volume, 0.0, 1.0);
-    apply_audio_state(self);
+    self->audio.set_level(muted, volume);
 }
 
 void
