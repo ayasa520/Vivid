@@ -18,6 +18,8 @@ VividDisplayConsumerReceiver*
 vivid_display_consumer_receiver_new(GSocketConnection* connection);
 
 gboolean vivid_display_consumer_receiver_start(VividDisplayConsumerReceiver* self);
+void     vivid_display_consumer_receiver_drain(VividDisplayConsumerReceiver* self,
+                                              const gchar*                  render_node);
 void     vivid_display_consumer_receiver_stop(VividDisplayConsumerReceiver* self);
 gboolean vivid_display_consumer_receiver_get_running(VividDisplayConsumerReceiver* self);
 

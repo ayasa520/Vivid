@@ -10,6 +10,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GioUnix from 'gi://GioUnix?version=2.0';
 import GLib from 'gi://GLib';
+import GLibUnix from 'gi://GLibUnix?version=2.0';
 import Gtk from 'gi://Gtk?version=4.0';
 import cairo from 'cairo';
 import system from 'system';
@@ -59,6 +60,7 @@ import {
 } from './protocol-meta.js';
 import { J } from './protocol-json-fields.js';
 
+const SIGTERM = 15;
 const APPLICATION_ID = 'dev.rikka.VividWallpaper.Helper';
 const TITLE_PREFIX = `@${APPLICATION_ID}!`;
 const PROTOCOL_NAME = VIVID_DISPLAY_PROTOCOL_NAME;
@@ -2622,6 +2624,7 @@ class DisplayConnection {
         this._outputsByConsumerId = new Map();
         this._pendingLayout = null;
         this._outputsByBackendId = new Map();
+        this._producerRenderNode = null;
         this._socketClient = null;
         this._connection = null;
         this._output = null;
@@ -2686,6 +2689,8 @@ class DisplayConnection {
 
     stop() {
         this._clearReconnect();
+        if (this._producerRenderNode)
+            this._receiver?.drain(this._producerRenderNode);
         this._mediaRuntime.stop();
         try {
             this._cancellable.cancel();
@@ -2825,6 +2830,7 @@ class DisplayConnection {
         for (const output of this._outputs)
             output.clear();
         this._outputsByBackendId.clear();
+        this._producerRenderNode = null;
 
         try {
             this._connection?.close(null);
@@ -3186,6 +3192,8 @@ class DisplayConnection {
             return;
         }
 
+        // All outputs on the connection share the producer's synchronization device.
+        this._producerRenderNode = payload.producerRenderNode;
         output.bindBuffers(payload, decoded.text, fdList);
     }
 
@@ -3278,7 +3286,8 @@ class StdinBridge {
             }
 
             if (line === null || length === 0) {
-                log('stdin closed');
+                // The pipe also closes when Shell exits without disabling the extension.
+                app.quit();
                 return;
             }
 
@@ -3296,11 +3305,18 @@ class StdinBridge {
 const opts = parseArgs(ARGV);
 const app = new Gtk.Application({
     application_id: APPLICATION_ID,
-    flags: Gio.ApplicationFlags.FLAGS_NONE,
+    // A new extension instance owns its own stdin and display connection
+    // even if the previous helper is still releasing its last frame.
+    flags: Gio.ApplicationFlags.NON_UNIQUE,
 });
 
 let displayConnection = null;
 let stdinBridge = null;
+
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, SIGTERM, () => {
+    app.quit();
+    return GLib.SOURCE_REMOVE;
+});
 
 app.connect('activate', application => {
     const display = Gdk.Display.get_default();

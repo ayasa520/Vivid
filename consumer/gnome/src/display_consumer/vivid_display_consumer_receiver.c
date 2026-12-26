@@ -2,6 +2,7 @@
 
 #include "vivid_display_consumer_receiver.h"
 
+#include "vivid_drm_sync.h"
 #include "../protocol/vivid_display_protocol.h"
 
 #include <errno.h>
@@ -302,6 +303,25 @@ vivid_display_consumer_receiver_start(VividDisplayConsumerReceiver* self)
                                          g_object_ref(self),
                                          g_object_unref);
     return self->source_id != 0;
+}
+
+void
+vivid_display_consumer_receiver_drain(VividDisplayConsumerReceiver* self,
+                                      const gchar*                  render_node)
+{
+    g_return_if_fail(VIVID_DISPLAY_CONSUMER_IS_RECEIVER(self));
+
+    /* Application shutdown runs on the receiver's main context. Complete
+     * unread releases without dispatching another frame into a closing window. */
+    const int fd = vivid_drm_sync_open(render_node);
+    if (fd < 0) {
+        g_warning("Cannot open %s for pending frame releases: %s", render_node, g_strerror(-fd));
+        return;
+    }
+    const int rc = vivid_drm_sync_drain(self->socket_fd, self->recv_state, fd);
+    close(fd);
+    if (rc < 0)
+        g_warning("Cannot release queued display frames: %s", g_strerror(-rc));
 }
 
 void

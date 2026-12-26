@@ -17,6 +17,7 @@ const extensionDir = GLib.path_get_dirname(GLib.path_get_dirname(moduleDir));
 const helperPath = GLib.build_filenamev([extensionDir, 'shell', 'helper', 'display-helper.js']);
 const HELPER_WRITE_WARN_USEC = 50_000;
 const HELPER_RESTART_DELAY_MS = 1000;
+const SIGTERM = 15;
 
 const resolveExtensionPath = path => {
     if (!path || GLib.path_is_absolute(path))
@@ -35,25 +36,6 @@ const prependEnv = (launcher, name, value) => {
 const defaultSocketPath = () => {
     const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR') || GLib.get_tmp_dir();
     return GLib.build_filenamev([runtimeDir, 'vivid', 'display-v1.sock']);
-};
-
-const bytesToProcArgs = bytes => {
-    const data = bytes.get_data();
-    const args = [];
-    let start = 0;
-    for (let i = 0; i <= data.length; i++) {
-        if (i < data.length && data[i] !== 0)
-            continue;
-
-        if (i > start) {
-            let arg = '';
-            for (let j = start; j < i; j++)
-                arg += String.fromCharCode(data[j]);
-            args.push(arg);
-        }
-        start = i + 1;
-    }
-    return args;
 };
 
 const isImportantHelperLine = line =>
@@ -112,7 +94,6 @@ export class DisplayHelperService {
         this.socketPath = socketPath || defaultSocketPath();
         this._subprocess = null;
         this._stdin = null;
-        this._stdout = null;
         this._stdoutStream = null;
         this._cancellable = new Gio.Cancellable();
         this._started = false;
@@ -120,7 +101,6 @@ export class DisplayHelperService {
         this._writePending = false;
         this._restartSourceId = 0;
         this._runSerial = 0;
-        this._helperPid = null;
         this._monitorsChangedId = 0;
         this._outputLayoutJson = '[]';
     }
@@ -134,7 +114,6 @@ export class DisplayHelperService {
         if (this._cancellable.is_cancelled())
             this._cancellable = new Gio.Cancellable();
         this._connectMonitorSignals();
-        this._reapStaleHelpers('startup');
         this._spawn();
     }
 
@@ -148,18 +127,14 @@ export class DisplayHelperService {
         } catch (_e) {
         }
 
-        const subprocess = this._subprocess;
-        const helperPid = this._helperPid;
+        // Let the helper return outstanding frames before dropping its windows.
+        // Gio targets the process we launched even during a quick disable/enable.
+        this._subprocess?.send_signal(SIGTERM);
         this._writeQueue = [];
         this._writePending = false;
         this._stdin = null;
-        this._stdout = null;
         this._stdoutStream = null;
         this._subprocess = null;
-        this._helperPid = null;
-
-        this._terminateSubprocess(subprocess, helperPid, 'service-stop');
-        this._reapStaleHelpers('service-stop');
     }
 
     sendPointerEvent(event) {
@@ -212,10 +187,8 @@ export class DisplayHelperService {
         try {
             const subprocess = launcher.spawnv(argv);
             this._subprocess = subprocess;
-            this._helperPid = subprocess.get_identifier?.() ?? null;
             this._stdin = subprocess.get_stdin_pipe();
-            this._stdout = subprocess.get_stdout_pipe();
-            this._stdoutStream = Gio.DataInputStream.new(this._stdout);
+            this._stdoutStream = Gio.DataInputStream.new(subprocess.get_stdout_pipe());
             this._readOutput();
             subprocess.wait_async(this._cancellable, (process, result) => {
                 try {
@@ -225,10 +198,8 @@ export class DisplayHelperService {
 
                 if (this._subprocess === process) {
                     this._stdin = null;
-                    this._stdout = null;
                     this._stdoutStream = null;
                     this._subprocess = null;
-                    this._helperPid = null;
                 }
 
                 /*
@@ -243,7 +214,7 @@ export class DisplayHelperService {
                     this._scheduleSpawnRetry('helper-exited', runSerial);
                 }
             });
-            logger.warn(`display helper started pid=${this._helperPid ?? 'unknown'} ` +
+            logger.warn(`display helper started pid=${subprocess.get_identifier() ?? 'unknown'} ` +
                 `socket=${this.socketPath} outputs=${outputs.length}`);
         } catch (error) {
             logger.warn(`failed to start display helper: ${error}`);
@@ -443,81 +414,5 @@ export class DisplayHelperService {
         } catch (_e) {
         }
         this._restartSourceId = 0;
-    }
-
-    _terminateSubprocess(subprocess, pid, reason) {
-        if (!subprocess)
-            return;
-
-        try {
-            logger.warn(`display helper stop requested pid=${pid ?? 'unknown'} reason=${reason}`);
-            subprocess.force_exit();
-        } catch (error) {
-            logger.warn(`display helper stop failed pid=${pid ?? 'unknown'} reason=${reason}: ${error}`);
-        }
-    }
-
-    _reapStaleHelpers(reason) {
-        const procDir = Gio.File.new_for_path('/proc');
-        if (!procDir.query_exists(null))
-            return;
-
-        let enumerator;
-        try {
-            enumerator = procDir.enumerate_children(
-                'standard::name',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-        } catch (error) {
-            logger.warn(`display helper stale scan failed reason=${reason}: ${error}`);
-            return;
-        }
-
-        /*
-         * A helper can outlive the service object if GNOME Shell reloads the
-         * extension while async subprocess callbacks are still pending. The
-         * match is intentionally narrow: only a gjs command line containing this
-         * exact installed helper path is reaped, so unrelated gjs services and
-         * producer-side processes are left alone.
-         */
-        let info;
-        while ((info = enumerator.next_file(null))) {
-            const pid = info.get_name();
-            if (!/^\d+$/.test(pid))
-                continue;
-
-            const cmdlineFile = Gio.File.new_for_path(GLib.build_filenamev(['/proc', pid, 'cmdline']));
-            if (!cmdlineFile.query_exists(null))
-                continue;
-
-            let args;
-            try {
-                const [bytes] = cmdlineFile.load_bytes(null);
-                args = bytesToProcArgs(bytes);
-            } catch (_e) {
-                continue;
-            }
-
-            if (!args.includes(helperPath))
-                continue;
-
-            try {
-                const proc = new Gio.Subprocess({
-                    argv: ['/bin/kill', '-KILL', pid],
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait(null);
-                logger.warn(`reaped stale display helper pid=${pid} reason=${reason}`);
-            } catch (error) {
-                logger.warn(`failed to reap stale display helper pid=${pid} reason=${reason}: ${error}`);
-            }
-        }
-
-        try {
-            enumerator.close(null);
-        } catch (_e) {
-        }
     }
 }
