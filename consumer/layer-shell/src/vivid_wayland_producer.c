@@ -539,6 +539,8 @@ handle_output_accepted(VividWaylandApp* app, json_object* object)
         return;
     }
     output->producer_output_id = output_id;
+    if (!json_bool_default(object, VIVID_JSON_OUTPUT_ACCEPTED_ACTIVE, true))
+        vivid_wayland_output_clear(output);
     vivid_wayland_log("output accepted consumer=%u output=%u name=%s",
                       consumer_id,
                       output_id,
@@ -735,10 +737,12 @@ handle_set_config(VividWaylandApp* app, json_object* object)
         vivid_wayland_warn("SET_CONFIG for unknown output=%u", output_id);
         return;
     }
-    /* Inactive configuration is sent after UNBIND has retired the pool. It has
-     * no live generation whose source and destination rectangles can be set. */
-    if (!json_bool_default(object, VIVID_JSON_SET_CONFIG_ACTIVE, true))
+    /* Keep the last frame across pool replacement. Explicit deactivation
+     * ends presentation even if UNBIND has already retired the generation. */
+    if (!json_bool_default(object, VIVID_JSON_SET_CONFIG_ACTIVE, true)) {
+        vivid_wayland_output_clear(output);
         return;
+    }
 
     VividWaylandGeneration* generation = generation_id ? find_generation(output, generation_id)
                                                        : NULL;

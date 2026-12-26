@@ -432,6 +432,21 @@ present_timeout_ms(const VividWaylandApp* app)
     return timeout_ms;
 }
 
+/* A configured surface stays mapped so it can receive size changes even
+ * without a wallpaper. Only painted content should obscure or intercept
+ * input to the desktop below it. Both regions take effect on the next swap. */
+static void
+set_wallpaper_regions(VividWaylandOutput* output, bool visible)
+{
+    struct wl_region* region = wl_compositor_create_region(output->app->compositor);
+    if (visible)
+        wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_input_region(output->surface, region);
+    wl_surface_set_opaque_region(output->surface, region);
+    wl_region_destroy(region);
+    output->showing_wallpaper = visible;
+}
+
 static void
 flush_pending_swaps(VividWaylandApp* app)
 {
@@ -573,6 +588,8 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     }
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_frame = false;
+    if (!output->showing_wallpaper)
+        set_wallpaper_regions(output, true);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
 }
@@ -587,10 +604,19 @@ draw_clear_placeholder(VividWaylandOutput* output)
         return;
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
-    const VividWaylandLayout placeholder = { .clear_color = { 0.02f, 0.02f, 0.04f, 1.0f } };
+    const VividWaylandLayout placeholder = { 0 };
     vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, &placeholder);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
+}
+
+void
+vivid_wayland_output_clear(VividWaylandOutput* output)
+{
+    if (!output->showing_wallpaper)
+        return;
+    set_wallpaper_regions(output, false);
+    draw_clear_placeholder(output);
 }
 
 static void
@@ -709,15 +735,7 @@ setup_layer_surface(VividWaylandOutput* output)
     zwlr_layer_surface_v1_set_exclusive_zone(output->layer_surface, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(output->layer_surface, 0);
 
-    struct wl_region* input = wl_compositor_create_region(app->compositor);
-    wl_region_add(input, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_input_region(output->surface, input);
-    wl_region_destroy(input);
-
-    struct wl_region* opaque = wl_compositor_create_region(app->compositor);
-    wl_region_add(opaque, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_opaque_region(output->surface, opaque);
-    wl_region_destroy(opaque);
+    set_wallpaper_regions(output, false);
 
     if (app->viewporter)
         output->viewport = wp_viewporter_get_viewport(app->viewporter, output->surface);

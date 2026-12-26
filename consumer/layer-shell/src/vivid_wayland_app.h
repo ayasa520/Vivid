@@ -95,6 +95,7 @@ typedef struct VividWaylandOutput {
     bool wl_done;
     bool configured;
     bool registered;
+    bool showing_wallpaper;
     bool layer_closed;
     bool destroyed;
 
@@ -186,6 +187,7 @@ void vivid_wayland_app_finish(VividWaylandApp* app);
 
 void vivid_wayland_app_request_stop(VividWaylandApp* app);
 void vivid_wayland_output_present(VividWaylandOutput* output);
+void vivid_wayland_output_clear(VividWaylandOutput* output);
 void vivid_wayland_output_ensure_egl(VividWaylandOutput* output);
 void vivid_wayland_output_destroy_layer(VividWaylandOutput* output);
 VividWaylandOutput* vivid_wayland_app_find_output_by_producer_id(VividWaylandApp* app,
