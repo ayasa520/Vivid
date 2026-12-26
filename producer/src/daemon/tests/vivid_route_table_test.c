@@ -62,11 +62,49 @@ test_connector_identity(void)
     vivid_route_detach(&a);
 }
 
+static void
+test_disconnect_policy(void)
+{
+    g_autoptr(GPtrArray) routes = g_ptr_array_new();
+    g_autoptr(GPtrArray) outputs = g_ptr_array_new();
+    RenderRoute route = { .outputs = outputs, .clone_route = TRUE };
+    g_ptr_array_add(routes, &route);
+    Output a = { .policy = { .global_mute = TRUE, .global_stop = TRUE } };
+    Output b = { .policy = { .route_pause = TRUE } };
+    vivid_route_attach(&route, &a);
+    vivid_route_attach(&route, &b);
+
+    VividRoutePolicy policy = vivid_route_update_policy(routes);
+    g_assert_true(policy.mute && policy.stop && policy.pause);
+    g_assert_true(policy.route_pause_changed);
+    vivid_route_detach(&a);
+    policy = vivid_route_update_policy(routes);
+    g_assert_false(policy.mute || policy.stop);
+    g_assert_true(policy.pause && route.policy_paused);
+    g_assert_false(policy.route_pause_changed);
+
+    vivid_route_detach(&b);
+    policy = vivid_route_update_policy(routes);
+    g_assert_false(policy.pause || route.policy_paused);
+    g_assert_true(policy.route_pause_changed);
+
+    route.clone_route = FALSE;
+    vivid_route_attach(&route, &b);
+    policy = vivid_route_update_policy(routes);
+    g_assert_false(policy.pause);
+    g_assert_true(route.policy_paused);
+    vivid_route_detach(&b);
+    policy = vivid_route_update_policy(routes);
+    g_assert_false(policy.pause || route.policy_paused);
+    g_assert_true(policy.route_pause_changed);
+}
+
 int
 main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/routes/membership", test_membership);
     g_test_add_func("/routes/connector-identity", test_connector_identity);
+    g_test_add_func("/routes/disconnect-policy", test_disconnect_policy);
     return g_test_run();
 }

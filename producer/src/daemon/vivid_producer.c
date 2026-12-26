@@ -5511,12 +5511,6 @@ json_node_get_sample_value(JsonNode* node)
     return 0.0;
 }
 
-static void producer_commit_policy_state(Producer* producer,
-                                         gboolean    old_mute,
-                                         gboolean    old_pause,
-                                         gboolean    old_stop,
-                                         gboolean    route_policy_changed);
-
 static const gchar*
 vivid_auto_action_name(VividAutoAction action)
 {
@@ -5613,56 +5607,30 @@ producer_log_window_state_trace(Producer* producer,
 }
 
 static void
-producer_synthesize_policy_from_outputs(Producer* producer)
+producer_refresh_window_policy(Producer* producer, gboolean outputs_changed)
 {
-    gboolean mute = FALSE;
-    gboolean pause = FALSE;
-    gboolean stop = FALSE;
-    gboolean route_policy_changed = FALSE;
-    const gboolean old_mute = producer->policy_muted;
-    const gboolean old_pause = producer->policy_paused;
-    const gboolean old_stop = producer->policy_stopped;
+    const VividRoutePolicy policy = vivid_route_update_policy(producer->routes);
+    const gboolean mute_changed = producer->policy_muted != policy.mute;
+    const gboolean resume = (producer->policy_paused && !policy.pause) ||
+        (producer->policy_stopped && !policy.stop);
+    const gboolean changed = mute_changed || policy.route_pause_changed ||
+        producer->policy_paused != policy.pause || producer->policy_stopped != policy.stop;
 
-    for (guint i = 0; i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        for (guint j = 0; j < route->outputs->len; j++) {
-            const Output* output = g_ptr_array_index(route->outputs, j);
-            const VividPolicyContribution* policy = &output->policy;
-            mute |= policy->global_mute || policy->action == VIVID_AUTO_ACTION_MUTE;
-            stop |= policy->global_stop || policy->action >= VIVID_AUTO_ACTION_STOP;
-            pause |= policy->global_pause;
-        }
+    if (changed) {
+        producer->policy_muted = policy.mute;
+        producer->policy_paused = policy.pause;
+        producer->policy_stopped = policy.stop;
+        g_message("VividProducer: policy state mute=%s pause=%s stop=%s",
+                  policy.mute ? "true" : "false",
+                  policy.pause ? "true" : "false",
+                  policy.stop ? "true" : "false");
     }
-
-    for (guint i = 0; i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        gboolean route_paused = pause;
-        VividAutoAction route_action = VIVID_AUTO_ACTION_NONE;
-        for (guint j = 0; j < route->outputs->len; j++) {
-            const Output* output = g_ptr_array_index(route->outputs, j);
-            route_action = route->clone_route && j > 0
-                ? vivid_auto_action_max(route_action, output->policy.action)
-                : output->policy.action;
-            route_paused |= output->policy.route_pause;
-        }
-        if (route->clone_route)
-            pause |= route_paused;
-
-        route->synthesized_action = route_action;
-        /* Compare the final decision with the previous one. Clearing each route
-         * before aggregation turns every report of an ongoing pause into a change. */
-        route_policy_changed |= route->policy_paused != route_paused;
-        route->policy_paused = route_paused;
-    }
-
-    producer->policy_muted = mute;
-    producer->policy_paused = pause;
-    producer->policy_stopped = stop;
-    producer_commit_policy_state(producer,
-                                 old_mute,
-                                 old_pause,
-                                 old_stop,
-                                 route_policy_changed);
+    if (mute_changed)
+        producer_apply_config_to_renderers(producer);
+    if (changed || outputs_changed)
+        producer_apply_playback_policy(producer);
+    if (resume)
+        producer_rebind_all_outputs(producer);
 }
 
 static void
@@ -5706,33 +5674,8 @@ client_evaluate_window_policy(Client* client)
                                                     &facts->session);
     }
 
-    producer_synthesize_policy_from_outputs(producer);
+    producer_refresh_window_policy(producer, FALSE);
     producer_log_window_state_trace(producer, client, facts);
-}
-
-static void
-producer_commit_policy_state(Producer* producer,
-                             gboolean    old_mute,
-                             gboolean    old_pause,
-                             gboolean    old_stop,
-                             gboolean    route_policy_changed)
-{
-    const gboolean mute = producer->policy_muted;
-    const gboolean pause = producer->policy_paused;
-    const gboolean stop = producer->policy_stopped;
-
-    if (old_mute == mute && old_pause == pause && old_stop == stop && !route_policy_changed)
-        return;
-
-    g_message("VividProducer: policy state mute=%s pause=%s stop=%s",
-              mute ? "true" : "false",
-              pause ? "true" : "false",
-              stop ? "true" : "false");
-    if (old_mute != mute)
-        producer_apply_config_to_renderers(producer);
-    producer_apply_playback_policy(producer);
-    if ((old_pause && !pause) || (old_stop && !stop))
-        producer_rebind_all_outputs(producer);
 }
 
 static void
@@ -7243,9 +7186,15 @@ client_free(Client* client)
     vivid_consumer_dmabuf_caps_free(client->dmabuf_caps);
     vivid_unbind_ack_tracker_clear(&client->unbind_acks);
     g_clear_pointer(&client->cached_window_facts_json, json_object_unref);
+    const gboolean had_outputs = client->outputs->len > 0;
     g_ptr_array_unref(client->outputs);
-    if (producer) {
-        producer_apply_playback_policy(producer);
+    if (producer && had_outputs) {
+        /* A disconnected consumer will never send a final window-state event.
+         * Drop its votes before a reconnect can inherit a pause or stop. */
+        if (producer->shutdown_requested)
+            producer_apply_playback_policy(producer);
+        else
+            producer_refresh_window_policy(producer, TRUE);
         producer_prune_unused_routes(producer);
         producer_sync_route_frame_sources(producer);
     }

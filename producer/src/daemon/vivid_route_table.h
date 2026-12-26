@@ -112,6 +112,15 @@ struct _RenderRoute
     guint   orphan_reap_source_id;
 };
 
+typedef struct
+{
+    gboolean mute;
+    gboolean pause;
+    gboolean stop;
+    gboolean route_pause_changed;
+} VividRoutePolicy;
+
+VividRoutePolicy vivid_route_update_policy(const GPtrArray* routes);
 RenderRoute* vivid_route_find_independent(const GPtrArray* routes, const Output* output);
 void vivid_route_attach(RenderRoute* route, Output* output);
 void vivid_route_detach(Output* output);

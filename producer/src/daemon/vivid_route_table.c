@@ -39,3 +39,36 @@ vivid_route_attach(RenderRoute* route, Output* output)
     g_ptr_array_add(route->outputs, output);
     output->route = route;
 }
+
+VividRoutePolicy
+vivid_route_update_policy(const GPtrArray* routes)
+{
+    VividRoutePolicy policy = { 0 };
+    /* Pause-per-monitor affects the whole shared renderer on a clone. Gather
+     * global decisions first so route order cannot affect the result. */
+    for (guint i = 0; i < routes->len; i++) {
+        const RenderRoute* route = g_ptr_array_index(routes, i);
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            policy.mute |= output->policy.global_mute;
+            policy.stop |= output->policy.global_stop;
+            policy.pause |= output->policy.global_pause ||
+                (route->clone_route && output->policy.route_pause);
+        }
+    }
+
+    for (guint i = 0; i < routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(routes, i);
+        gboolean paused = policy.pause;
+        VividAutoAction action = VIVID_AUTO_ACTION_NONE;
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            action = MAX(action, output->policy.action);
+            paused |= output->policy.route_pause;
+        }
+        policy.route_pause_changed |= route->policy_paused != paused;
+        route->policy_paused = paused;
+        route->synthesized_action = action;
+    }
+    return policy;
+}
