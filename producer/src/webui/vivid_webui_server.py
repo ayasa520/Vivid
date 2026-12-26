@@ -195,6 +195,10 @@ def producer_control(socket_path, control_opcode, payload=None):
             raise RuntimeError(f"expected WELCOME, got opcode {opcode}")
 
         sock.sendall(encode_control_frame(control_opcode, payload))
+        if control_opcode == CONTROL_SET_STATE:
+            # The producer waits for every renderer's first frame before replying.
+            # Allow the three 60 s startup stages plus worker shutdown and HELLO.
+            sock.settimeout(3 * 60 + 20)
 
         for _ in range(32):
             opcode, body = read_frame(sock)
