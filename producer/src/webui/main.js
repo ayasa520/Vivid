@@ -3275,7 +3275,21 @@ function visibleProjects() {
   return projects;
 }
 
-function createProjectCard(project, index) {
+// Native lazy loading can fetch several screens of animated previews. Keep
+// about one extra row ready in both the scrolling grid and the mobile page.
+const previewRowHeight = 280;
+const previewMargin = `${previewRowHeight}px 0px`;
+const previewObserver = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (!isIntersecting)
+      continue;
+    previewObserver.unobserve(target);
+    target.src = target.dataset.src;
+    delete target.dataset.src;
+  }
+}, {rootMargin: previewMargin, scrollMargin: previewMargin});
+
+function createProjectCard(project, index, initialPreviews) {
   const card = document.createElement('article');
   card.className = 'project-card';
   card.dataset.projectPath = project.path;
@@ -3291,10 +3305,16 @@ function createProjectCard(project, index) {
   if (project.previewPath) {
     const image = document.createElement('img');
     image.alt = '';
-    image.loading = index < 12 ? 'eager' : 'lazy';
     image.decoding = 'async';
-    image.fetchPriority = index < 12 ? 'high' : 'low';
-    image.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    const url = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    if (index < initialPreviews || !('scrollMargin' in previewObserver)) {
+      image.loading = index < initialPreviews ? 'eager' : 'lazy';
+      image.fetchPriority = index < 12 ? 'high' : 'low';
+      image.src = url;
+    } else {
+      image.dataset.src = url;
+      previewObserver.observe(image);
+    }
     thumb.append(image);
   } else {
     const fallback = document.createElement('div');
@@ -3336,6 +3356,7 @@ function createProjectCard(project, index) {
 function cancelProjectRender() {
   cancelIdleWork(app.projectRenderHandle);
   app.projectRenderHandle = null;
+  previewObserver.disconnect();
 }
 
 function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadline = null) {
@@ -3350,13 +3371,15 @@ function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadli
    * remains responsive while the visual design stays unchanged.
    */
   const fragment = document.createDocumentFragment();
+  // Let the browser start the first screen before the observer's first callback.
+  const initialPreviews = wideBrowseQuery.matches ? 8 * Math.ceil(innerHeight / previewRowHeight) : 12;
   let index = startIndex;
   let rendered = 0;
   const hasIdleBudget = () =>
     deadline && !deadline.didTimeout && typeof deadline.timeRemaining === 'function' && deadline.timeRemaining() > 4;
 
   while (index < projects.length) {
-    fragment.append(createProjectCard(projects[index], index));
+    fragment.append(createProjectCard(projects[index], index, initialPreviews));
     index++;
     rendered++;
     if (rendered >= projectRenderBatchSize && !hasIdleBudget())
