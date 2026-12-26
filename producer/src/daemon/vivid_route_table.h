@@ -114,6 +114,9 @@ typedef struct
     gboolean route_pause_changed;
 } VividRoutePolicy;
 
+VividWindowFacts* vivid_outputs_evaluate_policy(const GPtrArray*           outputs,
+                                               const VividProducerConfig* config,
+                                               JsonObject*                report);
 VividRoutePolicy vivid_route_update_policy(const GPtrArray* routes);
 RenderRoute* vivid_route_find_independent(const GPtrArray* routes, const Output* output);
 void vivid_route_attach(RenderRoute* route, Output* output);

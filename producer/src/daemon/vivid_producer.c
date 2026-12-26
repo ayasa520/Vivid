@@ -4399,62 +4399,6 @@ parse_json_object(const guint8* body, gsize body_len, JsonParser** out_parser)
     return json_node_get_object(root);
 }
 
-static VividOutputIndexEntry*
-client_build_output_index_entries(Client* client, guint* n_entries_out)
-{
-    if (!client || !client->outputs || client->outputs->len == 0) {
-        if (n_entries_out)
-            *n_entries_out = 0;
-        return NULL;
-    }
-
-    const guint n_entries = client->outputs->len;
-    VividOutputIndexEntry* entries = g_new0(VividOutputIndexEntry, n_entries);
-    for (guint i = 0; i < n_entries; i++) {
-        Output* output = g_ptr_array_index(client->outputs, i);
-        entries[i].monitor_index = output ? output->monitor_index : 0;
-        entries[i].output_id = output ? output->output_id : 0;
-        entries[i].display_key = output ? output->display_key : NULL;
-    }
-
-    if (n_entries_out)
-        *n_entries_out = n_entries;
-    return entries;
-}
-
-static void
-client_reset_window_state_flags(Client* client)
-{
-    if (!client || !client->outputs)
-        return;
-
-    for (guint i = 0; i < client->outputs->len; i++) {
-        Output* output = g_ptr_array_index(client->outputs, i);
-        if (!output)
-            continue;
-
-        output->window_state_flags = 0;
-        vivid_auto_policy_contribution_clear(&output->policy);
-    }
-}
-
-static void
-client_apply_window_facts_to_outputs(Client* client, const VividWindowFacts* facts)
-{
-    if (!client || !facts || !facts->outputs)
-        return;
-
-    for (guint i = 0; i < facts->outputs->len; i++) {
-        const VividOutputWindowFacts* entry =
-            &g_array_index(facts->outputs, VividOutputWindowFacts, i);
-        Output* output = producer_find_output_by_id(client->producer, entry->output_id);
-        if (!output || output->client != client)
-            continue;
-
-        output->window_state_flags = entry->flags;
-    }
-}
-
 static gdouble
 json_node_get_sample_value(JsonNode* node)
 {
@@ -4488,7 +4432,6 @@ vivid_auto_action_name(VividAutoAction action)
 
 static void
 producer_log_window_state_trace(Producer* producer,
-                                Client*    reporting_client,
                                 const VividWindowFacts* facts)
 {
     static gchar* last_fingerprint = NULL;
@@ -4555,8 +4498,6 @@ producer_log_window_state_trace(Producer* producer,
                            producer->policy_paused ? "true" : "false",
                            producer->policy_stopped ? "true" : "false");
 
-    (void)reporting_client;
-
     if (!last_fingerprint ||
         g_strcmp0(last_fingerprint, fingerprint->str) != 0) {
         g_message("%s", detail->str);
@@ -4565,8 +4506,15 @@ producer_log_window_state_trace(Producer* producer,
     }
 }
 
-static void
-producer_refresh_window_policy(Producer* producer, gboolean outputs_changed)
+typedef struct
+{
+    gboolean changed;
+    gboolean mute_changed;
+    gboolean resume;
+} WindowPolicyChange;
+
+static WindowPolicyChange
+producer_update_window_policy(Producer* producer)
 {
     const VividRoutePolicy policy = vivid_route_update_policy(producer->routes);
     const gboolean mute_changed = producer->policy_muted != policy.mute;
@@ -4584,57 +4532,56 @@ producer_refresh_window_policy(Producer* producer, gboolean outputs_changed)
                   policy.pause ? "true" : "false",
                   policy.stop ? "true" : "false");
     }
-    if (mute_changed)
+    return (WindowPolicyChange) { changed, mute_changed, resume };
+}
+
+static void
+producer_refresh_window_policy(Producer* producer, gboolean outputs_changed)
+{
+    const WindowPolicyChange change = producer_update_window_policy(producer);
+    if (change.mute_changed)
         producer_apply_config_to_renderers(producer);
-    if (changed || outputs_changed)
+    if (change.changed || outputs_changed)
         producer_apply_playback_policy(producer);
-    if (resume)
+    if (change.resume)
         producer_rebind_all_outputs(producer);
 }
 
 static void
 client_evaluate_window_policy(Client* client)
 {
-    if (!client->cached_window_facts_json)
-        return;
-
     Producer* producer = client->producer;
-    guint n_entries = 0;
-    g_autofree VividOutputIndexEntry* entries =
-        client_build_output_index_entries(client, &n_entries);
-    if (!entries || n_entries == 0)
-        return;
-
     g_autoptr(VividWindowFacts) facts =
-        vivid_window_facts_parse(client->cached_window_facts_json, entries, n_entries);
+        vivid_outputs_evaluate_policy(client->outputs, &producer->config,
+                                      client->cached_window_facts_json);
     if (!facts)
         return;
+    producer_refresh_window_policy(producer, FALSE);
+    producer_log_window_state_trace(producer, facts);
+}
 
-    client_reset_window_state_flags(client);
-    client_apply_window_facts_to_outputs(client, facts);
-
-    for (guint i = 0; i < client->outputs->len; i++) {
-        Output* output = g_ptr_array_index(client->outputs, i);
-        if (!output)
-            continue;
-
-        VividOutputWindowFacts output_facts = {
-            .output_id = output->output_id,
-            .flags = output->window_state_flags,
-        };
-
-        VividAutoPolicy effective = {0};
-        vivid_producer_config_effective_auto_policy(&producer->config,
-                                                    output->display_key,
-                                                    &effective);
-        output->policy = vivid_auto_policy_evaluate(&effective,
-                                                    producer->config.application_rules,
-                                                    &output_facts,
-                                                    &facts->session);
+static gboolean
+producer_reapply_window_policy(Producer* producer, JsonObject* payload)
+{
+    /* SET_STATE has already normalized aliases. Only replay reports when
+     * rules can change, then aggregate all consumers before touching workers.
+     * A stationary fullscreen window may never emit another state update. */
+    if (json_object_has_member(payload, "reset-defaults") ||
+        json_object_has_member(payload, "playback-on-focus") ||
+        json_object_has_member(payload, "playback-on-maximize-or-fullscreen") ||
+        json_object_has_member(payload, "playback-on-audio") ||
+        json_object_has_member(payload, "playback-on-battery") ||
+        json_object_has_member(payload, "application-rules") ||
+        json_object_has_member(payload, "per-output-projects")) {
+        for (guint i = 0; i < producer->clients->len; i++) {
+            Client* client = g_ptr_array_index(producer->clients, i);
+            vivid_window_facts_free(vivid_outputs_evaluate_policy(
+                client->outputs, &producer->config, client->cached_window_facts_json));
+        }
     }
 
-    producer_refresh_window_policy(producer, FALSE);
-    producer_log_window_state_trace(producer, client, facts);
+    /* Layout changes can attach or detach an output with an existing vote. */
+    return producer_update_window_policy(producer).resume;
 }
 
 static void
@@ -5089,6 +5036,8 @@ handle_control(Client* client, const guint8* body, gsize body_len)
 
     vivid_producer_config_schedule_save(&client->producer->config);
     producer_relayout_outputs(client->producer);
+    const gboolean resume = header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE &&
+        producer_reapply_window_policy(client->producer, payload);
     producer_apply_config_to_renderers(client->producer);
     producer_sync_frame_rate_from_config(client->producer, "control");
     producer_apply_playback_policy(client->producer);
@@ -5104,7 +5053,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
                                                  previous_multi_display_mode,
                                                  previous_primary_display_key,
                                                  previous_content_fit);
-    if (state_requires_rebind && !render_device_changed)
+    if ((state_requires_rebind || resume) && !render_device_changed)
         producer_rebind_all_outputs(client->producer);
 
     g_message("VividProducer: control opcode=%u changed=%s save=scheduled",

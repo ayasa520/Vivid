@@ -40,6 +40,40 @@ vivid_route_attach(RenderRoute* route, Output* output)
     output->route = route;
 }
 
+VividWindowFacts*
+vivid_outputs_evaluate_policy(const GPtrArray*           outputs,
+                              const VividProducerConfig* config,
+                              JsonObject*                report)
+{
+    if (!report || outputs->len == 0)
+        return NULL;
+
+    g_autofree VividOutputIndexEntry* entries = g_new(VividOutputIndexEntry, outputs->len);
+    for (guint i = 0; i < outputs->len; i++) {
+        const Output* output = g_ptr_array_index(outputs, i);
+        entries[i] = (VividOutputIndexEntry) {
+            .monitor_index = output->monitor_index,
+            .output_id = output->output_id,
+            .display_key = output->display_key,
+        };
+    }
+
+    /* The parser returns one entry per output in input order, including
+     * zero flags for displays omitted from the current report. */
+    VividWindowFacts* facts = vivid_window_facts_parse(report, entries, outputs->len);
+    for (guint i = 0; i < outputs->len; i++) {
+        Output* output = g_ptr_array_index(outputs, i);
+        const VividOutputWindowFacts* state =
+            &g_array_index(facts->outputs, VividOutputWindowFacts, i);
+        VividAutoPolicy effective;
+        vivid_producer_config_effective_auto_policy(config, output->display_key, &effective);
+        output->window_state_flags = state->flags;
+        output->policy = vivid_auto_policy_evaluate(&effective, config->application_rules,
+                                                    state, &facts->session);
+    }
+    return facts;
+}
+
 VividRoutePolicy
 vivid_route_update_policy(const GPtrArray* routes)
 {

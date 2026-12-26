@@ -63,6 +63,38 @@ test_connector_identity(void)
 }
 
 static void
+test_policy_replay(void)
+{
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, NULL);
+    config.playback_on_maximize_or_fullscreen = VIVID_PLAYBACK_ACTION_PAUSE_PER_MONITOR;
+    g_autoptr(GPtrArray) outputs = g_ptr_array_new();
+    Output a = { .output_id = 8, .display_key = "DP-1" };
+    Output b = { .output_id = 2, .display_key = "DP-2" };
+    g_ptr_array_add(outputs, &a);
+    g_ptr_array_add(outputs, &b);
+    g_autoptr(JsonNode) report = json_from_string(
+        "{\"displays\":{\"DP-2\":{\"flags\":5}},\"session\":{\"windows\":["
+        "{\"displayKey\":\"DP-1\",\"identifiers\":[\"Player\"],\"focused\":true}]}}", NULL);
+    JsonObject* state = json_node_get_object(report);
+    vivid_window_facts_free(vivid_outputs_evaluate_policy(outputs, &config, state));
+    g_assert_false(a.policy.route_pause);
+    g_assert_true(b.policy.route_pause);
+
+    config.playback_on_maximize_or_fullscreen = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
+    g_ptr_array_add(config.application_rules, vivid_application_playback_rule_new(
+        "player", VIVID_APPLICATION_RULE_CONDITION_FOCUSED, VIVID_PLAYBACK_ACTION_PAUSE_ALL));
+    vivid_window_facts_free(vivid_outputs_evaluate_policy(outputs, &config, state));
+    g_assert_true(a.policy.global_pause);
+    g_assert_false(b.policy.global_pause || b.policy.route_pause);
+
+    a.display_key = "DP-3";
+    vivid_window_facts_free(vivid_outputs_evaluate_policy(outputs, &config, state));
+    g_assert_false(a.policy.global_pause);
+    vivid_producer_config_clear(&config);
+}
+
+static void
 test_disconnect_policy(void)
 {
     g_autoptr(GPtrArray) routes = g_ptr_array_new();
@@ -105,6 +137,7 @@ main(int argc, char** argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/routes/membership", test_membership);
     g_test_add_func("/routes/connector-identity", test_connector_identity);
+    g_test_add_func("/routes/policy-replay", test_policy_replay);
     g_test_add_func("/routes/disconnect-policy", test_disconnect_policy);
     return g_test_run();
 }
