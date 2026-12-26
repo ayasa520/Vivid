@@ -10,7 +10,6 @@
 #include <wayland-client.h>
 
 #define VIVID_WAYLAND_MAX_OUTPUTS 16
-#define VIVID_WAYLAND_MAX_GENERATIONS 8
 #define VIVID_WAYLAND_MAX_BUFFERS 8
 #define VIVID_WAYLAND_RECONNECT_INITIAL_MS 1200u
 #define VIVID_WAYLAND_RECONNECT_MAX_MS 30000u
@@ -58,7 +57,6 @@ typedef struct {
     int drm_fd;
     char presentation_path[64];
     bool premultiplied;
-    bool retired;
     bool has_config;
     VividWaylandLayout layout;
     GLenum texture_target;
@@ -108,14 +106,12 @@ typedef struct VividWaylandOutput {
     uint32_t monitor_index;
     uint32_t producer_output_id;
 
-    VividWaylandGeneration generations[VIVID_WAYLAND_MAX_GENERATIONS];
-    uint32_t n_generations;
-
+    /* BIND_BUFFERS replaces the entire pool. The pending slot belongs to
+     * this generation and must be returned before the next pool takes over. */
+    VividWaylandGeneration generation;
+    VividWaylandBoundBuffer* pending_buffer;
     int pending_acquire_fd;
     int pending_release_fd;
-    uint64_t pending_generation;
-    uint32_t pending_buffer;
-    bool pending_frame;
 
     /*
      * Producer DMA-BUF shadow-copy is independent of compositor vsync.
@@ -195,8 +191,8 @@ VividWaylandOutput* vivid_wayland_app_find_output_by_producer_id(VividWaylandApp
                                                                  uint32_t output_id);
 VividWaylandOutput* vivid_wayland_app_find_output_by_consumer_id(VividWaylandApp* app,
                                                                  uint32_t consumer_id);
-void vivid_wayland_output_retire_generations(VividWaylandOutput* output, const char* reason);
-void vivid_wayland_output_retire_generation(VividWaylandOutput* output, uint64_t generation);
+void vivid_wayland_output_discard_frame(VividWaylandOutput* output, const char* reason);
+void vivid_wayland_output_retire_generation(VividWaylandOutput* output, const char* reason);
 
 bool vivid_wayland_producer_connect(VividWaylandApp* app);
 void vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect);

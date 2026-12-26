@@ -496,18 +496,6 @@ close_generation_fds(VividWaylandGeneration* generation)
     }
 }
 
-static VividWaylandGeneration*
-find_generation(VividWaylandOutput* output, uint64_t id)
-{
-    if (!output)
-        return NULL;
-    for (uint32_t i = 0; i < output->n_generations; i++) {
-        if (output->generations[i].id == id)
-            return &output->generations[i];
-    }
-    return NULL;
-}
-
 static VividWaylandBoundBuffer*
 find_buffer(VividWaylandGeneration* generation, uint32_t index)
 {
@@ -676,15 +664,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
      * BIND_BUFFERS transactional from the output's point of view: rejecting a
      * malformed replacement cannot blank an otherwise usable wallpaper.
      */
-    vivid_wayland_output_retire_generations(output, "bind-replaced");
-    if (output->n_generations >= VIVID_WAYLAND_MAX_GENERATIONS)
-        vivid_wayland_output_retire_generations(output, "generation-overflow");
-    if (output->n_generations >= VIVID_WAYLAND_MAX_GENERATIONS) {
-        close_generation_fds(&generation);
-        vivid_wayland_producer_send_bind_failed(app, &generation, 3, "too many live generations");
-        return;
-    }
-    output->generations[output->n_generations++] = generation;
+    vivid_wayland_output_retire_generation(output, "bind-replaced");
+    output->generation = generation;
     vivid_wayland_log(
         "bound output=%u generation=%llu size=%dx%d fourcc=0x%08x modifier=0x%016llx "
         "planes=%u buffers=%u presentation=%s producer-render-node=%s",
@@ -741,17 +722,8 @@ handle_set_config(VividWaylandApp* app, json_object* object)
         return;
     }
 
-    VividWaylandGeneration* generation = generation_id ? find_generation(output, generation_id)
-                                                       : NULL;
-    if (!generation) {
-        for (uint32_t i = output->n_generations; i > 0; i--) {
-            if (!output->generations[i - 1].retired && !output->generations[i - 1].has_config) {
-                generation = &output->generations[i - 1];
-                break;
-            }
-        }
-    }
-    if (!generation) {
+    VividWaylandGeneration* generation = &output->generation;
+    if (!generation->id || (generation_id && generation_id != generation->id)) {
         vivid_wayland_warn("SET_CONFIG unknown generation=%llu output=%u",
                            (unsigned long long)generation_id,
                            output_id);
@@ -811,9 +783,10 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     }
 
     VividWaylandOutput* output = vivid_wayland_app_find_output_by_producer_id(app, output_id);
-    VividWaylandGeneration* generation = output ? find_generation(output, generation_id) : NULL;
+    VividWaylandGeneration* generation =
+        output && output->generation.id == generation_id ? &output->generation : NULL;
     VividWaylandBoundBuffer* buffer = find_buffer(generation, buffer_index);
-    if (!output || !generation || generation->retired || !buffer) {
+    if (!buffer) {
         if (generation)
             vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd,
                                                  "unknown-or-retired-generation");
@@ -831,18 +804,10 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         return;
     }
 
-    if (output->pending_frame) {
-        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
-                                             "superseded");
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
-    }
+    vivid_wayland_output_discard_frame(output, "superseded");
     output->pending_acquire_fd = acquire_fd;
     output->pending_release_fd = release_fd;
-    output->pending_generation = generation_id;
-    output->pending_buffer = buffer_index;
-    output->pending_frame = true;
+    output->pending_buffer = buffer;
     vivid_wayland_output_present(output);
 }
 
@@ -856,8 +821,8 @@ handle_unbind(VividWaylandApp* app, const uint8_t* body, size_t body_len)
     if (vivid_display_unbind_body_read(body, body_len, &output_id, &generation) < 0)
         return;
     VividWaylandOutput* output = vivid_wayland_app_find_output_by_producer_id(app, output_id);
-    if (output)
-        vivid_wayland_output_retire_generation(output, generation);
+    if (output && output->generation.id == generation)
+        vivid_wayland_output_retire_generation(output, "unbind");
     vivid_wayland_producer_send_unbind_done(app, output_id, generation);
 }
 
@@ -934,7 +899,7 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     for (uint32_t i = 0; i < app->n_outputs; i++) {
         app->outputs[i].registered = false;
         app->outputs[i].producer_output_id = 0;
-        vivid_wayland_output_retire_generations(&app->outputs[i], "transport-close");
+        vivid_wayland_output_retire_generation(&app->outputs[i], "transport-close");
     }
     if (schedule_reconnect) {
         if (app->reconnect_delay_ms < VIVID_WAYLAND_RECONNECT_INITIAL_MS)
