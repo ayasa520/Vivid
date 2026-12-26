@@ -786,8 +786,30 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
-    def _serve_static(self):
-        request_path = urllib.parse.urlparse(self.path).path
+    def _send_file(self, target, *, cache_control=None):
+        try:
+            source = target.open("rb", buffering=0)
+        except OSError:
+            self.send_error(404)
+            return
+
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            if size:
+                try:
+                    self.connection.sendfile(source, count=size)
+                except ConnectionError:
+                    # Browsers cancel outstanding previews when the project grid changes.
+                    return
+
+    def _serve_static(self, request_path):
         rel_path = request_path.lstrip("/") or "index.html"
         if rel_path.endswith("/"):
             rel_path += "index.html"
@@ -798,28 +820,15 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
-        data = target.read_bytes()
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_file(target)
 
-    def _serve_file(self, path):
+    def _serve_thumbnail(self, path):
         target = pathlib.Path(path)
         if target.suffix.lower() not in THUMBNAIL_EXTENSIONS or not target.is_file():
             self.send_error(404)
             return
 
-        data = target.read_bytes()
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, max-age=60")
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_file(target, cache_control="private, max-age=60")
 
     def _serve_remote_image(self, url):
         parsed = validate_remote_image_url(url)
@@ -903,11 +912,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return
 
         if request_path == "/api/thumbnail":
-            thumbnail_path = query.get("path", "")
-            try:
-                self._serve_file(thumbnail_path)
-            except Exception as error:
-                self._send_json(404, {"ok": False, "error": str(error)})
+            self._serve_thumbnail(query.get("path", ""))
             return
 
         if request_path == "/api/remote-image":
@@ -917,7 +922,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
 
-        self._serve_static()
+        self._serve_static(request_path)
 
     def do_POST(self):
         request_path, _query = parse_query(self.path)
