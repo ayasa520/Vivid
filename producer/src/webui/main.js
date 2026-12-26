@@ -2955,7 +2955,7 @@ function renderInspector() {
   if (project.previewPath) {
     const image = document.createElement('img');
     image.alt = '';
-    image.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    image.src = projectPreviewImageSource(project);
     dom.inspectorPreview.append(image);
   }
 
@@ -3165,8 +3165,8 @@ function visibleProjects() {
   return projects;
 }
 
-// Native lazy loading can fetch several screens of animated previews. Keep
-// about one extra row ready in both the scrolling grid and the mobile page.
+// Native lazy loading can fetch several screens of previews. Keep about
+// one extra row ready in both the scrolling grid and the mobile page.
 const previewRowHeight = 280;
 const previewMargin = `${previewRowHeight}px 0px`;
 const previewObserver = new IntersectionObserver(entries => {
@@ -3196,6 +3196,45 @@ function scheduleCardPreview(card, index, initialPreviews) {
   loadPreview(image);
 }
 
+let previewImage = null;
+let previewTimer = 0;
+
+function gifPosterUrl(src) {
+  return `${src}&poster=1`;
+}
+
+function setAnimatedPreview(image) {
+  if (image === previewImage)
+    return;
+  if (previewTimer) {
+    window.clearTimeout(previewTimer);
+    previewTimer = 0;
+  } else if (previewImage) {
+    previewImage.src = gifPosterUrl(previewImage.dataset.animation);
+  }
+  previewImage = image;
+  if (image) {
+    // Scrolling or moving across the grid should not fetch every GIF along the way.
+    previewTimer = window.setTimeout(() => {
+      previewTimer = 0;
+      image.src = image.dataset.animation;
+    }, 160);
+  }
+}
+
+function handlePreviewInteraction(event) {
+  if (event.pointerType === 'touch' ||
+      (event.type === 'focusin' && !event.target.matches(':focus-visible')))
+    return;
+  const card = event.target.closest('.project-card');
+  if (!card || card.contains(event.relatedTarget))
+    return;
+  if (event.type === 'pointerover' || event.type === 'focusin')
+    setAnimatedPreview(card.querySelector('img[data-animation]'));
+  else if (card.contains(previewImage))
+    setAnimatedPreview(null);
+}
+
 function createProjectCard(project) {
   const card = document.createElement('article');
   card.className = 'project-card';
@@ -3212,7 +3251,13 @@ function createProjectCard(project) {
     const image = document.createElement('img');
     image.alt = '';
     image.decoding = 'async';
-    image.dataset.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    const src = projectPreviewImageSource(project);
+    if (/\.gif$/i.test(project.previewPath)) {
+      image.dataset.animation = src;
+      image.dataset.src = gifPosterUrl(src);
+    } else {
+      image.dataset.src = src;
+    }
     thumb.append(image);
   } else {
     const fallback = document.createElement('div');
@@ -3252,6 +3297,7 @@ function createProjectCard(project) {
 }
 
 function cancelProjectRender() {
+  setAnimatedPreview(null);
   cancelIdleWork(app.projectRenderHandle);
   app.projectRenderHandle = null;
   previewObserver.disconnect();
@@ -3462,6 +3508,8 @@ function installEventHandlers() {
   dom.refreshButton.addEventListener('click', () => refreshState({projects: true}));
   dom.inspectorBackButton.addEventListener('click', closeInspectorAndRestoreProject);
   dom.projectGrid.addEventListener('click', handleProjectGridClick);
+  for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout'])
+    dom.projectGrid.addEventListener(type, handlePreviewInteraction);
   dom.stateDetails?.addEventListener('toggle', scheduleStateOutputRender);
   wideBrowseQuery.addEventListener('change', updateInspectorPanelState);
   let searchRenderTimer = 0;

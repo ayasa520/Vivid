@@ -1,3 +1,4 @@
+import io
 import json
 import pathlib
 import tempfile
@@ -36,6 +37,19 @@ class WallpaperSettingsTest(unittest.TestCase):
         self.assertEqual(selected[key]["DP-2"], state["global"][key]["DP-2"])
         self.assertEqual(edited[key]["DP-1"]["project-path"], "lake")
         self.assertEqual(state, original)
+
+
+class ProjectPreviewTest(unittest.TestCase):
+    def test_gif_poster_keeps_the_first_frame_and_its_extensions(self):
+        # Two frames sharing a black and white palette and a loop extension.
+        header = bytes.fromhex("474946383961 0100 0100 800000 000000 ffffff")
+        loop = bytes.fromhex("21ff0b 4e45545343415045322e30 0301000000")
+        delay = bytes.fromhex("21f90400 0a00 0000")
+        black = bytes.fromhex("2c 0000 0000 0100 0100 00 02 02 4401 00")
+        white = bytes.fromhex("2c 0000 0000 0100 0100 00 02 02 4c01 00")
+        first = header + loop + delay + black
+        source = io.BytesIO(first + delay + white + b"\x3b")
+        self.assertEqual(webui.gif_first_frame_end(source), len(first))
 
 
 class ProjectLibraryTest(unittest.TestCase):

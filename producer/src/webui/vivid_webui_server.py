@@ -700,6 +700,39 @@ def parse_query_bool(value, default=True):
     return str(value).strip().lower() not in ("0", "false", "no", "off")
 
 
+def gif_first_frame_end(source):
+    """Find the end of the first image without decoding pixels or reading later frames."""
+    def skip_color_table(flags):
+        if flags & 0x80:
+            source.read(3 * (2 << (flags & 7)))
+
+    # Extensions and compressed image data both use length-prefixed sub-blocks.
+    # Walk their boundaries instead of looking for marker bytes inside the data.
+    def skip_sub_blocks():
+        while length := source.read(1)[0]:
+            source.read(length)
+
+    try:
+        header = source.read(13)
+        if header[:6] not in (b"GIF87a", b"GIF89a"):
+            return None
+        skip_color_table(header[10])
+        marker = source.read(1)
+        while marker == b"\x21":
+            source.read(1)  # Extension label
+            skip_sub_blocks()
+            marker = source.read(1)
+        if marker != b"\x2c":
+            return None
+        descriptor = source.read(9)
+        skip_color_table(descriptor[8])
+        source.read(1)  # LZW minimum code size
+        skip_sub_blocks()
+        return source.tell()
+    except IndexError:
+        return None  # Incomplete image, let the browser handle the original file.
+
+
 def validate_remote_image_url(url):
     try:
         parsed = urllib.parse.urlsplit(url)
@@ -739,24 +772,32 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
-    def _send_file(self, target, *, cache_control=None):
+    def _send_file(self, target, *, cache_control=None, gif_poster=False):
         try:
-            source = target.open("rb", buffering=0)
+            source = target.open("rb", buffering=-1 if gif_poster else 0)
         except OSError:
             self.send_error(404)
             return
 
         with source:
-            size = os.fstat(source.fileno()).st_size
+            frame_end = gif_first_frame_end(source) if gif_poster else None
+            if gif_poster:
+                source.seek(0)
+            # The original header, palettes, transparency and first image form
+            # a complete static GIF once followed by the stream trailer.
+            trailer = b"\x3b" if frame_end else b""
+            size = frame_end or os.fstat(source.fileno()).st_size
             content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             self.send_response(200)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(size + len(trailer)))
             if cache_control:
                 self.send_header("Cache-Control", cache_control)
             self.end_headers()
             if size:
                 self.connection.sendfile(source, count=size)
+            if trailer:
+                self.wfile.write(trailer)
 
     def _serve_static(self, request_path):
         rel_path = request_path.lstrip("/") or "index.html"
@@ -771,13 +812,14 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
         self._send_file(target)
 
-    def _serve_thumbnail(self, path):
+    def _serve_thumbnail(self, path, poster):
         target = pathlib.Path(path)
         if target.suffix.lower() not in THUMBNAIL_EXTENSIONS or not target.is_file():
             self.send_error(404)
             return
 
-        self._send_file(target, cache_control="private, max-age=60")
+        self._send_file(target, cache_control="private, max-age=60",
+                        gif_poster=poster and target.suffix.lower() == ".gif")
 
     def _serve_remote_image(self, url):
         parsed = validate_remote_image_url(url)
@@ -861,7 +903,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return
 
         if request_path == "/api/thumbnail":
-            self._serve_thumbnail(query.get("path", ""))
+            self._serve_thumbnail(query.get("path", ""), parse_query_bool(query.get("poster"), False))
             return
 
         if request_path == "/api/remote-image":
