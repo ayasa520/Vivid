@@ -2501,17 +2501,18 @@ producer_release_reaper_process(Producer* producer, ReleaseReaperRecord* record)
     const gboolean stopping = producer_release_coordinator_is_stopping(producer);
 
     if (!stopping) {
-        const gint64 wait_start_usec = g_get_monotonic_time();
-        const gint64 queued_age_msec = record->created_usec > 0
-            ? (wait_start_usec - record->created_usec) / 1000
-            : -1;
+        /* The consumer has owned the slot since FRAME_READY. Every queued
+         * slot gets its own deadline so a lost client cannot add another
+         * full timeout for each outstanding frame on the shared reaper. */
+        const gint64 deadline_usec = record->created_usec +
+            RELEASE_REAPER_TIMEOUT_MSEC * G_TIME_SPAN_MILLISECOND;
         guint32 first_signaled = 0;
         errno = 0;
         const gint wait_result =
             drmSyncobjWait(producer->render_fd,
                            &handle,
                            1,
-                           drm_wait_deadline_nsec(RELEASE_REAPER_TIMEOUT_MSEC),
+                           deadline_usec * 1000,
                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                            &first_signaled);
@@ -2521,8 +2522,7 @@ producer_release_reaper_process(Producer* producer, ReleaseReaperRecord* record)
             g_warning("VividProducer: release reaper wait output=%u generation=%"
                       G_GUINT64_FORMAT " buffer=%u sequence=%" G_GUINT64_FORMAT
                       " release_point=%" G_GUINT64_FORMAT " handle=%u timed "
-                      "out/error after %ums queued-age=%" G_GINT64_FORMAT
-                      "ms total-age=%" G_GINT64_FORMAT "ms: %s; "
+                      "out/error at age=%" G_GINT64_FORMAT "ms: %s; "
                       "force-signaling to avoid producer-side release deadlock",
                       record->output_id,
                       record->generation,
@@ -2530,11 +2530,7 @@ producer_release_reaper_process(Producer* producer, ReleaseReaperRecord* record)
                       record->sequence,
                       record->release_point,
                       handle,
-                      RELEASE_REAPER_TIMEOUT_MSEC,
-                      queued_age_msec,
-                      record->created_usec > 0
-                          ? (now_usec - record->created_usec) / 1000
-                          : -1,
+                      (now_usec - record->created_usec) / G_TIME_SPAN_MILLISECOND,
                       g_strerror(error));
             producer_release_signal_syncobj(producer, handle, "reaper-timeout");
         }
