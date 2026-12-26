@@ -7,8 +7,8 @@
  * It emulates the Wallpaper Engine web API surface (wallpaperPropertyListener,
  * wallpaperRegisterAudioListener, wallpaperRegisterMedia*Listener) on top of
  * push-style __vivid* entry points that the browser process drives with
- * ExecuteJavaScript. There is no HTTP polling and no URL rewriting: pages run
- * directly from their file:// project directory.
+ * ExecuteJavaScript. Pages load from local files or the per-browser project
+ * directory provider when they declare a site root.
  *
  * GameMaker HTML5 runtimes used by some Wallpaper Engine projects walk
  * function.caller while formatting fatal errors, which throws on strict,

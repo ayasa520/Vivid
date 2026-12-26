@@ -45,9 +45,12 @@
 #include <include/cef_app.h>
 #include <include/cef_browser.h>
 #include <include/cef_client.h>
+#include <include/cef_parser.h>
 #include <include/cef_request_context.h>
+#include <include/cef_resource_request_handler.h>
 #include <include/wrapper/cef_closure_task.h>
 #include <include/wrapper/cef_helpers.h>
+#include <include/wrapper/cef_resource_manager.h>
 
 #include <algorithm>
 #include <array>
@@ -1112,8 +1115,33 @@ ensure_cef_initialized(guint16 remote_debugging_port, const VividGpuDevice& gpu)
 
 /* ----------------------------------------------------------- project entry */
 
-std::string
-resolve_web_project_url(const gchar* project_path)
+constexpr char WEB_PROJECT_ORIGIN[] = "https://wallpaper.invalid/";
+
+struct WebProjectEntry
+{
+    std::string url;
+    std::string site_root;
+};
+
+bool
+uses_local_site_root(const char* path)
+{
+    // A local HTML base declares the root for document-relative navigation.
+    // A router can change paths within a site, whereas a file URL is tied to
+    // one document. Other projects can rely on file URLs for selected media.
+    g_autoptr(GMappedFile) file = g_mapped_file_new(path, FALSE, nullptr);
+    if (!file || !g_mapped_file_get_length(file))
+        return false;
+    g_autoptr(GRegex) base = g_regex_new(
+        R"(<base\s+[^>]*\bhref\s*=\s*["'](?:\.?/|\.)["'])",
+        GRegexCompileFlags(G_REGEX_CASELESS | G_REGEX_RAW), GRegexMatchFlags(0), nullptr);
+    return g_regex_match_full(base, g_mapped_file_get_contents(file),
+                              g_mapped_file_get_length(file), 0, GRegexMatchFlags(0),
+                              nullptr, nullptr);
+}
+
+WebProjectEntry
+resolve_web_project_entry(const gchar* project_path)
 {
     if (!project_path || !*project_path)
         return {};
@@ -1158,25 +1186,15 @@ resolve_web_project_url(const gchar* project_path)
         return {};
     }
 
-    std::string url;
-    if (g_path_is_absolute(entry_path.c_str())) {
-        gchar* uri = g_filename_to_uri(entry_path.c_str(), NULL, NULL);
-        if (uri) {
-            url = uri;
-            g_free(uri);
-        }
-    } else {
-        gchar* cwd = g_get_current_dir();
-        gchar* absolute = g_build_filename(cwd, entry_path.c_str(), NULL);
-        gchar* uri = g_filename_to_uri(absolute, NULL, NULL);
-        if (uri) {
-            url = uri;
-            g_free(uri);
-        }
-        g_free(absolute);
-        g_free(cwd);
+    g_autofree gchar* absolute = g_canonicalize_filename(entry_path.c_str(), nullptr);
+    if (uses_local_site_root(absolute)) {
+        g_autofree gchar* directory = g_path_get_dirname(absolute);
+        g_autofree gchar* filename = g_path_get_basename(absolute);
+        g_autofree gchar* escaped = g_uri_escape_string(filename, nullptr, FALSE);
+        return {std::string(WEB_PROJECT_ORIGIN) + escaped, directory};
     }
-    return url;
+    g_autofree gchar* uri = g_filename_to_uri(absolute, nullptr, nullptr);
+    return {uri ? uri : "", {}};
 }
 
 /* ------------------------------------------------------------- audio sink */
@@ -1467,15 +1485,23 @@ class VividWebClient : public CefClient,
                         public CefAudioHandler,
                         public CefLoadHandler,
                         public CefDisplayHandler,
-                        public CefRequestHandler
+                        public CefRequestHandler,
+                        public CefResourceRequestHandler
 {
 public:
-    explicit VividWebClient(_VividWebProducer* producer)
-        : producer_(producer)
+    VividWebClient(_VividWebProducer* producer, WebProjectEntry entry)
+        : entry_(std::move(entry)), producer_(producer)
     {
         g_mutex_init(&producer_lock_);
         g_mutex_init(&state_lock_);
         g_cond_init(&state_cond_);
+        if (!entry_.site_root.empty()) {
+            resources_ = new CefResourceManager();
+            resources_->SetUrlFilter(base::BindRepeating([](const std::string& url) {
+                return CefURIDecode(url, true, UU_SPACES).ToString();
+            }));
+            resources_->AddDirectoryProvider(WEB_PROJECT_ORIGIN, entry_.site_root, 0, "wallpaper");
+        }
     }
 
     ~VividWebClient() override
@@ -1491,6 +1517,7 @@ public:
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+    const WebProjectEntry& entry() const { return entry_; }
 
     /* ---- viewport facts mirrored from the producer (any thread) ---- */
     void set_viewport(int width_px, int height_px, double scale, bool shared_textures)
@@ -1546,9 +1573,10 @@ public:
     }
 
     /* ---- UI-thread operations (invoked via CefPostTask) ---- */
-    void DoCreateBrowser(std::string url, int fps, bool shared_textures)
+    void DoCreateBrowser(int fps, bool shared_textures)
     {
         CEF_REQUIRE_UI_THREAD();
+        const std::string& url = entry_.url;
         g_mutex_lock(&state_lock_);
         shared_textures_ = shared_textures;
         g_mutex_unlock(&state_lock_);
@@ -1566,7 +1594,7 @@ public:
          * Create a blank OSR browser first so the viewport mode and zoom level are
          * available before any real wallpaper navigation starts. Page zoom is
          * URL-scoped in Chromium, so it is applied again from OnLoadStart after
-         * the file:// navigation commits but before the frame begins loading
+         * the project navigation commits but before the frame begins loading
          * contents. Passing the project URL directly to CreateBrowserSync lets
          * early page code run at the raw physical view size and only later receive
          * the page zoom, which makes high-DPI wallpapers initialize at the wrong
@@ -1577,7 +1605,7 @@ public:
             /*
              * Chromium stores page zoom in the BrowserContext/HostZoomMap, not
              * on an individual CefBrowser. Independent monitor routes can load
-             * the same file:// wallpaper at different scale factors, so sharing
+             * the same wallpaper at different scale factors, so sharing
              * the global request context lets the 200% monitor's SetZoomLevel()
              * leak into the 100% monitor and makes window.devicePixelRatio jump
              * after the first frame. Give each web route its own in-memory
@@ -1902,6 +1930,31 @@ public:
     }
 
     /* ---- CefRequestHandler ---- */
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+        CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+        bool, bool, const CefString&, bool& disable_default_handling) override
+    {
+        if (!resources_ || !request->GetURL().ToString().starts_with(WEB_PROJECT_ORIGIN))
+            return nullptr;
+        // The local origin belongs exclusively to this client. An absent
+        // project asset should never trigger a network lookup.
+        disable_default_handling = true;
+        return this;
+    }
+
+    cef_return_value_t OnBeforeResourceLoad(
+        CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+        CefRefPtr<CefRequest> request, CefRefPtr<CefCallback> callback) override
+    {
+        return resources_->OnBeforeResourceLoad(browser, frame, request, callback);
+    }
+
+    CefRefPtr<CefResourceHandler> GetResourceHandler(
+        CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request) override
+    {
+        return resources_->GetResourceHandler(browser, frame, request);
+    }
+
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                    TerminationStatus status,
                                    int error_code,
@@ -2021,6 +2074,8 @@ private:
         g_mutex_unlock(&producer_lock_);
     }
 
+    const WebProjectEntry entry_;
+    scoped_refptr<CefResourceManager> resources_;
     GMutex producer_lock_;
     _VividWebProducer* producer_ { nullptr };
 
@@ -2050,7 +2105,6 @@ struct _VividWebProducer
     GMutex lock;
 
     std::string project_path;
-    std::string entry_url;
     std::string user_properties_json { "{}" };
     std::string media_state_json;
     std::string render_device { "auto" };
@@ -2626,8 +2680,8 @@ vivid_web_producer_configure(VividWebProducer* self,
         return FALSE;
 
     if (!self->client) {
-        const std::string url = resolve_web_project_url(project_dir);
-        if (url.empty()) {
+        auto entry = resolve_web_project_entry(project_dir);
+        if (entry.url.empty()) {
             g_warning("VividWebProducer: web project has no entry page: %s", project_dir);
             return FALSE;
         }
@@ -2637,12 +2691,11 @@ vivid_web_producer_configure(VividWebProducer* self,
         // The first negotiated viewport determines the physical size and zoom.
         // Defer browser creation until the export ring is ready.
         self->project_path = project_dir;
-        self->entry_url = url;
         self->render_device = render_device ? render_device : "auto";
         self->resolved_gpu = *resolved_gpu;
         self->resolved_gpu_valid = true;
         self->shared_textures = true;
-        self->client = new VividWebClient(self);
+        self->client = new VividWebClient(self, std::move(entry));
         g_message("VividWebProducer: configured project=%s render-device=%s gpu=%s",
                   project_dir, self->render_device.c_str(), resolved_gpu->name);
     } else if (self->project_path != project_dir ||
@@ -2945,7 +2998,7 @@ vivid_web_producer_prepare_buffers_internal(
                   render_scale);
         const bool shared_textures = self->shared_textures;
         client_to_close = self->client;
-        self->client = new VividWebClient(self);
+        self->client = new VividWebClient(self, client_to_close->entry());
         self->shared_textures = shared_textures;
         g_mutex_unlock(&self->lock);
         close_client_browser(client_to_close, "viewport contract change");
@@ -3023,7 +3076,6 @@ vivid_web_producer_prepare_buffers_internal(
     std::string general_script;
     bool notify_viewport = false;
     bool create_browser = false;
-    std::string create_url;
     int create_fps = self->fps;
     bool create_shared_textures = self->shared_textures;
     bool create_suspended = !self->playing;
@@ -3045,7 +3097,6 @@ vivid_web_producer_prepare_buffers_internal(
         notify_viewport = contract_changed && browser_created;
         create_browser = !browser_created;
         if (create_browser) {
-            create_url = self->entry_url;
             create_fps = self->fps;
             create_shared_textures = self->shared_textures;
             create_suspended = !self->playing;
@@ -3060,6 +3111,7 @@ vivid_web_producer_prepare_buffers_internal(
         return FALSE;
 
     if (create_browser) {
+        const std::string& create_url = client->entry().url;
         g_message("VividWebProducer: creating deferred CEF browser after "
                   "viewport is ready physical=%ux%u scale=%.3f url=%s",
                   create_width,
@@ -3069,7 +3121,6 @@ vivid_web_producer_prepare_buffers_internal(
         post_client_task(client,
                          base::BindOnce(&VividWebClient::DoCreateBrowser,
                                         client,
-                                        create_url,
                                         create_fps,
                                         create_shared_textures));
         if (!client->wait_browser_created()) {
