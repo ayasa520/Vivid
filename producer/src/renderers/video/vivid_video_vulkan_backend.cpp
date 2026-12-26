@@ -27,13 +27,6 @@
 
 #ifdef WP_VIDEO_HAS_CUDA
 extern "C" {
-CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
-                                        const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
-CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
-CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
-CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
-                                                 CUexternalMemory extMem,
-                                                 const CUDA_EXTERNAL_MEMORY_BUFFER_DESC* bufferDesc);
 CUresult CUDAAPI CuImportExternalSemaphore(
     CUexternalSemaphore* extSem_out,
     const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC* semHandleDesc);
@@ -225,80 +218,6 @@ VividVideoVulkanExportImage::reset()
     plane_offsets = {};
     initialized = false;
 }
-
-#ifdef WP_VIDEO_HAS_CUDA
-VividVideoCudaExternalBuffer::VividVideoCudaExternalBuffer(
-    VividVideoCudaExternalBuffer&& other) noexcept
-{
-    *this = std::move(other);
-}
-
-VividVideoCudaExternalBuffer&
-VividVideoCudaExternalBuffer::operator=(VividVideoCudaExternalBuffer&& other) noexcept
-{
-    if (this == &other)
-        return *this;
-    reset();
-    device = std::exchange(other.device, VK_NULL_HANDLE);
-    buffer = std::exchange(other.buffer, VK_NULL_HANDLE);
-    memory = std::exchange(other.memory, VK_NULL_HANDLE);
-    size = std::exchange(other.size, 0);
-    fd = std::exchange(other.fd, -1);
-    cuda_memory = std::exchange(other.cuda_memory, nullptr);
-    cuda_ptr = std::exchange(other.cuda_ptr, 0);
-    cuda_context = std::exchange(other.cuda_context, nullptr);
-    return *this;
-}
-
-VividVideoCudaExternalBuffer::~VividVideoCudaExternalBuffer()
-{
-    reset();
-}
-
-VividVideoCudaExternalBuffer::operator bool() const
-{
-    return buffer != VK_NULL_HANDLE && cuda_ptr != 0;
-}
-
-void
-VividVideoCudaExternalBuffer::reset()
-{
-    if (cuda_memory) {
-        bool pushed = false;
-        if (cuda_context)
-            pushed = gst_cuda_context_push(cuda_context);
-        if (cuda_ptr)
-            (void)CuMemFree(cuda_ptr);
-        (void)CuDestroyExternalMemory(cuda_memory);
-        if (pushed) {
-            CUcontext popped {};
-            (void)gst_cuda_context_pop(&popped);
-        }
-        cuda_memory = nullptr;
-        cuda_ptr = 0;
-    }
-    if (fd >= 0) {
-        close(fd);
-        fd = -1;
-    }
-    if (device != VK_NULL_HANDLE) {
-        if (buffer != VK_NULL_HANDLE) {
-            vkDestroyBuffer(device, buffer, nullptr);
-            buffer = VK_NULL_HANDLE;
-        }
-        if (memory != VK_NULL_HANDLE) {
-            vkFreeMemory(device, memory, nullptr);
-            memory = VK_NULL_HANDLE;
-        }
-    }
-    if (cuda_context) {
-        gst_object_unref(cuda_context);
-        cuda_context = nullptr;
-    }
-    device = VK_NULL_HANDLE;
-    size = 0;
-}
-#endif
 
 VividVideoVulkanImportedImage::~VividVideoVulkanImportedImage()
 {
@@ -1002,121 +921,26 @@ downsample_stages(VividVideoVulkanBackend& backend, VkFormat format,
 
 } // namespace
 #ifdef WP_VIDEO_HAS_CUDA
-std::optional<VividVideoCudaExternalBuffer>
-VividVideoVulkanBackend::create_cuda_external_transfer_buffer(guint64 size,
-                                                              GstCudaContext* cuda_context)
+bool
+VividVideoVulkanBackend::ensure_cuda_buffer(const wallpaper::video::CudaFrame& frame,
+                                             VkDeviceSize size)
 {
-    auto& backend = *this;
-    if (size == 0 || !cuda_context || backend.device == VK_NULL_HANDLE)
-        return std::nullopt;
+    if (cuda_rgba_buffer && cuda_rgba_buffer->size == size)
+        return true;
 
-    VividVideoCudaExternalBuffer result;
-    result.device = backend.device;
-    result.size = size;
-    result.cuda_context = reinterpret_cast<GstCudaContext*>(gst_object_ref(cuda_context));
+    auto buffer = wallpaper::video::CudaVulkanBuffer::Create(
+        frame, size, device, transfer.memory,
+        { vkCreateBuffer, vkDestroyBuffer, vkGetBufferMemoryRequirements2,
+          vkAllocateMemory, vkFreeMemory, vkBindBufferMemory, get_memory_fd });
+    if (!buffer)
+        return false;
 
-    VkExternalMemoryBufferCreateInfo external_buffer {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkBufferCreateInfo buffer_info {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .pNext = &external_buffer,
-        .flags = 0,
-        .size = size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-    };
-    VkResult vk_result = vkCreateBuffer(backend.device, &buffer_info, nullptr, &result.buffer);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to create CUDA/Vulkan transfer buffer result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
-    VkMemoryRequirements requirements {};
-    vkGetBufferMemoryRequirements(backend.device, result.buffer, &requirements);
-    auto memory_type = backend.transfer.memory_type(requirements.memoryTypeBits,
-                                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!memory_type)
-        memory_type = backend.transfer.memory_type(requirements.memoryTypeBits, 0);
-    if (!memory_type.has_value()) {
-        g_warning("VividVideoProducer: no memory type for CUDA/Vulkan transfer buffer");
-        return std::nullopt;
-    }
-
-    VkExportMemoryAllocateInfo export_info {
-        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkMemoryAllocateInfo alloc_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &export_info,
-        .allocationSize = requirements.size,
-        .memoryTypeIndex = memory_type.value(),
-    };
-    vk_result = vkAllocateMemory(backend.device, &alloc_info, nullptr, &result.memory);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to allocate CUDA/Vulkan transfer memory result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-    vk_result = vkBindBufferMemory(backend.device, result.buffer, result.memory, 0);
-    if (vk_result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: failed to bind CUDA/Vulkan transfer buffer result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
-    VkMemoryGetFdInfoKHR fd_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
-        .pNext = nullptr,
-        .memory = result.memory,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    vk_result = backend.get_memory_fd(backend.device, &fd_info, &result.fd);
-    if (vk_result != VK_SUCCESS || result.fd < 0) {
-        g_warning("VividVideoProducer: failed to export transfer buffer fd result=%s",
-                  vk_result_name(vk_result));
-        return std::nullopt;
-    }
-
-    bool pushed = gst_cuda_context_push(cuda_context);
-    if (!pushed) {
-        g_warning("VividVideoProducer: failed to push CUDA context for Vulkan buffer import");
-        return std::nullopt;
-    }
-
-    CUDA_EXTERNAL_MEMORY_HANDLE_DESC import_desc {};
-    import_desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-    import_desc.handle.fd = result.fd;
-    import_desc.size = static_cast<unsigned long long>(requirements.size);
-    CUresult cuda_result = CuImportExternalMemory(&result.cuda_memory, &import_desc);
-    if (cuda_result == CUDA_SUCCESS)
-        result.fd = -1;
-
-    CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer_desc {};
-    buffer_desc.offset = 0;
-    buffer_desc.size = static_cast<unsigned long long>(size);
-    if (cuda_result == CUDA_SUCCESS)
-        cuda_result =
-            CuExternalMemoryGetMappedBuffer(&result.cuda_ptr, result.cuda_memory, &buffer_desc);
-
-    CUcontext popped {};
-    (void)gst_cuda_context_pop(&popped);
-
-    if (cuda_result != CUDA_SUCCESS || result.cuda_ptr == 0) {
-        g_warning("VividVideoProducer: failed to import Vulkan transfer buffer into CUDA "
-                  "result=%s",
-                  wallpaper::video::CudaErrorName(cuda_result));
-        return std::nullopt;
-    }
-
-    return result;
+    cuda_rgba_buffer = std::move(buffer);
+    // A ring resize preserves the kernel and its existing semaphore timelines.
+    (void)ensure_cuda_sync_interop(frame.context);
+    g_message("VividVideoProducer: created CUDA/Vulkan shared RGBA transfer buffer bytes=%llu",
+              static_cast<unsigned long long>(size));
+    return true;
 }
 
 VividVideoCudaSyncInterop::~VividVideoCudaSyncInterop()

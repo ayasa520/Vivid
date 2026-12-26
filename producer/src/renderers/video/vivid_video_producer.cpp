@@ -1189,32 +1189,6 @@ build_video_route_set(VividVideoProducer& self, DmabufBufferSetView& route_set)
     return route_set.n_buffers > 0;
 }
 
-#ifdef WP_VIDEO_HAS_CUDA
-bool
-ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
-{
-    if (!self || !cuda_context || !self->vulkan_ready)
-        return false;
-
-    const guint64 rgba_size = static_cast<guint64>(self->width) * self->height * 4u;
-    if (self->vulkan.cuda_rgba_buffer.size == rgba_size)
-        return true;
-
-    // Keep the old mapping's context alive until the replacement owns it.
-    // The CUDA module and its semaphore timelines survive a ring resize.
-    auto buffer = self->vulkan.create_cuda_external_transfer_buffer(rgba_size, cuda_context);
-    if (!buffer.has_value())
-        return false;
-
-    self->vulkan.cuda_rgba_buffer = std::move(buffer.value());
-    /* Best effort: failure keeps the synchronous upload path. */
-    (void)self->vulkan.ensure_cuda_sync_interop(cuda_context);
-    g_message("VividVideoProducer: created CUDA/Vulkan shared RGBA transfer buffer bytes=%llu",
-              static_cast<unsigned long long>(rgba_size));
-    return true;
-}
-#endif
-
 bool
 upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
 {
@@ -1311,15 +1285,17 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         return false;
     }
 
-    if (!source.matches(self->vulkan.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
+    const auto& transfer = self->vulkan.cuda_rgba_buffer;
+    if (!source.matches(transfer ? transfer->context : nullptr, decoder.cuda_device)) {
         g_warning("VividVideoProducer: CUDA context does not match renderer");
         self->pipeline_failed = true;
         return false;
     }
-    if (!ensure_cuda_buffer(self, source.context))
+    const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(self->width) * self->height * 4u;
+    if (!self->vulkan.ensure_cuda_buffer(source, rgba_size))
         return false;
 
-    CUdeviceptr rgba_ptr = self->vulkan.cuda_rgba_buffer.cuda_ptr;
+    CUdeviceptr rgba_ptr = transfer->address;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
     int dst_width = static_cast<int>(self->width);
@@ -1394,7 +1370,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         return false;
     }
 
-    if (!self->vulkan.submit_rgba_buffer(self->vulkan.cuda_rgba_buffer.buffer, acquire_fd)) {
+    if (!self->vulkan.submit_rgba_buffer(transfer->buffer, acquire_fd)) {
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }

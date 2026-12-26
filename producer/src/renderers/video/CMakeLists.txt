@@ -50,7 +50,7 @@ target_compile_definitions(vivid-video-renderer PRIVATE
 )
 
 target_link_libraries(vivid-video-renderer PRIVATE
-  wpVideo
+  wpVideoVulkan
   ${JSON_GLIB_LIBRARIES}
   ${LIBDRM_LIBRARIES}
   ${VULKAN_LIBRARIES}

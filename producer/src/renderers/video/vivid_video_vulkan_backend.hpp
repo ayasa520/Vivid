@@ -11,7 +11,7 @@
 #include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
 #ifdef WP_VIDEO_HAS_CUDA
-#include "Video/CudaFrame.hpp"
+#include "Video/CudaVulkanBuffer.hpp"
 #endif
 
 #include <drm/drm_fourcc.h>
@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -105,28 +106,6 @@ struct VividVideoVulkanExportImage
 };
 
 #ifdef WP_VIDEO_HAS_CUDA
-struct VividVideoCudaExternalBuffer
-{
-    VkDevice device { VK_NULL_HANDLE };
-    VkBuffer buffer { VK_NULL_HANDLE };
-    VkDeviceMemory memory { VK_NULL_HANDLE };
-    VkDeviceSize size { 0 };
-    int fd { -1 };
-    CUexternalMemory cuda_memory {};
-    CUdeviceptr cuda_ptr {};
-    GstCudaContext* cuda_context { nullptr };
-
-    VividVideoCudaExternalBuffer() = default;
-    VividVideoCudaExternalBuffer(const VividVideoCudaExternalBuffer&) = delete;
-    VividVideoCudaExternalBuffer& operator=(const VividVideoCudaExternalBuffer&) = delete;
-    VividVideoCudaExternalBuffer(VividVideoCudaExternalBuffer&& other) noexcept;
-    VividVideoCudaExternalBuffer& operator=(VividVideoCudaExternalBuffer&& other) noexcept;
-    ~VividVideoCudaExternalBuffer();
-
-    explicit operator bool() const;
-    void reset();
-};
-
 /*
  * GPU-side ordering between the CUDA YUV420->RGBA kernel and the Vulkan
  * buffer->image copy, replacing the historical CuStreamSynchronize +
@@ -216,7 +195,7 @@ struct VividVideoVulkanBackend
     bool async_cuda_capable { false };
 #ifdef WP_VIDEO_HAS_CUDA
     VividVideoCudaSyncInterop cuda_sync;
-    VividVideoCudaExternalBuffer cuda_rgba_buffer;
+    std::unique_ptr<wallpaper::video::CudaVulkanBuffer> cuda_rgba_buffer;
 #endif
 
     // The import and the decoder slot share the upload fence lifetime.
@@ -273,8 +252,7 @@ struct VividVideoVulkanBackend
     guint64 drm_modifier() const { return target_modifier; }
 
 #ifdef WP_VIDEO_HAS_CUDA
-    std::optional<VividVideoCudaExternalBuffer>
-    create_cuda_external_transfer_buffer(guint64 size, GstCudaContext* cuda_context);
+    bool ensure_cuda_buffer(const wallpaper::video::CudaFrame& frame, VkDeviceSize size);
 
     /*
      * Async CUDA/Vulkan ordering helpers. ensure_cuda_sync_interop() may fail
