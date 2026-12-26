@@ -51,7 +51,7 @@ const app = {
   settingControls: new Map(),
   configTimers: new Map(),
   propertyTimer: 0,
-  projectRenderToken: 0,
+  projectCards: new Map(),
   projectRenderHandle: null,
   stateOutputDirty: true,
   stateOutputRenderHandle: null,
@@ -3006,11 +3006,7 @@ function renderInspector() {
 }
 
 function scrollProjectCardIntoView(projectPath = activeProjectPath()) {
-  if (!projectPath || !dom.projectGrid)
-    return;
-  const card = [...dom.projectGrid.querySelectorAll('.project-card')]
-    .find(item => item.dataset.projectPath === projectPath);
-  card?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  app.projectCards.get(projectPath)?.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 
 function closeInspectorAndRestoreProject() {
@@ -3021,8 +3017,8 @@ function closeInspectorAndRestoreProject() {
 }
 
 function updateActiveProjectCard(projectPath = activeProjectPath()) {
-  for (const card of dom.projectGrid.querySelectorAll('.project-card'))
-    card.classList.toggle('is-active', card.dataset.projectPath === projectPath);
+  dom.projectGrid.querySelector('.project-card.is-active')?.classList.remove('is-active');
+  app.projectCards.get(projectPath)?.classList.add('is-active');
 }
 
 async function selectProject(project, {openInspector = false} = {}) {
@@ -3077,6 +3073,7 @@ function buildProjectSearchText(project) {
 function prepareProjects(projects = []) {
   const prepared = [];
   app.projectByPath = new Map();
+  app.projectCards.clear();
   for (const project of projects) {
     const item = {
       ...project,
@@ -3179,16 +3176,32 @@ const previewObserver = new IntersectionObserver(entries => {
     if (!isIntersecting)
       continue;
     previewObserver.unobserve(target);
-    target.src = target.dataset.src;
-    delete target.dataset.src;
+    loadPreview(target);
   }
 }, {rootMargin: previewMargin, scrollMargin: previewMargin});
 
-function createProjectCard(project, index, initialPreviews) {
+function loadPreview(image) {
+  image.src = image.dataset.src;
+  delete image.dataset.src;
+}
+
+function scheduleCardPreview(card, index, initialPreviews) {
+  const image = card.querySelector('img[data-src]');
+  if (!image)
+    return;
+  if (index >= initialPreviews && 'scrollMargin' in previewObserver) {
+    previewObserver.observe(image);
+    return;
+  }
+  image.loading = index < initialPreviews ? 'eager' : 'lazy';
+  image.fetchPriority = index < 12 ? 'high' : 'low';
+  loadPreview(image);
+}
+
+function createProjectCard(project) {
   const card = document.createElement('article');
   card.className = 'project-card';
   card.dataset.projectPath = project.path;
-  card.classList.toggle('is-active', activeProjectPath() === project.path);
   card.title = project.path;
 
   const selectButton = document.createElement('button');
@@ -3201,15 +3214,7 @@ function createProjectCard(project, index, initialPreviews) {
     const image = document.createElement('img');
     image.alt = '';
     image.decoding = 'async';
-    const url = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
-    if (index < initialPreviews || !('scrollMargin' in previewObserver)) {
-      image.loading = index < initialPreviews ? 'eager' : 'lazy';
-      image.fetchPriority = index < 12 ? 'high' : 'low';
-      image.src = url;
-    } else {
-      image.dataset.src = url;
-      previewObserver.observe(image);
-    }
+    image.dataset.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
     thumb.append(image);
   } else {
     const fallback = document.createElement('div');
@@ -3254,10 +3259,7 @@ function cancelProjectRender() {
   previewObserver.disconnect();
 }
 
-function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadline = null) {
-  if (token !== app.projectRenderToken)
-    return;
-
+function appendProjectRenderBatch(projects, previousCards, startIndex, startedAt, deadline = null) {
   /*
    * Large Workshop libraries can contain hundreds or thousands of projects. A
    * single synchronous render makes the browser parse metadata, create images,
@@ -3268,13 +3270,19 @@ function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadli
   const fragment = document.createDocumentFragment();
   // Let the browser start the first screen before the observer's first callback.
   const initialPreviews = wideBrowseQuery.matches ? 8 * Math.ceil(innerHeight / previewRowHeight) : 12;
+  const activePath = app.selectedProject?.path;
   let index = startIndex;
   let rendered = 0;
   const hasIdleBudget = () =>
     deadline && !deadline.didTimeout && typeof deadline.timeRemaining === 'function' && deadline.timeRemaining() > 4;
 
   while (index < projects.length) {
-    fragment.append(createProjectCard(projects[index], index, initialPreviews));
+    const project = projects[index];
+    const card = previousCards.get(project.path) ?? createProjectCard(project);
+    card.classList.toggle('is-active', activePath === project.path);
+    scheduleCardPreview(card, index, initialPreviews);
+    app.projectCards.set(project.path, card);
+    fragment.append(card);
     index++;
     rendered++;
     if (rendered >= projectRenderBatchSize && !hasIdleBudget())
@@ -3290,14 +3298,17 @@ function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadli
   }
 
   app.projectRenderHandle = scheduleIdleWork(nextDeadline =>
-    appendProjectRenderBatch(projects, token, index, startedAt, nextDeadline));
+    appendProjectRenderBatch(projects, previousCards, index, startedAt, nextDeadline));
 }
 
 function renderProjects() {
   cancelProjectRender();
   const startedAt = performance.now();
   const projects = visibleProjects();
-  const token = ++app.projectRenderToken;
+  // Retain matching cards through this render only. Filtered-out previews can
+  // be released as soon as the last batch finishes.
+  const previousCards = app.projectCards;
+  app.projectCards = new Map();
   dom.projectGrid.replaceChildren();
   dom.projectCount.textContent = formatWallpaperCount(projects.length);
   dom.projectEmpty.classList.toggle('is-visible', projects.length === 0);
@@ -3308,7 +3319,7 @@ function renderProjects() {
     return;
   }
 
-  appendProjectRenderBatch(projects, token, 0, startedAt);
+  appendProjectRenderBatch(projects, previousCards, 0, startedAt);
 }
 
 function handleProjectGridClick(event) {
@@ -3413,6 +3424,7 @@ function refreshLocalizedUi() {
     setLocalizedStatus(key, state, replacements);
   }
   renderDynamicFilters();
+  app.projectCards.clear();
   renderProjects();
   renderInspector();
   renderDisplayModal();
