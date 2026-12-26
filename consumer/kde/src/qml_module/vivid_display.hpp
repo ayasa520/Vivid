@@ -38,6 +38,7 @@
 #include <vulkan/vulkan.h>
 
 extern "C" {
+#include "vivid_egl_dmabuf.h"
 #include "vivid_vulkan_backend.h"
 #include "vivid_vulkan_blit.h"
 }
@@ -222,16 +223,10 @@ private slots:
     void onSceneGraphInvalidated();
 
 private:
-    struct Plane {
-        int     fd { -1 };
-        quint32 stride { 0 };
-        quint32 offset { 0 };
-    };
-
     struct Buffer {
         quint32 index { 0 };
         quint64 size { 0 };
-        QVector<Plane> planes;
+        QVector<VividDmaBufPlaneInfo> planes;
         EGLImageKHR eglImage { EGL_NO_IMAGE_KHR };
         GLuint glTexture { 0 };
         bool importAttempted { false };

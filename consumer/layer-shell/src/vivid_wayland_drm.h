@@ -6,7 +6,6 @@
 #include <stdint.h>
 
 #define VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID ((1ull << 56) - 1ull)
-#define VIVID_WAYLAND_DRM_FORMAT_MOD_LINEAR 0ull
 
 typedef struct {
     char render_node[128];

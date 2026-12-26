@@ -40,7 +40,7 @@ typedef struct {
     uint32_t index;
     uint64_t size;
     uint32_t n_planes;
-    VividWaylandDmaBufPlane planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
+    VividDmaBufPlaneInfo planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
     EGLImageKHR egl_image;
     GLuint gl_texture;
     bool import_attempted;

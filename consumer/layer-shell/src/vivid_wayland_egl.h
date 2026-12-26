@@ -2,6 +2,7 @@
 #define VIVID_WAYLAND_EGL_H
 
 #include "vivid_display_protocol_ids.h"
+#include "vivid_egl_dmabuf.h"
 #include "vivid_wayland_drm.h"
 
 #include <EGL/egl.h>
@@ -14,21 +15,6 @@
 struct json_object;
 struct wl_display;
 struct wl_egl_window;
-
-typedef struct {
-    int fd;
-    uint32_t stride;
-    uint32_t offset;
-} VividWaylandDmaBufPlane;
-
-typedef struct {
-    uint32_t fourcc;
-    uint64_t modifier;
-    int32_t width;
-    int32_t height;
-    uint32_t n_planes;
-    VividWaylandDmaBufPlane planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-} VividWaylandDmaBufImport;
 
 typedef struct {
     double x;
@@ -77,10 +63,6 @@ void vivid_wayland_egl_disable_compositor_swap_throttle(VividWaylandEgl* egl,
                                                         EGLSurface surface);
 struct json_object* vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl);
 bool vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* context);
-EGLImageKHR vivid_wayland_egl_import_image(VividWaylandEgl* egl,
-                                           const VividWaylandDmaBufImport* import,
-                                           char* error,
-                                           size_t error_size);
 GLuint vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
                                         EGLImageKHR image,
                                         GLenum* texture_target,

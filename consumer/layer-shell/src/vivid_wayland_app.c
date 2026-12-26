@@ -435,18 +435,20 @@ vivid_wayland_output_present(VividWaylandOutput* output)
 
     if (!buffer->import_attempted) {
         buffer->import_attempted = true;
-        VividWaylandDmaBufImport import = {
+        const VividEglDmaBuf import = {
             .fourcc = generation->fourcc,
             .modifier = generation->modifier,
             .width = generation->width,
             .height = generation->height,
             .n_planes = buffer->n_planes,
+            .planes = buffer->planes,
         };
-        memcpy(import.planes, buffer->planes, sizeof(import.planes));
-        char error[256] = { 0 };
-        buffer->egl_image =
-            vivid_wayland_egl_import_image(&output->app->egl, &import, error, sizeof(error));
+        VividWaylandEgl* egl = &output->app->egl;
+        buffer->egl_image = vivid_egl_import_dmabuf(egl->display, egl->create_image, &import);
+        char error[256];
         if (buffer->egl_image == EGL_NO_IMAGE_KHR) {
+            snprintf(error, sizeof(error), "eglCreateImageKHR failed with EGL error 0x%x",
+                     eglGetError());
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
             vivid_wayland_output_retire_generation(output, "import-failed");
             return;
@@ -455,7 +457,7 @@ vivid_wayland_output_present(VividWaylandOutput* output)
         for (uint32_t p = 0; p < buffer->n_planes; p++)
             vivid_wayland_close_fd(&buffer->planes[p].fd);
         buffer->gl_texture =
-            vivid_wayland_egl_create_texture(&output->app->egl, buffer->egl_image,
+            vivid_wayland_egl_create_texture(egl, buffer->egl_image,
                                              &generation->texture_target, error, sizeof(error));
         if (!buffer->gl_texture) {
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);

@@ -126,6 +126,7 @@ qt_add_qml_module(vivid-display-qml
         src/qml_module/log_internal.h
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_sync.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_gbm.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_egl_dmabuf.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_fourcc.h"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.h"

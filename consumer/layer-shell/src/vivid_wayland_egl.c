@@ -18,37 +18,6 @@
 #include <unistd.h>
 #include <wayland-egl.h>
 
-#ifndef EGL_LINUX_DMA_BUF_EXT
-#define EGL_LINUX_DMA_BUF_EXT 0x3270
-#endif
-#ifndef EGL_LINUX_DRM_FOURCC_EXT
-#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
-#endif
-#ifndef EGL_DMA_BUF_PLANE0_FD_EXT
-#define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
-#define EGL_DMA_BUF_PLANE0_OFFSET_EXT 0x3273
-#define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
-#define EGL_DMA_BUF_PLANE1_FD_EXT 0x3275
-#define EGL_DMA_BUF_PLANE1_OFFSET_EXT 0x3276
-#define EGL_DMA_BUF_PLANE1_PITCH_EXT 0x3277
-#define EGL_DMA_BUF_PLANE2_FD_EXT 0x3278
-#define EGL_DMA_BUF_PLANE2_OFFSET_EXT 0x3279
-#define EGL_DMA_BUF_PLANE2_PITCH_EXT 0x327A
-#endif
-#ifndef EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
-#define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
-#define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
-#define EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT 0x3445
-#define EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT 0x3446
-#define EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT 0x3447
-#define EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT 0x3448
-#define EGL_DMA_BUF_PLANE3_FD_EXT 0x3440
-#define EGL_DMA_BUF_PLANE3_OFFSET_EXT 0x3441
-#define EGL_DMA_BUF_PLANE3_PITCH_EXT 0x3442
-#define EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT 0x3449
-#define EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT 0x344A
-#endif
-
 #ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
 #define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
 #endif
@@ -641,98 +610,6 @@ vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* c
         return false;
     }
     return true;
-}
-
-EGLImageKHR
-vivid_wayland_egl_import_image(VividWaylandEgl* egl,
-                               const VividWaylandDmaBufImport* import,
-                               char* error,
-                               size_t error_size)
-{
-    if (!egl || !egl->create_image || !import) {
-        if (error && error_size)
-            snprintf(error, error_size, "EGL DMA-BUF image import is unavailable");
-        return EGL_NO_IMAGE_KHR;
-    }
-
-    bool modifier_implicit = import->modifier == VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID ||
-        import->modifier == VIVID_WAYLAND_DRM_FORMAT_MOD_LINEAR;
-    const char* exts = eglQueryString(egl->display, EGL_EXTENSIONS);
-    bool has_mod_import = has_ext(exts, "EGL_EXT_image_dma_buf_import_modifiers");
-    bool include_modifier = !modifier_implicit;
-    if (include_modifier && !has_mod_import) {
-        if (error && error_size)
-            snprintf(error,
-                     error_size,
-                     "modifier=0x%llx requires EGL_EXT_image_dma_buf_import_modifiers",
-                     (unsigned long long)import->modifier);
-        return EGL_NO_IMAGE_KHR;
-    }
-
-    EGLint attrs[64];
-    size_t n = 0;
-    attrs[n++] = EGL_WIDTH;
-    attrs[n++] = import->width;
-    attrs[n++] = EGL_HEIGHT;
-    attrs[n++] = import->height;
-    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
-    attrs[n++] = (EGLint)import->fourcc;
-
-    const EGLint fd_attr[] = {
-        EGL_DMA_BUF_PLANE0_FD_EXT,
-        EGL_DMA_BUF_PLANE1_FD_EXT,
-        EGL_DMA_BUF_PLANE2_FD_EXT,
-        EGL_DMA_BUF_PLANE3_FD_EXT,
-    };
-    const EGLint off_attr[] = {
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-        EGL_DMA_BUF_PLANE2_OFFSET_EXT,
-        EGL_DMA_BUF_PLANE3_OFFSET_EXT,
-    };
-    const EGLint pitch_attr[] = {
-        EGL_DMA_BUF_PLANE0_PITCH_EXT,
-        EGL_DMA_BUF_PLANE1_PITCH_EXT,
-        EGL_DMA_BUF_PLANE2_PITCH_EXT,
-        EGL_DMA_BUF_PLANE3_PITCH_EXT,
-    };
-    const EGLint mod_lo[] = {
-        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-        EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
-        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
-        EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
-    };
-    const EGLint mod_hi[] = {
-        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-        EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
-        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
-        EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
-    };
-
-    for (uint32_t i = 0;
-         i < import->n_planes && i < VIVID_DISPLAY_DMABUF_MAX_PLANES;
-         i++) {
-        attrs[n++] = fd_attr[i];
-        attrs[n++] = import->planes[i].fd;
-        attrs[n++] = off_attr[i];
-        attrs[n++] = (EGLint)import->planes[i].offset;
-        attrs[n++] = pitch_attr[i];
-        attrs[n++] = (EGLint)import->planes[i].stride;
-        if (include_modifier) {
-            attrs[n++] = mod_lo[i];
-            attrs[n++] = (EGLint)(import->modifier & 0xffffffffull);
-            attrs[n++] = mod_hi[i];
-            attrs[n++] = (EGLint)((import->modifier >> 32) & 0xffffffffull);
-        }
-    }
-    attrs[n++] = EGL_NONE;
-
-    EGLImageKHR image =
-        egl->create_image(egl->display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-    if (image == EGL_NO_IMAGE_KHR && error && error_size) {
-        snprintf(error, error_size, "eglCreateImageKHR failed with EGL error 0x%x", eglGetError());
-    }
-    return image;
 }
 
 static GLenum

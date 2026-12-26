@@ -826,17 +826,9 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
      * tiny and implicit-modifier, matching the runtime import path used for
      * LINEAR/INVALID buffers.
      */
-    const EGLint attrs[] = {
-        EGL_WIDTH, 64,
-        EGL_HEIGHT, 64,
-        EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(fourcc),
-        EGL_DMA_BUF_PLANE0_FD_EXT, boFd,
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-        EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(gbm_bo_get_stride(bo)),
-        EGL_NONE,
-    };
-    EGLImageKHR image =
-        createImage(eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    const VividDmaBufPlaneInfo plane { boFd, gbm_bo_get_stride(bo), 0 };
+    const VividEglDmaBuf buffer { fourcc, DrmFormatModLinear, 64, 64, 1, &plane };
+    EGLImageKHR image = vivid_egl_import_dmabuf(eglDisplay, createImage, &buffer);
     const EGLint eglError = image == EGL_NO_IMAGE_KHR ? eglGetError() : EGL_SUCCESS;
     if (image != EGL_NO_IMAGE_KHR)
         destroyImage(eglDisplay, image);
@@ -2554,13 +2546,35 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
      * may be delayed or lost during rapid video-to-video reconfiguration. */
     retireGenerationsForOutput(generation.outputId, QStringLiteral("bind-replaced"));
 
+    generation.buffers.reserve(buffers.size());
     for (const QJsonValue& bufferValue : buffers) {
         const QJsonObject bufferObject = bufferValue.toObject();
-        Buffer buffer;
+        Buffer& buffer = generation.buffers.emplaceBack();
         buffer.index = jsonUInt32(bufferObject.value(QStringLiteral("index")));
         buffer.size = jsonUInt64(bufferObject.value(QStringLiteral("size")));
 
         const QJsonArray planes = bufferObject.value(QStringLiteral("planes")).toArray();
+        if (planes.isEmpty() || planes.size() > Proto::VIVID_DISPLAY_DMABUF_MAX_PLANES) {
+            closeGenerationFds(generation);
+            const QString message = QStringLiteral("BIND_BUFFERS has an invalid plane count");
+            setLastError(message);
+            sendBindFailed(generation, 1, message);
+            return;
+        }
+        const quint32 bufferPlanes = static_cast<quint32>(planes.size());
+        if (generation.planesPerBuffer == 0) {
+            generation.planesPerBuffer = bufferPlanes;
+        } else if (generation.planesPerBuffer != bufferPlanes) {
+            closeGenerationFds(generation);
+            const QString message =
+                QStringLiteral("BIND_BUFFERS planes_per_buffer mismatch expected=%1 actual=%2")
+                    .arg(generation.planesPerBuffer)
+                    .arg(bufferPlanes);
+            setLastError(message);
+            sendBindFailed(generation, 1, message);
+            return;
+        }
+        buffer.planes.reserve(planes.size());
         for (const QJsonValue& planeValue : planes) {
             const QJsonObject planeObject = planeValue.toObject();
             const quint32 fdIndex = jsonUInt32(planeObject.value(QStringLiteral("fdIndex")));
@@ -2574,34 +2588,12 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
                 return;
             }
 
-            Plane plane;
+            VividDmaBufPlaneInfo plane;
             plane.fd = fd;
             plane.stride = jsonUInt32(planeObject.value(QStringLiteral("stride")));
             plane.offset = jsonUInt32(planeObject.value(QStringLiteral("offset")));
             buffer.planes.push_back(plane);
         }
-
-        if (buffer.planes.isEmpty()) {
-            closeGenerationFds(generation);
-            const QString message = QStringLiteral("BIND_BUFFERS buffer has no planes");
-            setLastError(message);
-            sendBindFailed(generation, 1, message);
-            return;
-        }
-        const quint32 bufferPlanes = static_cast<quint32>(buffer.planes.size());
-        if (generation.planesPerBuffer == 0) {
-            generation.planesPerBuffer = bufferPlanes;
-        } else if (generation.planesPerBuffer != bufferPlanes) {
-            closeGenerationFds(generation);
-            const QString message =
-                QStringLiteral("BIND_BUFFERS planes_per_buffer mismatch expected=%1 actual=%2")
-                    .arg(generation.planesPerBuffer)
-                    .arg(bufferPlanes);
-            setLastError(message);
-            sendBindFailed(generation, 1, message);
-            return;
-        }
-        generation.buffers.push_back(buffer);
     }
 
     generation.drmFd = vivid_drm_sync_open(qPrintable(renderNode));
@@ -3121,7 +3113,7 @@ void VividDisplay::closeGenerationFds(Generation& generation)
     // Pending frames borrow the pool's DRM file through their final release.
     closeFd(generation.drmFd);
     for (Buffer& buffer : generation.buffers)
-        for (Plane& plane : buffer.planes)
+        for (VividDmaBufPlaneInfo& plane : buffer.planes)
             closeFd(plane.fd);
 }
 
@@ -3592,52 +3584,16 @@ bool VividDisplay::importEglPool(Generation& generation)
         return false;
     }
 
-    QVector<EGLint> attrs;
-    attrs.reserve(7 + generation.planesPerBuffer * (includeModifier ? 10 : 6));
     for (Buffer& buffer : generation.buffers) {
-        attrs.clear();
-        attrs << EGL_WIDTH << generation.width
-              << EGL_HEIGHT << generation.height
-              << EGL_LINUX_DRM_FOURCC_EXT << static_cast<EGLint>(generation.fourcc);
-
-        for (int i = 0; i < buffer.planes.size(); i++) {
-            const Plane& plane = buffer.planes[i];
-            const EGLint fdAttr = i == 0 ? EGL_DMA_BUF_PLANE0_FD_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_FD_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_FD_EXT
-                         : EGL_DMA_BUF_PLANE3_FD_EXT;
-            const EGLint offsetAttr = i == 0 ? EGL_DMA_BUF_PLANE0_OFFSET_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_OFFSET_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_OFFSET_EXT
-                         : EGL_DMA_BUF_PLANE3_OFFSET_EXT;
-            const EGLint pitchAttr = i == 0 ? EGL_DMA_BUF_PLANE0_PITCH_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_PITCH_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_PITCH_EXT
-                         : EGL_DMA_BUF_PLANE3_PITCH_EXT;
-            attrs << fdAttr << plane.fd
-                  << offsetAttr << static_cast<EGLint>(plane.offset)
-                  << pitchAttr << static_cast<EGLint>(plane.stride);
-
-            // LINEAR has an implicit import path. Other layouts require explicit
-            // modifiers to describe the auxiliary planes.
-            if (includeModifier) {
-                const EGLint modLo = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
-                    : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT
-                    : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT
-                             : EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT;
-                const EGLint modHi = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
-                    : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT
-                    : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT
-                             : EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT;
-                attrs << modLo << static_cast<EGLint>(generation.modifier & 0xffffffffull)
-                      << modHi << static_cast<EGLint>((generation.modifier >> 32) & 0xffffffffull);
-            }
-        }
-        attrs << EGL_NONE;
-
-        EGLImageKHR image =
-            createImage(generation.eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
-                        nullptr, attrs.constData());
+        const VividEglDmaBuf import {
+            .fourcc = generation.fourcc,
+            .modifier = generation.modifier,
+            .width = generation.width,
+            .height = generation.height,
+            .n_planes = generation.planesPerBuffer,
+            .planes = buffer.planes.constData(),
+        };
+        EGLImageKHR image = vivid_egl_import_dmabuf(generation.eglDisplay, createImage, &import);
         if (image == EGL_NO_IMAGE_KHR) {
             setLastError(QStringLiteral("eglCreateImageKHR failed with EGL error 0x%1")
                              .arg(static_cast<uint>(eglGetError()), 0, 16));
@@ -3648,7 +3604,7 @@ bool VividDisplay::importEglPool(Generation& generation)
 
         /* EGL_EXT_image_dma_buf_import retains the dma-buf independently; the
          * protocol descriptors are no longer needed after image creation. */
-        for (Plane& plane : buffer.planes)
+        for (VividDmaBufPlaneInfo& plane : buffer.planes)
             closeFd(plane.fd);
     }
 
@@ -3755,7 +3711,7 @@ bool VividDisplay::ensureVulkanBufferImported(Generation& generation, Buffer& bu
     import.modifier = generation.modifier;
     import.n_planes = generation.planesPerBuffer;
     for (uint32_t i = 0; i < import.n_planes; i++) {
-        const Plane& plane = buffer.planes.at(static_cast<int>(i));
+        const VividDmaBufPlaneInfo& plane = buffer.planes.at(static_cast<int>(i));
         import.fds[i] = plane.fd;
         import.strides[i] = plane.stride;
         import.offsets[i] = plane.offset;
