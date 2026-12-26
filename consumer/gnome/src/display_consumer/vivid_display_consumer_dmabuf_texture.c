@@ -6,7 +6,7 @@
  */
 
 #include "vivid_display_consumer_dmabuf_texture.h"
-#include "vivid_display_consumer_vulkan_backend.h"
+#include "vivid_vulkan_backend.h"
 #include "vivid_drm_sync.h"
 
 #include <json-glib/json-glib.h>

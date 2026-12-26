@@ -15,11 +15,11 @@ vivid_display_consumer_deps = [
 
 vivid_display_consumer_sources = files(
   '../../../common/vivid_drm_sync.c',
+  '../../../common/vivid_vulkan_backend.c',
+  '../../../common/vivid_vulkan_blit.c',
   'vivid_display_consumer_buffer_paintable.c',
   'vivid_display_consumer_dmabuf_texture.c',
   'vivid_display_consumer_receiver.c',
-  'vivid_display_consumer_vulkan_backend.c',
-  'vivid_display_consumer_vulkan_blit.c',
 )
 
 vivid_display_consumer_headers = files(

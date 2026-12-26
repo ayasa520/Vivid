@@ -38,8 +38,8 @@
 #include <vulkan/vulkan.h>
 
 extern "C" {
-#include "vivid_kde_vulkan_backend.h"
-#include "vivid_kde_vulkan_blit.h"
+#include "vivid_vulkan_backend.h"
+#include "vivid_vulkan_blit.h"
 }
 
 #include "vivid_protocol_cpp.hpp"

@@ -6,30 +6,17 @@
  */
 
 /*
- * Vulkan dmabuf -> shadow image blitter for libwaywallen_display hosts.
+ * Vulkan DMA-BUF blitter shared by the GNOME and KDE consumers.
  *
- * Imported dmabuf VkImages are created with TRANSFER_SRC usage only
- * (per-modifier format features often exclude SAMPLED on vendor
- * tilings). The host needs a sampler-friendly OPTIMAL VkImage; this
- * blitter owns that "shadow" and copies each frame into it on the
- * host's queue.
+ * Some producer modifiers only support transfer reads. Each output copies
+ * the imported image to a shadow on the host queue. Qt samples the optimal
+ * image directly. GTK imports a linear export through GDK.
  *
- * The copy is fully asynchronous with respect to the calling thread.
- * The KDE plugin runs the blitter on Qt's scene graph render thread, so
- * the blitter must never wait for GPU progress there: the producer
- * publishes frames right after vkQueueSubmit (its acquire sync_file is
- * still pending), and on a saturated GPU each frame's GPU work can take
- * tens of milliseconds. A CPU-side wait per frame would stall the whole
- * wallpaper window's scene graph for that long every frame. Instead the
- * blit waits for the acquire fence on the GPU, exports its own
- * completion as a sync_file, and hands that fence to the shadow's
- * dma_resv when the shadow is exported (implicit sync for external
- * readers) and to the daemon's release syncobj (so the producer may
- * reuse the source slot once the copy has finished). Qt samples the
- * shadow on the same VkQueue, so its reads are ordered after the copy
- * by queue submission order. A small ring of command buffers keeps
- * several copies in flight; when the ring is full the frame is dropped
- * and its source slot is released immediately.
+ * The GPU waits on the producer's acquire fence. The completion fence is
+ * attached to the release syncobj for slot reuse and to the shadow DMA-BUF
+ * when exported. A small command ring allows copies to overlap without
+ * stalling the UI or render thread. A full ring drops the incoming frame
+ * and releases the source slot.
  *
  * Reuses ww_vk_backend_t for the device-level fns it shares with the
  * dmabuf import path; resolves command-recording / fence / submit
@@ -41,7 +28,7 @@
 
 #ifdef WW_HAVE_VULKAN
 
-#    include "vivid_kde_vulkan_backend.h"
+#    include "vivid_vulkan_backend.h"
 
 #    include <vulkan/vulkan.h>
 

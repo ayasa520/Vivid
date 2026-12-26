@@ -107,13 +107,14 @@ configure_file(
     @ONLY
 )
 
+set(VIVID_CONSUMER_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../common")
+
 qt_add_qml_module(vivid-display-qml
     URI ${VIVID_KDE_QML_URI}
     VERSION 1.0
     PLUGIN_TARGET vivid-display-qml
     SOURCES
         src/qml_module/vivid_display.hpp
-        "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_drm_sync.c"
         src/qml_module/vivid_display.cpp
         src/qml_module/vivid_protocol_constants.hpp
         src/qml_module/vivid_protocol_cpp.hpp
@@ -122,12 +123,13 @@ qt_add_qml_module(vivid-display-qml
         src/qml_module/vivid_media_bridge.hpp
         src/qml_module/vivid_media_bridge.cpp
         src/qml_module/plugin_info.hpp
-        src/qml_module/vivid_kde_vulkan_backend.c
-        src/qml_module/vivid_kde_vulkan_backend.h
-        src/qml_module/vivid_kde_vulkan_blit.c
-        src/qml_module/vivid_kde_vulkan_blit.h
-        src/qml_module/vivid_kde_drm_fourcc.h
         src/qml_module/log_internal.h
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_sync.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_fourcc.h"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.h"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_blit.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_blit.h"
     OUTPUT_DIRECTORY
         "${CMAKE_CURRENT_BINARY_DIR}/${_wallpaper_qml_uri_path}"
 )
@@ -154,7 +156,7 @@ if(GBM_FOUND)
 endif()
 target_include_directories(vivid-display-qml PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/qml_module"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../common"
+    "${VIVID_CONSUMER_COMMON_DIR}"
     "${VIVID_PROTOCOL_DIR}"
 )
 target_compile_definitions(vivid-display-qml PRIVATE

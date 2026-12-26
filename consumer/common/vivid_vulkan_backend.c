@@ -20,8 +20,8 @@
 
 #    define _GNU_SOURCE
 
-#    include "vivid_display_consumer_vulkan_backend.h"
-#    include "vivid_display_consumer_drm_fourcc.h"
+#    include "vivid_vulkan_backend.h"
+#    include "vivid_drm_fourcc.h"
 #    include "log_internal.h"
 
 #    include <dlfcn.h>

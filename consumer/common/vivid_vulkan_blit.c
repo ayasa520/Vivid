@@ -16,7 +16,7 @@
 
 #ifdef WW_HAVE_VULKAN
 
-#    include "vivid_kde_vulkan_blit.h"
+#    include "vivid_vulkan_blit.h"
 #    include "log_internal.h"
 
 #    include <errno.h>

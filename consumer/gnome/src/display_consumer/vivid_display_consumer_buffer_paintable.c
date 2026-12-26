@@ -9,8 +9,8 @@
 
 #include "vivid_display_consumer_buffer_paintable.h"
 #include "vivid_drm_sync.h"
-#include "vivid_display_consumer_vulkan_backend.h"
-#include "vivid_display_consumer_vulkan_blit.h"
+#include "vivid_vulkan_backend.h"
+#include "vivid_vulkan_blit.h"
 #include "vivid_display_protocol_json.h"
 
 #include <errno.h>
