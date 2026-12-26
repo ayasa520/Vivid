@@ -113,6 +113,7 @@ qt_add_qml_module(vivid-display-qml
     PLUGIN_TARGET vivid-display-qml
     SOURCES
         src/qml_module/vivid_display.hpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_drm_sync.c"
         src/qml_module/vivid_display.cpp
         src/qml_module/vivid_protocol_constants.hpp
         src/qml_module/vivid_protocol_cpp.hpp

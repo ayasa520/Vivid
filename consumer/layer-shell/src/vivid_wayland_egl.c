@@ -245,8 +245,12 @@ static void
 init_gl_resources(VividWaylandEgl* egl)
 {
     egl->program = link_program(GL_TEXTURE_2D);
-    egl->image_target_texture =
-        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    // Probe GLES while the context is current. A monitor can disappear and
+    // detach its surface before the next producer handshake.
+    if (has_ext((const char*)glGetString(GL_EXTENSIONS), "GL_OES_EGL_image")) {
+        egl->image_target_texture =
+            (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    }
     fill_gpu_identity(egl);
 }
 
@@ -510,18 +514,16 @@ probe_gbm_plane_count(uint32_t fourcc, uint64_t modifier, VividWaylandGpuIdentit
 static bool
 dmabuf_requirements_available(VividWaylandEgl* egl)
 {
-    if (!egl || egl->display == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT ||
-        !egl->program) {
-        vivid_wayland_error("DMA-BUF capability probing requires a current GLES context");
+    if (!egl || egl->display == EGL_NO_DISPLAY || !egl->program) {
+        vivid_wayland_error("DMA-BUF capability probing requires an initialized GLES context");
         return false;
     }
 
     const char* egl_exts = eglQueryString(egl->display, EGL_EXTENSIONS);
-    const char* gl_exts = (const char*)glGetString(GL_EXTENSIONS);
     bool import_ready = has_ext(egl_exts, "EGL_EXT_image_dma_buf_import") &&
         has_ext(egl_exts, "EGL_EXT_image_dma_buf_import_modifiers") && egl->create_image &&
         egl->destroy_image && egl->query_dmabuf_formats && egl->query_dmabuf_modifiers &&
-        has_ext(gl_exts, "GL_OES_EGL_image") && egl->image_target_texture;
+        egl->image_target_texture;
     bool acquire_ready = has_ext(egl_exts, "EGL_ANDROID_native_fence_sync") &&
         has_ext(egl_exts, "EGL_KHR_wait_sync") && egl->create_sync && egl->wait_sync &&
         egl->destroy_sync;
@@ -544,7 +546,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
      * display-v1 caps are authoritative: every tuple and synchronization mode
      * published here may be selected immediately by the producer. Refuse to
      * publish caps unless the exact import, acquire, and release operations
-     * used by the frame path are available in the current EGL/GLES context.
+     * used by the frame path are available on this EGL display and context.
      */
     if (!dmabuf_requirements_available(egl))
         return NULL;

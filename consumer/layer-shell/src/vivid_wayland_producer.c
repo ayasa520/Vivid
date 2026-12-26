@@ -888,6 +888,15 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     if (!app)
         return;
     if (app->producer_fd >= 0) {
+        for (uint32_t i = 0; i < app->n_outputs; i++) {
+            const VividWaylandGeneration* pool = &app->outputs[i].generation;
+            if (!pool->id)
+                continue;
+            const int rc = vivid_drm_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
+            if (rc < 0)
+                vivid_wayland_warn("failed to release queued frames: %s", strerror(-rc));
+            break;
+        }
         close(app->producer_fd);
         app->producer_fd = -1;
     }

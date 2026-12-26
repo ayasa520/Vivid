@@ -122,6 +122,7 @@ vivid_wayland_protocol(
 set(VIVID_LAYER_SHELL_TARGET vivid-layer-shell-consumer)
 
 add_executable(${VIVID_LAYER_SHELL_TARGET}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_drm_sync.c"
     src/vivid_wayland_main.c
     src/vivid_wayland_app.c
     src/vivid_wayland_input.c

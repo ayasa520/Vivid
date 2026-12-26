@@ -2191,20 +2191,10 @@ void VividDisplay::closeTransport(bool keepLastFrame)
     m_writeNotifier = nullptr;
 
     if (m_fd >= 0) {
-        // Stop new sends before draining frames queued while Plasma was
-        // replacing the wallpaper. These slots never reached the GPU, but
-        // the producer is already waiting on their release sync objects.
-        ::shutdown(m_fd, SHUT_RDWR);
-        while (!m_generations.isEmpty() &&
-               vivid_display_recv_frame_nonblocking(m_fd, &m_recvState) ==
-                   Proto::VIVID_DISPLAY_CODEC_FRAME_DONE) {
-            if (m_recvState.opcode == Proto::VIVID_DISPLAY_EVT_FRAME_READY &&
-                m_recvState.n_fds == Proto::VIVID_DISPLAY_FRAME_READY_FD_COUNT) {
-                signalReleaseSyncobj(m_generations.constLast().drmFd,
-                                     m_recvState.fds[1],
-                                     QStringLiteral("transport-drain"));
-            }
-            vivid_display_recv_state_clear(&m_recvState);
+        if (!m_generations.isEmpty()) {
+            const int rc = vivid_drm_sync_drain(m_fd, &m_recvState, m_generations.constLast().drmFd);
+            if (rc < 0)
+                qCWarning(lcWallpaperKde, "failed to release queued frames: %s", strerror(-rc));
         }
         ::close(m_fd);
         m_fd = -1;

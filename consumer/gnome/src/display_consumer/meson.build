@@ -14,6 +14,7 @@ vivid_display_consumer_deps = [
 ]
 
 vivid_display_consumer_sources = files(
+  '../../../common/vivid_drm_sync.c',
   'vivid_display_consumer_buffer_paintable.c',
   'vivid_display_consumer_dmabuf_texture.c',
   'vivid_display_consumer_receiver.c',

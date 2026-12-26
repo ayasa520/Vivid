@@ -584,14 +584,11 @@ handle_layer_closed(void* data, struct zwlr_layer_surface_v1* layer)
     VividWaylandOutput* output = data;
     (void)layer;
     vivid_wayland_warn("layer closed for %s", output->name[0] ? output->name : "(unnamed)");
-    bool changed_topology = output->configured || output->registered;
+    if ((output->configured || output->registered) && output->app->initial_topology_ready)
+        vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
     vivid_wayland_output_destroy_layer(output);
     output->layer_closed = true;
-    if (output->app) {
-        if (changed_topology && output->app->initial_topology_ready)
-            vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
-        renumber_outputs(output->app);
-    }
+    renumber_outputs(output->app);
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_listener = {
@@ -918,7 +915,9 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
         if (output->registry_name != registry_name)
             continue;
         vivid_wayland_log("output removed %s", output->name[0] ? output->name : "(unnamed)");
-        bool changed_topology = output->layer_surface || output->configured || output->registered;
+        if (app->initial_topology_ready &&
+            (output->layer_surface || output->configured || output->registered))
+            vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
         vivid_wayland_output_destroy_layer(output);
         if (output->xdg_output) {
             zxdg_output_v1_destroy(output->xdg_output);
@@ -929,8 +928,6 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
             output->wl_output = NULL;
         }
         output->destroyed = true;
-        if (changed_topology && app->initial_topology_ready)
-            vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
         renumber_outputs(app);
         return;
     }
