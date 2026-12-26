@@ -297,7 +297,7 @@ export class DisplayHelperService {
             if (!geometry)
                 continue;
 
-            let scale = 1;
+            let scale;
             try {
                 scale = Number(global.display.get_monitor_scale(index));
             } catch (_e) {
@@ -503,7 +503,7 @@ export class DisplayHelperService {
         if (!procDir.query_exists(null))
             return;
 
-        let enumerator = null;
+        let enumerator;
         try {
             enumerator = procDir.enumerate_children(
                 'standard::name',

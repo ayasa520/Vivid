@@ -27,11 +27,7 @@ import {
     VIVID_DISPLAY_EVT_SET_CONFIG,
     VIVID_DISPLAY_EVT_UNBIND,
     VIVID_DISPLAY_EVT_WELCOME,
-    VIVID_DISPLAY_FRAME_READY_BODY_BYTES,
     VIVID_DISPLAY_FRAME_READY_FD_COUNT,
-    VIVID_DISPLAY_POINTER_AXIS_BODY_BYTES,
-    VIVID_DISPLAY_POINTER_BUTTON_BODY_BYTES,
-    VIVID_DISPLAY_POINTER_MOTION_BODY_BYTES,
     VIVID_DISPLAY_PROTOCOL_NAME,
     VIVID_DISPLAY_PROTOCOL_VERSION,
     VIVID_DISPLAY_REQ_AUDIO_SAMPLES_BIN,
@@ -45,7 +41,6 @@ import {
     VIVID_DISPLAY_REQ_REGISTER_OUTPUT,
     VIVID_DISPLAY_REQ_UNBIND_DONE,
     VIVID_DISPLAY_REQ_WINDOW_STATE,
-    VIVID_DISPLAY_UNBIND_BODY_BYTES,
 } from './protocol-constants.js';
 import {
     decodeFrameReady,
@@ -68,12 +63,7 @@ const PROTOCOL_NAME = VIVID_DISPLAY_PROTOCOL_NAME;
 const PROTOCOL_VERSION = VIVID_DISPLAY_PROTOCOL_VERSION;
 const MAX_BODY_BYTES = VIVID_DISPLAY_CODEC_MAX_BODY_BYTES;
 const FRAME_HEADER_BYTES = 4;
-const POINTER_MOTION_BODY_BYTES = VIVID_DISPLAY_POINTER_MOTION_BODY_BYTES;
-const POINTER_BUTTON_BODY_BYTES = VIVID_DISPLAY_POINTER_BUTTON_BODY_BYTES;
-const POINTER_AXIS_BODY_BYTES = VIVID_DISPLAY_POINTER_AXIS_BODY_BYTES;
-const FRAME_READY_BODY_BYTES = VIVID_DISPLAY_FRAME_READY_BODY_BYTES;
 const FRAME_READY_FD_COUNT = VIVID_DISPLAY_FRAME_READY_FD_COUNT;
-const UNBIND_BODY_BYTES = VIVID_DISPLAY_UNBIND_BODY_BYTES;
 
 const REQ_HELLO = VIVID_DISPLAY_REQ_HELLO;
 const REQ_REGISTER_OUTPUT = VIVID_DISPLAY_REQ_REGISTER_OUTPUT;
@@ -389,42 +379,9 @@ const bytesFromGBytes = bytes => {
     return data instanceof Uint8Array ? data : new Uint8Array(data);
 };
 
-const readUint16LE = (bytes, offset) =>
-    (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-
-const readUint32LE = (bytes, offset) =>
-    (bytes[offset] ?? 0) |
-    ((bytes[offset + 1] ?? 0) << 8) |
-    ((bytes[offset + 2] ?? 0) << 16) |
-    ((bytes[offset + 3] ?? 0) << 24);
-
-const readUint64LE = (bytes, offset) => {
-    const low = readUint32LE(bytes, offset) >>> 0;
-    const high = readUint32LE(bytes, offset + 4) >>> 0;
-    return high * 0x100000000 + low;
-};
-
 const writeUint16LE = (bytes, offset, value) => {
     bytes[offset] = value & 0xff;
     bytes[offset + 1] = (value >> 8) & 0xff;
-};
-
-const writeUint32LE = (bytes, offset, value) => {
-    bytes[offset] = value & 0xff;
-    bytes[offset + 1] = (value >> 8) & 0xff;
-    bytes[offset + 2] = (value >> 16) & 0xff;
-    bytes[offset + 3] = (value >> 24) & 0xff;
-};
-
-const writeFloat32LE = (bytes, offset, value) => {
-    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 4);
-    view.setFloat32(0, Number(value) || 0, true);
-};
-
-const writeUint64LE = (bytes, offset, value) => {
-    const normalized = Math.max(0, Math.floor(Number(value) || 0));
-    writeUint32LE(bytes, offset, normalized >>> 0);
-    writeUint32LE(bytes, offset + 4, Math.floor(normalized / 0x100000000) >>> 0);
 };
 
 const encodeFrame = (opcode, body = new Uint8Array(0)) => {
@@ -735,7 +692,6 @@ const cloneArray = values => {
 };
 const clampColorChannel = value => Math.max(0, Math.min(1, Number(value) || 0));
 const clampByte = value => Math.max(0, Math.min(255, Number(value) || 0));
-const clipNumber = (value, min, max) => Math.max(min, Math.min(max, value));
 const cloneMediaColor = color => color.map(channel => clampColorChannel(channel));
 const normalizeByteColor = color => color.map(channel => clampColorChannel(channel / 255));
 const formatMediaColorForLog = color => (Array.isArray(color) ? color : [])
@@ -1141,7 +1097,7 @@ class SceneMediaMonitor {
 
         this._monitor = new Mpris.MprisMonitor({
             warn: message => log(`media monitor: ${message}`),
-            onChanged: ({active, snapshots}) => {
+            onChanged: ({active}) => {
                 this._scheduleRecompute(active);
             },
         });
@@ -1864,9 +1820,8 @@ class WebAudioVisualizerCapture {
             return;
         }
 
-        let sampleRate = 0;
         try {
-            sampleRate = detectPulseDefaultSinkSampleRate();
+            const sampleRate = detectPulseDefaultSinkSampleRate();
             this._configureSpectrum(sampleRate);
             this._pipeline = Gst.parse_launch(
                 'pulsesrc device=@DEFAULT_MONITOR@ client-name=VividWallpaperVisualizer ' +
@@ -1894,7 +1849,7 @@ class WebAudioVisualizerCapture {
         this._bus.add_signal_watch();
         this._busSignalIds = [
             this._bus.connect('message::error', (_bus, message) => {
-                let details = '';
+                let details;
                 try {
                     const [error, debugInfo] = message.parse_error();
                     details = error?.message ?? String(error ?? '');
@@ -2452,7 +2407,7 @@ class OutputWindow {
             return;
         }
 
-        let textureRefreshUsec = 0;
+        let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
             if (generation.payload?.presentationPath !== 'shadow-copy')
@@ -2704,8 +2659,6 @@ class DisplayConnection {
         this._reconnectSourceId = 0;
         this._applicationHoldAcquired = false;
         this._lastWindowState = null;
-        this._lastMediaState = defaultMediaStatePayload();
-        this._lastAudioSamples = buildSilentWebAudioFrame();
         this._negotiatedVersion = PROTOCOL_VERSION;
         this._mediaRuntime = new MediaRuntimeBridge({
             onMediaState: payload => this.sendMediaState(payload),
@@ -2879,10 +2832,9 @@ class DisplayConnection {
     }
 
     sendMediaState(payload) {
-        this._lastMediaState = normalizeMediaStatePayload(payload);
-        let frame = null;
+        let frame;
         try {
-            frame = encodeJsonFrame(REQ_MEDIA_STATE, this._lastMediaState);
+            frame = encodeJsonFrame(REQ_MEDIA_STATE, normalizeMediaStatePayload(payload));
         } catch (error) {
             log(`media state encode failed: ${error}`);
             return false;
@@ -2892,12 +2844,11 @@ class DisplayConnection {
     }
 
     sendAudioSamples(samples) {
-        this._lastAudioSamples = normalizeAudioSamplesPayload(samples);
-        const count = this._lastAudioSamples.length;
+        const normalized = normalizeAudioSamplesPayload(samples);
         const timeUsec = GLib.get_monotonic_time();
-        let frame = null;
+        let frame;
         try {
-            const body = encodeAudioSamplesBin(count, timeUsec, this._lastAudioSamples);
+            const body = encodeAudioSamplesBin(normalized.length, timeUsec, normalized);
             frame = encodeFrame(REQ_AUDIO_SAMPLES_BIN, body);
         } catch (error) {
             log(`audio samples encode failed: ${error}`);
@@ -3299,8 +3250,8 @@ class StdinBridge {
 
     _readNext() {
         this._stream.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, result) => {
-            let line = null;
-            let length = 0;
+            let line;
+            let length;
             try {
                 [line, length] = stream.read_line_finish_utf8(result);
             } catch (error) {
