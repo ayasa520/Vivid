@@ -2493,8 +2493,11 @@ void VividDisplay::onSocketReadable()
         return;
 
     if (result == Proto::VIVID_DISPLAY_CODEC_FRAME_DONE) {
-        QByteArray body(reinterpret_cast<const char*>(m_recvState.body),
-                        static_cast<qsizetype>(m_recvState.body_len));
+        // Dispatch consumes the bytes synchronously, before the receive
+        // state is cleared for the next frame.
+        const auto body = QByteArray::fromRawData(
+            reinterpret_cast<const char*>(m_recvState.body),
+            static_cast<qsizetype>(m_recvState.body_len));
         handleIncomingFrame(m_recvState.opcode, body, &m_recvState);
         vivid_display_recv_state_clear(&m_recvState);
         return;
