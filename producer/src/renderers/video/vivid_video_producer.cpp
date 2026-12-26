@@ -588,25 +588,6 @@ compute_video_fit_parameters(VideoFillMode mode,
 }
 
 #ifdef WP_VIDEO_HAS_CUDA
-/*
- * YCbCr -> RGB terms handed to the CUDA kernel as 8.8 fixed point, derived from
- * the stream's colorimetry, plus the chroma sample offsets in 16.16 luma units.
- */
-struct VideoColorParameters
-{
-    int32_t y_offset { 16 };
-    int32_t y_scale { 298 };
-    int32_t r_v { 459 };
-    int32_t g_u { 55 };
-    int32_t g_v { 136 };
-    int32_t b_u { 541 };
-    uint32_t chroma_off_x_fp { 0 };
-    uint32_t chroma_off_y_fp { 1u << 15 };
-    const char* matrix_name { "bt709" };
-    const char* range_name { "limited" };
-    const char* chroma_site_name { "mpeg2" };
-};
-
 const char*
 video_color_matrix_name(GstVideoColorMatrix matrix)
 {
@@ -620,83 +601,12 @@ video_color_matrix_name(GstVideoColorMatrix matrix)
     }
 }
 
-/*
- * The decoder's caps carry the stream colorimetry; GStreamer leaves the fields
- * UNKNOWN when the bitstream does not signal them, in which case the same
- * defaults GStreamer's own converters apply are used: BT.709 for HD sizes and
- * BT.601 below that, limited range, and MPEG-2 style chroma siting (chroma
- * co-sited with even luma columns, centred between luma rows).
- */
-VideoColorParameters
-compute_video_color_parameters(const GstVideoInfo& info)
+const char*
+video_chroma_site_name(const video::YuvConversion& color)
 {
-    VideoColorParameters params;
-
-    GstVideoColorMatrix matrix = info.colorimetry.matrix;
-    if (matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN || matrix == GST_VIDEO_COLOR_MATRIX_RGB) {
-        matrix = GST_VIDEO_INFO_HEIGHT(&info) > 576 ? GST_VIDEO_COLOR_MATRIX_BT709
-                                                    : GST_VIDEO_COLOR_MATRIX_BT601;
-    }
-    double kr = 0.2126;
-    double kb = 0.0722;
-    switch (matrix) {
-    case GST_VIDEO_COLOR_MATRIX_BT601:
-        kr = 0.299;
-        kb = 0.114;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_BT2020:
-        kr = 0.2627;
-        kb = 0.0593;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_SMPTE240M:
-        kr = 0.212;
-        kb = 0.087;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_FCC:
-        kr = 0.30;
-        kb = 0.11;
-        break;
-    default:
-        break;
-    }
-    const double kg = 1.0 - kr - kb;
-
-    const bool full_range = info.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_255;
-    const double luma_scale = full_range ? 1.0 : 255.0 / 219.0;
-    const double chroma_scale = full_range ? 1.0 : 255.0 / 224.0;
-    const auto fixed_8_8 = [](double value) {
-        return static_cast<int32_t>(std::llround(value * 256.0));
-    };
-    params.y_offset = full_range ? 0 : 16;
-    params.y_scale = fixed_8_8(luma_scale);
-    params.r_v = fixed_8_8(2.0 * (1.0 - kr) * chroma_scale);
-    params.g_u = fixed_8_8(2.0 * kb * (1.0 - kb) / kg * chroma_scale);
-    params.g_v = fixed_8_8(2.0 * kr * (1.0 - kr) / kg * chroma_scale);
-    params.b_u = fixed_8_8(2.0 * (1.0 - kb) * chroma_scale);
-    params.matrix_name = video_color_matrix_name(matrix);
-    params.range_name = full_range ? "full" : "limited";
-
-    /*
-     * A co-sited chroma sample sits on luma sample 2j, a non-co-sited one half
-     * way between 2j and 2j+1; the kernel subtracts the offset before halving
-     * the luma coordinate, so co-sited means 0 and centred means 0.5 luma.
-     */
-    GstVideoChromaSite site = info.chroma_site;
-    if (site == GST_VIDEO_CHROMA_SITE_UNKNOWN)
-        site = GST_VIDEO_CHROMA_SITE_MPEG2;
-    const bool h_cosited = (site & GST_VIDEO_CHROMA_SITE_H_COSITED) != 0;
-    const bool v_cosited = (site & GST_VIDEO_CHROMA_SITE_V_COSITED) != 0;
-    params.chroma_off_x_fp = h_cosited ? 0u : (1u << 15);
-    params.chroma_off_y_fp = v_cosited ? 0u : (1u << 15);
-    if (h_cosited && v_cosited)
-        params.chroma_site_name = "dv";
-    else if (h_cosited)
-        params.chroma_site_name = "mpeg2";
-    else if (v_cosited)
-        params.chroma_site_name = "v-cosited";
-    else
-        params.chroma_site_name = "jpeg";
-    return params;
+    if (!color.chroma_off_x_fp)
+        return color.chroma_off_y_fp ? "mpeg2" : "dv";
+    return color.chroma_off_y_fp ? "jpeg" : "v-cosited";
 }
 #endif
 
@@ -1307,7 +1217,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
                                      static_cast<uint32_t>(src_height),
                                      self->width,
                                      self->height);
-    VideoColorParameters color = compute_video_color_parameters(info);
+    auto color = self->format.yuv();
     // The final PTX byte permutation selects from [R,G,R,G,B,A,B,A].
     // Pack the negotiated order into one aligned store per pixel.
     uint32_t channel_order = self->vulkan.drm_fourcc() == DRM_FORMAT_ARGB8888
@@ -1393,9 +1303,9 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
                   fit.step_y_fp / 65536.0,
                   fit.taps_x,
                   fit.taps_y,
-                  color.matrix_name,
-                  color.range_name,
-                  color.chroma_site_name,
+                  video_color_matrix_name(color.matrix),
+                  color.y_offset ? "limited" : "full",
+                  video_chroma_site_name(color),
                   decoder.factory.c_str(),
                   decoder.cuda_device,
                   self->uploaded_samples);
