@@ -7,10 +7,8 @@
 
 #include "vivid_display_consumer_dmabuf_texture.h"
 #include "vivid_display_consumer_vulkan_backend.h"
+#include "vivid_drm_sync.h"
 
-#include <drm.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +16,6 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
-#include <xf86drm.h>
 
 typedef struct
 {
@@ -255,106 +252,27 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
 #endif
 }
 
-/*
- * Both release operations need a local handle for the daemon's syncobj. The
- * handle is a per-file-description reference to the same kernel object the
- * daemon waits on, so whatever fence state we attach through it is what the
- * daemon observes; destroying the handle afterwards only drops our reference.
- */
-typedef int (*ReleaseSyncobjOp)(int drm_fd, guint32 handle, gpointer op_data);
-
+/* The helper can return a skipped frame without a bound paintable. Keep
+ * this path available to GJS while regular frames use the pool's DRM file. */
 static gboolean
-with_release_syncobj_handle(const gchar*     render_node,
-                            gint             syncobj_fd,
-                            const gchar*     op_name,
-                            ReleaseSyncobjOp op,
-                            gpointer         op_data,
-                            GError**         error)
+release_syncobj(const gchar* render_node,
+                gint         syncobj_fd,
+                gint         sync_file_fd,
+                GError**     error)
 {
-    if (!render_node || !*render_node) {
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
-                    "missing render node for release syncobj %s",
-                    op_name);
-        return FALSE;
-    }
-    if (syncobj_fd < 0) {
-        g_set_error_literal(error,
-                            VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
-                            VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
-                            "invalid release syncobj fd");
-        return FALSE;
-    }
+    const int fd = vivid_drm_sync_open(render_node);
+    const int rc = fd < 0 ? fd : vivid_drm_sync_release(fd, syncobj_fd, sync_file_fd);
+    if (fd >= 0)
+        close(fd);
+    if (rc == 0)
+        return TRUE;
 
-    const int drm_fd = open(render_node, O_RDWR | O_CLOEXEC);
-    if (drm_fd < 0) {
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
-                    "open(%s) for release syncobj %s failed: %s",
-                    render_node,
-                    op_name,
-                    g_strerror(errno));
-        return FALSE;
-    }
-
-    guint32 handle = 0;
-    errno = 0;
-    int result = drmSyncobjFDToHandle(drm_fd, syncobj_fd, &handle);
-    if (result != 0) {
-        const int error_code = errno != 0 ? errno : -result;
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
-                    "drmSyncobjFDToHandle(%s) failed: %s",
-                    render_node,
-                    g_strerror(error_code));
-        close(drm_fd);
-        return FALSE;
-    }
-
-    errno = 0;
-    result = op(drm_fd, handle, op_data);
-    const int op_error = errno != 0 ? errno : -result;
-    errno = 0;
-    const int destroy_result = drmSyncobjDestroy(drm_fd, handle);
-    if (destroy_result != 0) {
-        g_warning("VividDisplayConsumer: drmSyncobjDestroy(release handle=%u) "
-                  "failed after %s: %s",
-                  handle,
-                  op_name,
-                  g_strerror(errno != 0 ? errno : -destroy_result));
-    }
-    close(drm_fd);
-
-    if (result != 0) {
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
-                    "release syncobj %s(%s handle=%u) failed: %s",
-                    op_name,
-                    render_node,
-                    handle,
-                    g_strerror(op_error));
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-static int
-release_syncobj_signal_op(int drm_fd, guint32 handle, gpointer op_data)
-{
-    (void)op_data;
-    return drmSyncobjSignal(drm_fd, &handle, 1);
-}
-
-static int
-release_syncobj_import_sync_file_op(int drm_fd, guint32 handle, gpointer op_data)
-{
-    const int sync_file_fd = *(const int*)op_data;
-    return drmSyncobjImportSyncFile(drm_fd, handle, sync_file_fd);
+    g_set_error(error,
+                VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
+                VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
+                "release syncobj on %s failed: %s",
+                render_node ? render_node : "(missing)", g_strerror(-rc));
+    return FALSE;
 }
 
 /**
@@ -373,12 +291,7 @@ vivid_display_consumer_dmabuf_texture_signal_release_syncobj(const gchar* render
                                                              gint         syncobj_fd,
                                                              GError**     error)
 {
-    return with_release_syncobj_handle(render_node,
-                                       syncobj_fd,
-                                       "signal",
-                                       release_syncobj_signal_op,
-                                       NULL,
-                                       error);
+    return release_syncobj(render_node, syncobj_fd, -1, error);
 }
 
 /**
@@ -408,13 +321,7 @@ vivid_display_consumer_dmabuf_texture_attach_release_sync_file(const gchar* rend
                             "invalid release sync_file fd");
         return FALSE;
     }
-    int fd = sync_file_fd;
-    return with_release_syncobj_handle(render_node,
-                                       syncobj_fd,
-                                       "import-sync-file",
-                                       release_syncobj_import_sync_file_op,
-                                       &fd,
-                                       error);
+    return release_syncobj(render_node, syncobj_fd, sync_file_fd, error);
 }
 
 void

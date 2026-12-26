@@ -8,7 +8,7 @@
 #define _GNU_SOURCE
 
 #include "vivid_display_consumer_buffer_paintable.h"
-#include "vivid_display_consumer_dmabuf_texture.h"
+#include "vivid_drm_sync.h"
 #include "vivid_display_consumer_vulkan_backend.h"
 #include "vivid_display_consumer_vulkan_blit.h"
 #include "vivid_display_protocol_json.h"
@@ -62,7 +62,7 @@ typedef struct
     guint32   height;
     guint32   fourcc;
     guint64   modifier;
-    gchar*    render_node;
+    gint      drm_fd;
     guint8    consumer_device_uuid[VK_UUID_SIZE];
     gboolean  premultiplied;
     GPtrArray* buffers;
@@ -76,7 +76,7 @@ typedef struct
 
 typedef struct
 {
-    const gchar* render_node;
+    gint         drm_fd;
     guint64      generation;
     guint32      buffer_index;
     const gchar* context;
@@ -112,7 +112,7 @@ static void vivid_display_consumer_buffer_paintable_iface_init(
     GdkPaintableInterface* iface);
 static void clear_state(VividDisplayConsumerBufferPaintable* self,
                         gboolean                             invalidate);
-static gboolean signal_release_syncobj_fd(const gchar* render_node,
+static gboolean signal_release_syncobj_fd(gint         drm_fd,
                                           gint         release_syncobj_fd,
                                           guint64      generation,
                                           guint32      buffer_index,
@@ -220,7 +220,8 @@ generation_free(gpointer data)
         return;
 
     g_clear_pointer(&generation->buffers, g_ptr_array_unref);
-    g_free(generation->render_node);
+    if (generation->drm_fd >= 0)
+        close(generation->drm_fd);
     g_free(generation);
 }
 
@@ -360,22 +361,20 @@ find_buffer(VividDmaBufGeneration* generation,
 }
 
 static gboolean
-signal_release_syncobj_fd(const gchar* render_node,
+signal_release_syncobj_fd(gint         drm_fd,
                           gint         release_syncobj_fd,
                           guint64      generation,
                           guint32      buffer_index,
                           const gchar* context)
 {
-    g_autoptr(GError) error = NULL;
-    if (!vivid_display_consumer_dmabuf_texture_signal_release_syncobj(render_node,
-                                                                      release_syncobj_fd,
-                                                                      &error)) {
+    const int rc = vivid_drm_sync_release(drm_fd, release_syncobj_fd, -1);
+    if (rc < 0) {
         g_warning("VividDisplayConsumer: release syncobj signal failed "
                   "generation=%" G_GUINT64_FORMAT " buffer=%u context=%s: %s",
                   generation,
                   buffer_index,
                   context ? context : "unknown",
-                  error ? error->message : "unknown release signal error");
+                  g_strerror(-rc));
         return FALSE;
     }
 
@@ -390,7 +389,7 @@ blitter_signal_release_syncobj(int release_syncobj_fd,
     if (!context)
         return -EINVAL;
 
-    return signal_release_syncobj_fd(context->render_node,
+    return signal_release_syncobj_fd(context->drm_fd,
                                      release_syncobj_fd,
                                      context->generation,
                                      context->buffer_index,
@@ -408,16 +407,13 @@ blitter_attach_release_sync_file(int   release_syncobj_fd,
     if (!context)
         return -EINVAL;
 
-    g_autoptr(GError) error = NULL;
-    if (!vivid_display_consumer_dmabuf_texture_attach_release_sync_file(context->render_node,
-                                                                        release_syncobj_fd,
-                                                                        sync_file_fd,
-                                                                        &error)) {
+    const int rc = vivid_drm_sync_release(context->drm_fd, release_syncobj_fd, sync_file_fd);
+    if (rc < 0) {
         g_warning("VividDisplayConsumer: attaching shadow-copy fence to release syncobj "
                   "failed generation=%" G_GUINT64_FORMAT " buffer=%u: %s",
                   context->generation,
                   context->buffer_index,
-                  error ? error->message : "unknown release attach error");
+                  g_strerror(-rc));
         return -EIO;
     }
     return 0;
@@ -850,11 +846,18 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
     generation->height = height;
     generation->fourcc = fourcc;
     generation->modifier = modifier;
-    generation->render_node =
-        g_strdup(json_object_get_string_member_default(
-            object,
-            VIVID_JSON_BIND_BUFFERS_RENDER_NODE,
-            ""));
+    const gchar* render_node =
+        json_object_get_string_member_default(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
+    generation->drm_fd = vivid_drm_sync_open(render_node);
+    if (generation->drm_fd < 0) {
+        g_set_error(error,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
+                    "cannot open %s for frame releases: %s",
+                    render_node, g_strerror(-generation->drm_fd));
+        generation_free(generation);
+        return FALSE;
+    }
     memcpy(generation->consumer_device_uuid,
            consumer_device_uuid,
            VK_UUID_SIZE);
@@ -1194,7 +1197,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     VividDmaBufBuffer* buffer = find_buffer(generation, buffer_index);
     if (!generation || !buffer) {
         if (generation && release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->render_node,
+            signal_release_syncobj_fd(generation->drm_fd,
                                       release_syncobj_fd,
                                       generation_id,
                                       buffer_index,
@@ -1217,7 +1220,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);
         if (release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->render_node,
+            signal_release_syncobj_fd(generation->drm_fd,
                                       release_syncobj_fd,
                                       generation_id,
                                       buffer_index,
@@ -1238,7 +1241,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     }
     if (!buffer->has_vk_image || buffer->vk_image.image == VK_NULL_HANDLE) {
         close(acquire_sync_fd);
-        signal_release_syncobj_fd(generation->render_node,
+        signal_release_syncobj_fd(generation->drm_fd,
                                   release_syncobj_fd,
                                   generation_id,
                                   buffer_index,
@@ -1255,7 +1258,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     }
 
     VividReleaseSignalContext release_context = {
-        .render_node = generation->render_node,
+        .drm_fd = generation->drm_fd,
         .generation = generation_id,
         .buffer_index = buffer_index,
         .context = "shadow-copy-complete",

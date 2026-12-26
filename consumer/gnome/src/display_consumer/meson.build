@@ -33,6 +33,7 @@ vivid_display_consumer_lib = library(
   include_directories: [
     vivid_display_consumer_inc,
     vivid_display_protocol_inc,
+    include_directories('../../../common'),
   ],
   dependencies: vivid_display_consumer_deps,
   c_args: [
