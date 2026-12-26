@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            image: debian:trixie
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+      VIVID_BUILD_JOBS: 3
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git gcc g++ cmake meson ninja-build pkg-config python3 \
+            libglib2.0-dev libjson-glib-dev libgbm-dev libdrm-dev libegl-dev libvulkan-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good \
+            libgtk-4-dev gobject-introspection libgirepository1.0-dev \
+            libwayland-dev wayland-protocols libgles-dev libjson-c-dev
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Check generated protocol files
+        run: tools/vivid.sh protocol check
+      - name: Test the controller
+        working-directory: producer/src/webui
+        run: python3 -m unittest discover -s tests
+      - name: Build and test the producer and video renderer
+        run: |
+          for source in daemon renderers/video; do
+            build="producer/.build/ci/$source"
+            cmake -S "producer/src/$source" -B "$build" -G Ninja -DBUILD_TESTING=ON
+            cmake --build "$build"
+            ctest --test-dir "$build" --output-on-failure --no-tests=error
+          done
+      - name: Build and test the GNOME consumer
+        run: |
+          tools/vivid.sh gnome build
+          meson test -C consumer/gnome/.build --print-errorlogs
+      - name: Build the layer-shell consumer
+        run: tools/vivid.sh layer-shell build
+      - name: Build the KDE consumer
+        if: matrix.image == 'debian:trixie'
+        run: |
+          apt-get install -y --no-install-recommends \
+            qt6-base-dev qt6-declarative-dev libkscreen-dev libpulse-dev
+          tools/vivid.sh kde build
