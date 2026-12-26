@@ -320,16 +320,6 @@ output_resync_config(Output* output)
         send_set_config(output->client, output);
 }
 
-static void
-route_resync_configs(RenderRoute* route)
-{
-    if (!route)
-        return;
-
-    for (guint i = 0; i < route->outputs->len; i++)
-        output_resync_config(g_ptr_array_index(route->outputs, i));
-}
-
 static RenderRoute*
 producer_independent_route_for_output(Producer* producer, Output* output)
 {
@@ -2607,10 +2597,13 @@ route_apply_layout(RenderRoute* route, const Output* reference)
      * placement only affect SET_CONFIG and can reuse the current pool. */
     for (guint i = 0; i < route->outputs->len; i++) {
         Output* output = g_ptr_array_index(route->outputs, i);
-        output_apply_layout(output, route);
+        const gboolean layout_changed = output_apply_layout(output, route);
         if (resized) {
             output->needs_renderer_rebind = TRUE;
             output->next_renderer_retry_time_usec = 0;
+        } else if (layout_changed && !output->needs_renderer_rebind) {
+            /* A new pool sends its own SET_CONFIG after BIND_BUFFERS. */
+            output_resync_config(output);
         }
     }
 }
@@ -4261,16 +4254,13 @@ producer_apply_config_to_renderers(Producer* producer)
     const Output* primary = producer_primary_output(producer);
     producer_configure_renderer(producer, producer->renderer,
                                 primary ? primary->display_key : NULL);
-    route_resync_configs(producer_find_clone_route(producer));
 
     for (guint i = 0; i < producer->routes->len; i++) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
         /* An idle worker must be able to quiesce while its last frames are
          * awaiting release. Apply settings once its connector is attached. */
-        if (route->owns_renderer && route->outputs->len > 0) {
+        if (route->owns_renderer && route->outputs->len > 0)
             producer_configure_renderer(producer, route->renderer, route->display_key);
-            route_resync_configs(route);
-        }
     }
 }
 
