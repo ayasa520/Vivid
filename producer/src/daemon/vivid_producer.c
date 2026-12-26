@@ -75,7 +75,6 @@ typedef struct
     guint16 request_opcode;
     guint64 request_id;
     gboolean config_saved;
-    gboolean disconnect_display_clients;
 } PendingControlAck;
 
 typedef enum
@@ -99,7 +98,6 @@ struct _Client
     guint write_source_id;
     guint32 declared_output_count;
     guint32 negotiated_version;
-    VividDisplayClientRole role;
     ClientProtocolState protocol_state;
     VividDisplayRecvState recv_state;
     GPtrArray* outputs;
@@ -160,8 +158,6 @@ static void producer_apply_playback_policy(Producer* producer);
 static void producer_apply_config_to_renderers(Producer* producer);
 static void producer_relayout_outputs(Producer* producer);
 static void producer_rebind_all_outputs(Producer* producer);
-static void producer_disconnect_display_clients(Producer* producer,
-                                                Client* exempt);
 static RenderRoute* producer_find_clone_route(Producer* producer);
 static RenderRoute* producer_get_or_create_clone_route(Producer* producer);
 static gboolean route_send_frame(RenderRoute* route);
@@ -178,28 +174,16 @@ static Output* producer_primary_output(Producer* producer);
 static Output* producer_output_for_display_key(Producer* producer, const gchar* display_key);
 static gboolean send_set_config(Client* client, const Output* output);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
-static VividDisplayClientRole
-client_role_from_text(const gchar* text)
-{
-    if (g_strcmp0(text, "consumer") == 0 || g_strcmp0(text, "display") == 0)
-        return VIVID_DISPLAY_CLIENT_CONSUMER;
-    if (g_strcmp0(text, "controller") == 0)
-        return VIVID_DISPLAY_CLIENT_CONTROLLER;
-    if (g_strcmp0(text, "consumer+controller") == 0 ||
-        g_strcmp0(text, "display+controller") == 0)
-        return VIVID_DISPLAY_CLIENT_CONSUMER_AND_CONTROLLER;
-    if (g_strcmp0(text, "producer") == 0)
-        return VIVID_DISPLAY_CLIENT_PRODUCER;
-    return 0;
-}
 
 static gboolean
-client_role_includes_consumer(const Client* client)
+client_role_supported(const gchar* role)
 {
-    if (!client)
-        return FALSE;
-    return client->role == VIVID_DISPLAY_CLIENT_CONSUMER ||
-        client->role == VIVID_DISPLAY_CLIENT_CONSUMER_AND_CONTROLLER;
+    return g_strcmp0(role, "consumer") == 0 ||
+        g_strcmp0(role, "display") == 0 ||
+        g_strcmp0(role, "controller") == 0 ||
+        g_strcmp0(role, "consumer+controller") == 0 ||
+        g_strcmp0(role, "display+controller") == 0 ||
+        g_strcmp0(role, "producer") == 0;
 }
 
 static gboolean
@@ -1370,9 +1354,6 @@ producer_evaluate_pending_control_acks(Producer* producer)
         PendingControlAck* pending =
             g_queue_pop_head(&producer->pending_control_acks);
         Client* client = pending->client;
-        const gboolean disconnect_displays =
-            pending->disconnect_display_clients;
-
         if (client && client->fd >= 0) {
             if (state == PRODUCER_RENDERER_STARTUP_FAILED) {
                 g_warning("VividProducer: control request=%" G_GUINT64_FORMAT
@@ -1397,16 +1378,6 @@ producer_evaluate_pending_control_acks(Producer* producer)
             }
         }
         g_free(pending);
-
-        if (state == PRODUCER_RENDERER_STARTUP_READY && disconnect_displays) {
-            /*
-             * Disconnecting display clients can remove their own pending ACK
-             * records. End this evaluation pass immediately so no iterator or
-             * client pointer survives those lifecycle callbacks.
-             */
-            producer_disconnect_display_clients(producer, client);
-            return;
-        }
     }
 }
 
@@ -1414,15 +1385,13 @@ static void
 producer_queue_renderer_control_ack(Client* client,
                                     guint16 request_opcode,
                                     guint64 request_id,
-                                    gboolean config_saved,
-                                    gboolean disconnect_display_clients)
+                                    gboolean config_saved)
 {
     PendingControlAck* pending = g_new0(PendingControlAck, 1);
     pending->client = client;
     pending->request_opcode = request_opcode;
     pending->request_id = request_id;
     pending->config_saved = config_saved;
-    pending->disconnect_display_clients = disconnect_display_clients;
     g_queue_push_tail(&client->producer->pending_control_acks, pending);
     producer_evaluate_pending_control_acks(client->producer);
 }
@@ -3384,33 +3353,6 @@ producer_rebind_all_outputs(Producer* producer)
     }
 }
 
-static void
-producer_disconnect_display_clients(Producer* producer, Client* exempt)
-{
-    if (!producer)
-        return;
-
-    for (gint client_index = (gint)producer->clients->len - 1; client_index >= 0; client_index--) {
-        Client* client = g_ptr_array_index(producer->clients, client_index);
-        if (!client || client == exempt)
-            continue;
-
-        /*
-         * Runtime GPU switching is a process-boundary problem for the GTK
-         * display helper: its EGL/Vulkan environment is fixed when gjs starts.
-         * When the producer's resolved render node changes, any existing display
-         * client is guaranteed to have the old helper environment. Closing that
-         * socket forces the GNOME service to query the new producer state and
-         * spawn a fresh helper before it sees new-GPU BIND_BUFFERS. Controller
-         * clients stay connected so the WebUI still receives its ACK.
-         */
-        if (!client_role_includes_consumer(client) && client->outputs->len == 0)
-            continue;
-
-        client_free(client);
-    }
-}
-
 static gboolean
 send_frame_ready(Client* client, Output* output)
 {
@@ -4379,7 +4321,11 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     producer_sync_frame_rate_from_config(client->producer, "control");
     producer_apply_playback_policy(client->producer);
 
-    if ((changes.rebind_outputs || resume) && !changes.render_device_changed)
+    /* Consumer capabilities describe the display GPU. The producer GPU is
+     * part of each buffer generation, so a switch needs the same unbind and
+     * renegotiation as a project change. Reconnecting here would tear down
+     * the worker that just delivered the first frame on the new device. */
+    if (changes.rebind_outputs || changes.render_device_changed || resume)
         producer_rebind_all_outputs(client->producer);
 
     g_message("VividProducer: control opcode=%u save=scheduled", header.opcode);
@@ -4394,12 +4340,9 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         producer_queue_renderer_control_ack(client,
                                             header.opcode,
                                             request_id,
-                                            TRUE,
-                                            changes.render_device_changed);
+                                            TRUE);
     } else {
         send_control_ack(client, header.opcode, TRUE, request_id);
-        if (changes.render_device_changed)
-            producer_disconnect_display_clients(client->producer, client);
     }
     return TRUE;
 }
@@ -4940,8 +4883,7 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
 
     const gchar* role_text =
         vivid_json_get_string(object, VIVID_JSON_HELLO_ROLE, NULL);
-    client->role = client_role_from_text(role_text);
-    if (client->role == 0) {
+    if (!client_role_supported(role_text)) {
         return client_protocol_error(client,
                                      VIVID_DISPLAY_ERR_HELLO_REQUIRED,
                                      "HELLO role is missing or unsupported: %s",
