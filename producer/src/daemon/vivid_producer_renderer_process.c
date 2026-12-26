@@ -82,6 +82,8 @@ struct _VividProducerRenderer
 static void renderer_reconcile(VividProducerRenderer* renderer,
                                const gchar* reason);
 static void renderer_send_runtime_state(VividProducerRenderer* renderer);
+static void renderer_send_settings(VividProducerRenderer* renderer);
+static void renderer_send_playback(VividProducerRenderer* renderer);
 
 static void
 renderer_notify_progress(VividProducerRenderer* renderer)
@@ -819,6 +821,14 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer);
 }
 
+static gboolean
+update_setting(gint* setting, gint value)
+{
+    const gboolean changed = *setting != value;
+    *setting = value;
+    return changed;
+}
+
 void
 vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
                                      const VividProducerConfig* config,
@@ -838,18 +848,39 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
         g_strcmp0(renderer->project_path, next_project) != 0 ||
         g_strcmp0(renderer->render_device, next_render_device) != 0;
 
-    renderer->muted = config->mute;
-    renderer->volume = CLAMP(config->volume, 0, 100);
-    renderer->content_fit = CLAMP(config->content_fit, 1, 3);
-    renderer->fps = CLAMP(config->scene_fps, 5, 240);
-    renderer->gfx_reflections = config->gfx_reflections;
-    renderer->gfx_volumetrics = CLAMP(config->gfx_volumetrics, 0, 4);
-    renderer->gfx_shadows = CLAMP(config->gfx_shadows, 0, 4);
-    renderer->gfx_postprocessing = CLAMP(config->gfx_postprocessing, 0, 3);
-    renderer->gfx_antialiasing = CLAMP(config->gfx_antialiasing, 0, 3);
-    renderer->gfx_texture_resolution = CLAMP(config->gfx_texture_resolution, 0, 2);
-    g_free(renderer->user_properties_json);
-    renderer->user_properties_json = g_strdup(next_properties);
+    gboolean playback_changed = update_setting(&renderer->muted, config->mute);
+    playback_changed |= update_setting(&renderer->volume, CLAMP(config->volume, 0, 100));
+    gboolean settings_changed = update_setting(&renderer->content_fit, CLAMP(config->content_fit, 1, 3));
+    settings_changed |= update_setting(&renderer->fps, CLAMP(config->scene_fps, 5, 240));
+    settings_changed |= update_setting(&renderer->gfx_reflections, config->gfx_reflections);
+    settings_changed |=
+        update_setting(&renderer->gfx_volumetrics, CLAMP(config->gfx_volumetrics, 0, 4));
+    settings_changed |= update_setting(&renderer->gfx_shadows, CLAMP(config->gfx_shadows, 0, 4));
+    settings_changed |=
+        update_setting(&renderer->gfx_postprocessing, CLAMP(config->gfx_postprocessing, 0, 3));
+    settings_changed |=
+        update_setting(&renderer->gfx_antialiasing, CLAMP(config->gfx_antialiasing, 0, 3));
+    settings_changed |=
+        update_setting(&renderer->gfx_texture_resolution, CLAMP(config->gfx_texture_resolution, 0, 2));
+    if (g_strcmp0(renderer->user_properties_json, next_properties) != 0) {
+        g_free(renderer->user_properties_json);
+        renderer->user_properties_json = g_strdup(next_properties);
+        settings_changed = TRUE;
+    }
+
+    /* A running worker already has its media state and audio samples. Send
+     * only the changed controls. Negotiation replays the full state if an
+     * update arrives while a worker is starting or replacing its pool. */
+    if (!identity_input_changed && renderer->process) {
+        if (renderer_should_run(renderer) && !renderer->waiting_for_unbind) {
+            if (settings_changed)
+                renderer_send_settings(renderer);
+            if (playback_changed)
+                renderer_send_playback(renderer);
+        }
+        return;
+    }
+
     if (identity_input_changed) {
         g_clear_pointer(&renderer->startup_error, g_free);
         g_free(renderer->project_path);
@@ -998,6 +1029,17 @@ renderer_send_media_state(VividProducerRenderer* renderer)
 }
 
 static void
+renderer_send_settings(VividProducerRenderer* renderer)
+{
+    g_autofree gchar* json = settings_json(renderer, FALSE, TRUE);
+    renderer_send_json_command(renderer,
+                               VIVID_RENDERER_MSG_SET_RUNTIME,
+                               json,
+                               VIVID_RENDERER_SET_RUNTIME_FIXED_BYTES,
+                               VIVID_RENDERER_SET_RUNTIME_SETTINGS_JSON_LENGTH_OFFSET);
+}
+
+static void
 renderer_send_runtime_state(VividProducerRenderer* renderer)
 {
     if (!renderer->process)
@@ -1008,12 +1050,7 @@ renderer_send_runtime_state(VividProducerRenderer* renderer)
         state != VIVID_RENDERER_PROCESS_WAIT_FIRST_FRAME &&
         state != VIVID_RENDERER_PROCESS_ACTIVE)
         return;
-    g_autofree gchar* json = settings_json(renderer, FALSE, TRUE);
-    renderer_send_json_command(renderer,
-                               VIVID_RENDERER_MSG_SET_RUNTIME,
-                               json,
-                               VIVID_RENDERER_SET_RUNTIME_FIXED_BYTES,
-                               VIVID_RENDERER_SET_RUNTIME_SETTINGS_JSON_LENGTH_OFFSET);
+    renderer_send_settings(renderer);
     renderer_send_playback(renderer);
     renderer_send_media_state(renderer);
     renderer_send_audio(renderer);
