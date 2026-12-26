@@ -2,6 +2,7 @@
 
 #include "vivid_wayland_egl.h"
 
+#include "vivid_gbm.h"
 #include "vivid_wayland_drm_fourcc.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
@@ -10,18 +11,12 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#include <errno.h>
 #include <json-c/json.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <wayland-egl.h>
-
-#ifdef VIVID_WAYLAND_HAVE_GBM
-#include <gbm.h>
-#endif
 
 #ifndef EGL_LINUX_DMA_BUF_EXT
 #define EGL_LINUX_DMA_BUF_EXT 0x3270
@@ -445,72 +440,6 @@ modifier_entry(uint32_t fourcc, uint64_t modifier, uint32_t plane_count)
     return obj;
 }
 
-static uint32_t
-probe_gbm_plane_count(uint32_t fourcc, uint64_t modifier, VividWaylandGpuIdentity* identity)
-{
-    if (modifier == VIVID_WAYLAND_DRM_FORMAT_MOD_LINEAR)
-        return 1;
-#ifdef VIVID_WAYLAND_HAVE_GBM
-    if (!identity->render_node[0]) {
-        vivid_wayland_append_diag(identity,
-                                  " cannot prove plane count without an EGL render node;");
-        return 0;
-    }
-    int fd = open(identity->render_node, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        vivid_wayland_append_diag(identity,
-                                  " cannot open %s for plane-count probing: %s;",
-                                  identity->render_node,
-                                  strerror(errno));
-        return 0;
-    }
-    struct gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        close(fd);
-        vivid_wayland_append_diag(identity, " GBM device creation failed for plane probing;");
-        return 0;
-    }
-    uint64_t mods[] = { modifier };
-    /*
-     * This allocation only verifies the modifier's plane layout; the BO is
-     * never rendered into or presented. The original modifiers API therefore
-     * expresses the probe exactly and avoids requiring the newer flags-bearing
-     * entry point from the host GBM implementation.
-     */
-    struct gbm_bo* bo = gbm_bo_create_with_modifiers(device, 64, 64, fourcc, mods, 1);
-    uint32_t planes = 0;
-    if (bo) {
-        int count = gbm_bo_get_plane_count(bo);
-        if (count > 0 && count <= (int)VIVID_DISPLAY_DMABUF_MAX_PLANES) {
-            planes = (uint32_t)count;
-        } else if (count > (int)VIVID_DISPLAY_DMABUF_MAX_PLANES) {
-            vivid_wayland_append_diag(
-                identity,
-                " GBM reported %d planes above the display-v1 limit for fourcc=0x%08x "
-                "modifier=0x%016llx;",
-                count,
-                fourcc,
-                (unsigned long long)modifier);
-        }
-        gbm_bo_destroy(bo);
-    } else {
-        vivid_wayland_append_diag(identity,
-                                  " GBM rejected fourcc=0x%08x modifier=0x%016llx;",
-                                  fourcc,
-                                  (unsigned long long)modifier);
-    }
-    gbm_device_destroy(device);
-    close(fd);
-    return planes;
-#else
-    (void)fourcc;
-    (void)modifier;
-    vivid_wayland_append_diag(identity,
-                              " GBM is required to prove non-LINEAR modifier plane counts;");
-    return 0;
-#endif
-}
-
 static bool
 dmabuf_requirements_available(VividWaylandEgl* egl)
 {
@@ -573,6 +502,10 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
     json_object_object_add(extent, "height", json_object_new_int(0));
 
     const char* probe = "egl-query";
+    struct gbm_device* gbm = vivid_gbm_open(egl->identity.render_node);
+    if (!gbm)
+        vivid_wayland_append_diag(&egl->identity, " GBM plane queries unavailable on %s;",
+                                  egl->identity.render_node);
     EGLint format_count = 0;
     if (egl->query_dmabuf_formats(egl->display, 0, NULL, &format_count) && format_count > 0) {
         EGLint* formats = calloc((size_t)format_count, sizeof(EGLint));
@@ -608,11 +541,16 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
                     if (external[m])
                         continue;
                     uint64_t modifier = (uint64_t)mods[m];
-                    uint32_t planes = probe_gbm_plane_count(fourcc, modifier, &egl->identity);
-                    if (planes == 0)
+                    int planes = vivid_gbm_rgba_plane_count(gbm, fourcc, modifier);
+                    if (planes <= 0 || planes > (int)VIVID_DISPLAY_DMABUF_MAX_PLANES) {
+                        if (gbm)
+                            vivid_wayland_append_diag(
+                                &egl->identity, " GBM rejected fourcc=0x%08x modifier=0x%016llx;",
+                                fourcc, (unsigned long long)modifier);
                         continue;
+                    }
                     json_array_add_u32_unique(fourccs, fourcc);
-                    json_object_array_add(modifiers, modifier_entry(fourcc, modifier, planes));
+                    json_object_array_add(modifiers, modifier_entry(fourcc, modifier, (uint32_t)planes));
                 }
                 free(mods);
                 free(external);
@@ -620,6 +558,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
         }
         free(formats);
     }
+    vivid_gbm_close(gbm);
 
     if (json_object_array_length(implicit) > 0)
         json_object_array_add(memory, json_object_new_string("implicit-linear"));

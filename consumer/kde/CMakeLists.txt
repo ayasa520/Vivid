@@ -125,6 +125,7 @@ qt_add_qml_module(vivid-display-qml
         src/qml_module/plugin_info.hpp
         src/qml_module/log_internal.h
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_sync.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_gbm.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_fourcc.h"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.h"
@@ -152,7 +153,7 @@ target_link_libraries(vivid-display-qml PRIVATE
 )
 if(GBM_FOUND)
     target_link_libraries(vivid-display-qml PRIVATE PkgConfig::GBM)
-    target_compile_definitions(vivid-display-qml PRIVATE VIVID_KDE_HAVE_GBM=1)
+    target_compile_definitions(vivid-display-qml PRIVATE VIVID_HAVE_GBM=1)
 endif()
 target_include_directories(vivid-display-qml PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/qml_module"

@@ -123,6 +123,7 @@ set(VIVID_LAYER_SHELL_TARGET vivid-layer-shell-consumer)
 
 add_executable(${VIVID_LAYER_SHELL_TARGET}
     "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_drm_sync.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_gbm.c"
     src/vivid_wayland_main.c
     src/vivid_wayland_app.c
     src/vivid_wayland_input.c
@@ -154,7 +155,7 @@ target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     VIVID_LAYER_SHELL_VERSION="${PROJECT_VERSION}"
 )
 if(GBM_FOUND)
-    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_WAYLAND_HAVE_GBM=1)
+    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_HAVE_GBM=1)
     target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE PkgConfig::GBM)
     message(STATUS "Layer-shell consumer: GBM plane-count probe ENABLED")
 else()

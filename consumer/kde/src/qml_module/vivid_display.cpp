@@ -40,7 +40,7 @@
 
 #include <EGL/eglext.h>
 #include <GLES2/gl2ext.h>
-#ifdef VIVID_KDE_HAVE_GBM
+#ifdef VIVID_HAVE_GBM
 #include <gbm.h>
 #endif
 
@@ -57,11 +57,12 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
-#include <optional>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "vivid_drm_sync.h"
+#include "vivid_gbm.h"
 #include "vivid_protocol_cpp.hpp"
 #include "vivid_protocol_meta.hpp"
 #include "vivid_protocol_json_fields.hpp"
@@ -786,93 +787,15 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
     return identity;
 }
 
-std::optional<quint32> probeGbmModifierPlaneCount(quint32 fourcc,
-                                                  quint64 modifier,
-                                                  const GpuIdentity& identity,
-                                                  QString* diagnostics)
-{
-#ifndef VIVID_KDE_HAVE_GBM
-    Q_UNUSED(fourcc)
-    Q_UNUSED(modifier)
-    Q_UNUSED(identity)
-    if (diagnostics)
-        *diagnostics += QStringLiteral(" GBM plane probe disabled: libgbm not available;");
-    return std::nullopt;
-#else
-    if (identity.renderNode.isEmpty()) {
-        if (diagnostics)
-            *diagnostics += QStringLiteral(" GBM plane probe skipped: render node unknown;");
-        return std::nullopt;
-    }
-
-    const QByteArray renderNode = identity.renderNode.toLocal8Bit();
-    const int fd = ::open(renderNode.constData(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe open(%1) failed: %2;")
-                                .arg(identity.renderNode, formatErrno(errno));
-        }
-        return std::nullopt;
-    }
-
-    gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe gbm_create_device(%1) failed;")
-                                .arg(identity.renderNode);
-        }
-        ::close(fd);
-        return std::nullopt;
-    }
-
-    const uint64_t modifiers[] = { static_cast<uint64_t>(modifier) };
-    gbm_bo* bo = gbm_bo_create_with_modifiers2(device,
-                                               64,
-                                               64,
-                                               fourcc,
-                                               modifiers,
-                                               1,
-                                               GBM_BO_USE_RENDERING);
-    if (!bo) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe failed fourcc=0x%1 modifier=0x%2;")
-                                .arg(fourcc, 8, 16, QLatin1Char('0'))
-                                .arg(modifier, 16, 16, QLatin1Char('0'));
-        }
-        gbm_device_destroy(device);
-        ::close(fd);
-        return std::nullopt;
-    }
-
-    const int planes = gbm_bo_get_plane_count(bo);
-    gbm_bo_destroy(bo);
-    gbm_device_destroy(device);
-    ::close(fd);
-
-    if (planes <= 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe returned invalid plane count "
-                                           "fourcc=0x%1 modifier=0x%2 planes=%3;")
-                                .arg(fourcc, 8, 16, QLatin1Char('0'))
-                                .arg(modifier, 16, 16, QLatin1Char('0'))
-                                .arg(planes);
-        }
-        return std::nullopt;
-    }
-
-    return static_cast<quint32>(planes);
-#endif
-}
-
 bool probeLinearFallbackImport(EGLDisplay eglDisplay,
                                quint32 fourcc,
-                               const GpuIdentity& identity,
+                               gbm_device* device,
                                QString* diagnostics)
 {
-#ifndef VIVID_KDE_HAVE_GBM
+#ifndef VIVID_HAVE_GBM
     Q_UNUSED(eglDisplay)
     Q_UNUSED(fourcc)
-    Q_UNUSED(identity)
+    Q_UNUSED(device)
     if (diagnostics)
         *diagnostics += QStringLiteral(" LINEAR fallback import probe disabled: libgbm not available;");
     return false;
@@ -882,37 +805,14 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
             *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: EGL display unavailable;");
         return false;
     }
-    if (identity.renderNode.isEmpty()) {
-        if (diagnostics)
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: render node unknown;");
+    if (!device)
         return false;
-    }
 
     const auto createImage = resolveEglProc<EglCreateImageKhr>("eglCreateImageKHR");
     const auto destroyImage = resolveEglProc<EglDestroyImageKhr>("eglDestroyImageKHR");
     if (!createImage || !destroyImage) {
         if (diagnostics)
             *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: EGL image import functions unavailable;");
-        return false;
-    }
-
-    const QByteArray renderNode = identity.renderNode.toLocal8Bit();
-    const int fd = ::open(renderNode.constData(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe open(%1) failed: %2;")
-                                .arg(identity.renderNode, formatErrno(errno));
-        }
-        return false;
-    }
-
-    gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe gbm_create_device(%1) failed;")
-                                .arg(identity.renderNode);
-        }
-        ::close(fd);
         return false;
     }
 
@@ -929,8 +829,6 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
             *diagnostics += QStringLiteral(" LINEAR fallback import probe GBM allocation failed fourcc=0x%1;")
                                 .arg(fourcc, 8, 16, QLatin1Char('0'));
         }
-        gbm_device_destroy(device);
-        ::close(fd);
         return false;
     }
 
@@ -942,8 +840,6 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
                                 .arg(formatErrno(errno));
         }
         gbm_bo_destroy(bo);
-        gbm_device_destroy(device);
-        ::close(fd);
         return false;
     }
 
@@ -971,8 +867,6 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
         destroyImage(eglDisplay, image);
     ::close(boFd);
     gbm_bo_destroy(bo);
-    gbm_device_destroy(device);
-    ::close(fd);
 
     if (image == EGL_NO_IMAGE_KHR) {
         if (diagnostics) {
@@ -997,7 +891,7 @@ void appendFourccOnce(QJsonArray& array, quint32 fourcc)
 }
 
 bool appendSmokeTestedLinearFallbackCaps(EGLDisplay eglDisplay,
-                                         const GpuIdentity& identity,
+                                         gbm_device* device,
                                          QJsonArray& fourccs,
                                          QJsonArray& modifiers,
                                          QJsonArray& implicitLinearFourccs,
@@ -1009,7 +903,7 @@ bool appendSmokeTestedLinearFallbackCaps(EGLDisplay eglDisplay,
     };
     bool appended = false;
     for (quint32 fourcc : fallbackFormats) {
-        if (!probeLinearFallbackImport(eglDisplay, fourcc, identity, diagnostics))
+        if (!probeLinearFallbackImport(eglDisplay, fourcc, device, diagnostics))
             continue;
         appendFourccOnce(fourccs, fourcc);
         appendFourccOnce(implicitLinearFourccs, fourcc);
@@ -1031,6 +925,11 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
     QJsonArray modifiers;
     QJsonArray implicitLinearFourccs;
     QString probeDiagnostics = identity.diagnostics;
+    const std::unique_ptr<gbm_device, decltype(&vivid_gbm_close)> gbm(
+        vivid_gbm_open(identity.renderNode.toLocal8Bit().constData()), vivid_gbm_close);
+    if (!gbm)
+        probeDiagnostics += QStringLiteral(" GBM plane queries unavailable on %1;")
+                                .arg(identity.renderNode);
 
     QString probeMode = QStringLiteral("unprobed");
     bool probeUnavailable = true;
@@ -1092,20 +991,16 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
                         const quint64 modifier =
                             static_cast<quint64>(queriedModifiers[modIndex]);
 
-                        /*
-                         * EGL tells us which modifiers Plasma's current GL
-                         * context can import, but the waywallen-style
-                         * negotiation tuple also needs plane_count. GBM is the
-                         * narrowest local probe here: allocate a tiny BO on the
-                         * same render node, ask the driver for its plane count,
-                         * then immediately destroy it. A failed probe falls
-                         * back to 1 so unknown multi-plane modifiers are never
-                         * selected accidentally by the strict tuple
-                         * intersection.
-                         */
-                        const quint32 planeCount =
-                            probeGbmModifierPlaneCount(fourcc, modifier, identity, &probeDiagnostics)
-                                .value_or(1);
+                        // EGL lists importable layouts. GBM supplies the corresponding
+                        // plane count, including any auxiliary compression planes.
+                        const int planes = vivid_gbm_rgba_plane_count(gbm.get(), fourcc, modifier);
+                        if (gbm && planes <= 0) {
+                            probeDiagnostics += QStringLiteral(
+                                " GBM plane query failed fourcc=0x%1 modifier=0x%2;")
+                                .arg(fourcc, 8, 16, QLatin1Char('0'))
+                                .arg(modifier, 16, 16, QLatin1Char('0'));
+                        }
+                        const quint32 planeCount = planes > 0 ? static_cast<quint32>(planes) : 1;
                         appendFourccOnce(fourccs, fourcc);
                         modifiers.append(dmabufModifierEntry(fourcc,
                                                              modifier,
@@ -1122,7 +1017,7 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
     if (fourccs.isEmpty()) {
         const bool fallbackAdded =
             appendSmokeTestedLinearFallbackCaps(eglDisplay,
-                                               identity,
+                                               gbm.get(),
                                                fourccs,
                                                modifiers,
                                                implicitLinearFourccs,
