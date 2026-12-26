@@ -103,7 +103,8 @@ void vivid_web_producer_set_pointer_axis(VividWebProducer* self,
 void vivid_web_producer_set_media_state_json(VividWebProducer* self,
                                               const gchar*       media_state_json);
 void vivid_web_producer_set_audio_samples(VividWebProducer* self,
-                                           GVariant*          audio_samples);
+                                          const gfloat* samples,
+                                          guint32 count);
 void vivid_web_producer_set_release_gate(VividWebProducer*          self,
                                           const VividRendererReleaseGate* gate);
 

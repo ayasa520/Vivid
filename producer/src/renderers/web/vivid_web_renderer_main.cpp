@@ -418,27 +418,13 @@ gboolean web_runtime(VividRendererHost* host,
         break;
     }
     case VIVID_RENDERER_MSG_SET_AUDIO_SAMPLES: {
-        const guint32 count = vivid_renderer_wire_read_u32(
-            packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET);
-        GVariantBuilder builder;
-        g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-        for (guint32 i = 0; i < count; i++) {
-            const float sample = vivid_renderer_wire_read_f32(
-                packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-                static_cast<gsize>(i) * sizeof(float));
-            if (!std::isfinite(sample) || sample < 0.0f) {
-                g_set_error_literal(error,
-                                    G_IO_ERROR,
-                                    G_IO_ERROR_INVALID_DATA,
-                                    "SET_AUDIO_SAMPLES contains an invalid sample");
-                return FALSE;
-            }
-            g_variant_builder_add(&builder, "d", static_cast<double>(sample));
-        }
-        g_autoptr(GVariant) samples =
-            g_variant_ref_sink(g_variant_builder_end(&builder));
+        gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES];
+        const guint32 count =
+            vivid_renderer_worker_common_read_audio_samples(packet, samples, error);
+        if (count == 0)
+            return FALSE;
         g_mutex_lock(&worker->backend_lock);
-        vivid_web_producer_set_audio_samples(worker->producer, samples);
+        vivid_web_producer_set_audio_samples(worker->producer, samples, count);
         g_mutex_unlock(&worker->backend_lock);
         break;
     }

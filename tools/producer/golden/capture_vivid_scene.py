@@ -244,7 +244,12 @@ def bind_abi(lib):
     ]
     lib.vivid_scene_producer_next_frame.restype = ctypes.c_int
     lib.vivid_scene_producer_buffer_set_clear.argtypes = [ctypes.POINTER(BufferSet)]
-    lib.vivid_scene_producer_set_audio_samples.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.vivid_scene_producer_set_audio_samples_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+    ]
+    lib.vivid_scene_producer_set_audio_samples_f32.restype = None
 
     # The capture driver and producer share one ABI, including the stepped frame controls.
     for name, restype, argtypes in (
@@ -255,21 +260,6 @@ def bind_abi(lib):
         function = getattr(lib, name)
         function.restype = restype
         function.argtypes = argtypes
-
-
-def bind_glib():
-    glib = ctypes.CDLL("libglib-2.0.so.0")
-    glib.g_variant_new_fixed_array.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-    ]
-    glib.g_variant_new_fixed_array.restype = ctypes.c_void_p
-    glib.g_variant_ref_sink.argtypes = [ctypes.c_void_p]
-    glib.g_variant_ref_sink.restype = ctypes.c_void_p
-    glib.g_variant_unref.argtypes = [ctypes.c_void_p]
-    return glib
 
 
 def audio_fixture_frame(fixture, step):
@@ -301,15 +291,9 @@ def audio_fixture_frame(fixture, step):
     return [float(value) for value in values]
 
 
-def push_audio_samples(lib, glib, producer, values):
-    array = (ctypes.c_double * len(values))(*values)
-    variant = glib.g_variant_ref_sink(
-        glib.g_variant_new_fixed_array(b"d", array, len(values), ctypes.sizeof(ctypes.c_double))
-    )
-    try:
-        lib.vivid_scene_producer_set_audio_samples(producer, variant)
-    finally:
-        glib.g_variant_unref(variant)
+def push_audio_samples(lib, producer, values):
+    samples = (ctypes.c_float * len(values))(*values)
+    lib.vivid_scene_producer_set_audio_samples_f32(producer, samples, len(samples))
 
 
 def sha256_file(path):
@@ -970,9 +954,9 @@ def main():
     library_path = pathlib.Path(args.library).resolve()
     lib = ctypes.CDLL(str(library_path), mode=ctypes.RTLD_LOCAL)
     bind_abi(lib)
-    glib = bind_glib() if args.audio or any(
+    has_audio = bool(args.audio) or any(
         kind == "audio" for step_events in events.values() for kind, _ in step_events
-    ) else None
+    )
 
     devices = GpuDeviceList()
     if not lib.vivid_gpu_devices_enumerate(ctypes.byref(devices)) or not devices.n_devices:
@@ -1136,8 +1120,8 @@ def main():
         for step in range(step_count):
             for kind, payload in events.get(step, []):
                 apply_event(step, kind, payload)
-            if glib is not None:
-                push_audio_samples(lib, glib, producer, audio_fixture_frame(audio_fixture, step))
+            if has_audio:
+                push_audio_samples(lib, producer, audio_fixture_frame(audio_fixture, step))
             if args.lockstep:
                 # Everything applied above must reach both renderer threads before the draw.
                 lockstep_flush(lib, producer)

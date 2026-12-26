@@ -107,8 +107,9 @@ void vivid_scene_producer_set_pointer_button(VividSceneProducer* self,
                                               gboolean             pressed);
 void vivid_scene_producer_set_media_state_json(VividSceneProducer* self,
                                                 const gchar*         media_state_json);
-void vivid_scene_producer_set_audio_samples(VividSceneProducer* self,
-                                             GVariant*            audio_samples);
+void vivid_scene_producer_set_audio_samples_f32(VividSceneProducer* self,
+                                                const gfloat* samples,
+                                                guint32 count);
 void vivid_scene_producer_set_release_gate(VividSceneProducer*          self,
                                             const VividRendererReleaseGate* gate);
 

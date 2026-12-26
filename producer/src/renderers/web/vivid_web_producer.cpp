@@ -54,6 +54,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -2839,7 +2840,9 @@ vivid_web_producer_set_media_state_json(VividWebProducer* self,
 }
 
 void
-vivid_web_producer_set_audio_samples(VividWebProducer* self, GVariant* audio_samples)
+vivid_web_producer_set_audio_samples(VividWebProducer* self,
+                                     const gfloat* samples,
+                                     guint32 count)
 {
     g_return_if_fail(self != NULL);
 
@@ -2849,24 +2852,21 @@ vivid_web_producer_set_audio_samples(VividWebProducer* self, GVariant* audio_sam
     if (!client)
         return;
 
-    std::string payload = "[";
-    if (audio_samples && g_variant_is_of_type(audio_samples, G_VARIANT_TYPE("ad"))) {
-        gsize count = 0;
-        const gdouble* values =
-            (const gdouble*)g_variant_get_fixed_array(audio_samples, &count, sizeof(gdouble));
-        for (gsize i = 0; i < count; i++) {
-            if (i > 0)
-                payload += ",";
-            payload += json_number(values[i]);
-        }
+    std::string script = "window.__vividApplyAudioFrame && window.__vividApplyAudioFrame([";
+    script.reserve(script.size() + count * 20 + 3);
+    for (guint32 i = 0; i < count; i++) {
+        if (i)
+            script += ',';
+        // JavaScript reads doubles. Serialize the exact promoted value
+        // without allocating a separate string for each spectrum bin.
+        char number[G_ASCII_DTOSTR_BUF_SIZE];
+        const auto end = std::to_chars(number, number + sizeof(number),
+                                       static_cast<double>(samples[i])).ptr;
+        script.append(number, end);
     }
-    payload += "]";
-
+    script += "]);";
     post_client_task(client,
-                     base::BindOnce(&VividWebClient::DoExecuteJs,
-                                    client,
-                                    "window.__vividApplyAudioFrame && "
-                                    "window.__vividApplyAudioFrame(" + payload + ");"));
+                     base::BindOnce(&VividWebClient::DoExecuteJs, client, std::move(script)));
 }
 
 void

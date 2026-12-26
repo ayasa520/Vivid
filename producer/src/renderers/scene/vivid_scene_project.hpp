@@ -850,30 +850,6 @@ inline void sync_scene_media_state(wallpaper::SceneWallpaper& scene,
     scene.setPropertyObject(wallpaper::PROPERTY_MEDIA_STATE, media_state);
 }
 
-inline std::shared_ptr<std::vector<float>>
-build_scene_audio_samples_from_variant(GVariant* audio_samples, const char* log_context) {
-    auto samples = std::make_shared<std::vector<float>>();
-    if (!audio_samples)
-        return samples;
-
-    if (!g_variant_is_of_type(audio_samples, G_VARIANT_TYPE("ad"))) {
-        g_warning("VividScene(%s): expected audio samples variant of type ad", log_context);
-        return samples;
-    }
-
-    gsize length = 0;
-    const auto* values = static_cast<const gdouble*>(g_variant_get_fixed_array(audio_samples,
-                                                                               &length,
-                                                                               sizeof(gdouble)));
-    if (!values || length == 0)
-        return samples;
-
-    samples->reserve(length);
-    for (gsize i = 0; i < length; i++)
-        samples->push_back(static_cast<float>(values[i]));
-    return samples;
-}
-
 inline void sync_scene_audio_samples(wallpaper::SceneWallpaper& scene,
                                      const std::shared_ptr<std::vector<float>>& audio_samples) {
     scene.setPropertyObject(wallpaper::PROPERTY_AUDIO_SAMPLES, audio_samples);

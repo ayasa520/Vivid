@@ -68,6 +68,12 @@ gboolean vivid_renderer_worker_common_publish_handshake(
     guint32 pool_size_max,
     GError** error);
 
+/* Returns the number of decoded bins, or zero on invalid samples. */
+guint32 vivid_renderer_worker_common_read_audio_samples(
+    const VividRendererPacket* packet,
+    gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES],
+    GError** error);
+
 gboolean vivid_renderer_worker_common_parse_negotiation(
     const VividRendererPacket* packet,
     VividRendererWorkerNegotiation* negotiation,

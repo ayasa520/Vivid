@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -263,6 +264,28 @@ vivid_renderer_worker_common_publish_handshake(
                                              &timeline_fd,
                                              1,
                                              error);
+}
+
+guint32
+vivid_renderer_worker_common_read_audio_samples(
+    const VividRendererPacket* packet,
+    gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES],
+    GError** error)
+{
+    /* The transport has validated the count and payload length. Reject a
+     * malformed spectrum before passing any of it to the renderer. */
+    const guint32 count = vivid_renderer_wire_read_u32(
+        packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET);
+    const guint8* values = packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES;
+    for (guint32 i = 0; i < count; i++) {
+        samples[i] = vivid_renderer_wire_read_f32(values + i * sizeof(float));
+        if (!isfinite(samples[i]) || samples[i] < 0.0f) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                "SET_AUDIO_SAMPLES contains an invalid sample");
+            return 0;
+        }
+    }
+    return count;
 }
 
 gboolean

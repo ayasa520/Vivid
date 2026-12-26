@@ -30,7 +30,6 @@
 #include "Vulkan/include/Vulkan/VulkanExSwapchain.hpp"
 
 using vivid::scene::SceneProject;
-using vivid::scene::build_scene_audio_samples_from_variant;
 using vivid::scene::build_scene_media_state_from_json;
 using vivid::scene::configure_scene_wallpaper;
 using vivid::scene::ensure_scene_wallpaper;
@@ -674,13 +673,13 @@ vivid_scene_producer_set_media_state_json(VividSceneProducer* self,
 }
 
 void
-vivid_scene_producer_set_audio_samples(VividSceneProducer* self,
-                                        GVariant*            audio_samples)
+vivid_scene_producer_set_audio_samples_f32(VividSceneProducer* self,
+                                           const gfloat* samples,
+                                           guint32 count)
 {
     g_return_if_fail(self != nullptr);
 
-    self->audio_samples =
-        build_scene_audio_samples_from_variant(audio_samples, "producer-runtime");
+    self->audio_samples = std::make_shared<std::vector<float>>(samples, samples + count);
 
     if (self->scene)
         sync_scene_audio_samples(*self->scene, self->audio_samples);
