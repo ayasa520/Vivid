@@ -224,7 +224,6 @@ static gboolean client_send_frame(Client* client,
 static const gchar* output_memory_kind_name(OutputMemoryKind kind);
 static void producer_apply_playback_policy(Producer* producer);
 static void producer_apply_config_to_global_renderer(Producer* producer);
-static void producer_apply_config_to_routes(Producer* producer);
 static void producer_apply_config_to_renderers(Producer* producer);
 static void producer_relayout_outputs(Producer* producer);
 static void producer_rebind_all_outputs(Producer* producer);
@@ -5866,31 +5865,17 @@ producer_render_route_apply_config(RenderRoute* route)
 }
 
 static void
-producer_apply_config_to_routes(Producer* producer)
-{
-    if (!producer || !producer->routes)
-        return;
-
-    for (guint i = 0; i < producer->routes->len; i++) {
-        RenderRoute* route = g_ptr_array_index(producer->routes, i);
-        if (!route || !route->owns_renderer || !route->renderer)
-            continue;
-        producer_render_route_apply_config(route);
-        vivid_producer_renderer_set_playback_stopped(route->renderer,
-                                                     producer->policy_stopped ||
-                                                         route->outputs->len == 0);
-        vivid_producer_renderer_set_playback_paused(
-            route->renderer,
-            producer->policy_paused || route->policy_paused ||
-            producer->policy_stopped || !producer->user_playing);
-    }
-}
-
-static void
 producer_apply_config_to_renderers(Producer* producer)
 {
     producer_apply_config_to_global_renderer(producer);
-    producer_apply_config_to_routes(producer);
+    for (guint i = 0; i < producer->routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(producer->routes, i);
+        /* An idle worker must be able to quiesce while its last frames are
+         * still awaiting release. Runtime settings can block on those frames
+         * and are reapplied when the connector is attached again. */
+        if (route->owns_renderer && route->outputs->len > 0)
+            producer_render_route_apply_config(route);
+    }
 }
 
 static gboolean
