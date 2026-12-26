@@ -771,6 +771,11 @@ def validate_remote_image_url(url):
 
 class VividWebUIHandler(BaseHTTPRequestHandler):
     server_version = "VividWebUI/0.1"
+    # Reuse browser connections across a grid of previews. Keep short JSON
+    # replies prompt and release each connection's worker after an idle period.
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 10
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
