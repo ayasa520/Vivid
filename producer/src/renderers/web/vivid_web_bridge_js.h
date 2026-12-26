@@ -214,7 +214,14 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
     });
 
     window.__vividApplyUserProperties = function(payload) {
-        bridgeState.userProperties = payload && typeof payload === 'object' ? payload : {};
+        // Some listeners initialize dependent components as they enumerate
+        // the settings. Keep that order stable across inspector sorting,
+        // configuration reloads and edits from other controllers.
+        var properties = {};
+        var keys = payload && typeof payload === 'object' ? Object.keys(payload).sort() : [];
+        for (var i = 0; i < keys.length; i++)
+            properties[keys[i]] = payload[keys[i]];
+        bridgeState.userProperties = properties;
         if (!bridgeCallbacksReady) {
             scheduleBridgeReplay();
             return;
