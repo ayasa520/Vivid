@@ -56,7 +56,8 @@ typedef struct
 
 VividWindowFacts* vivid_window_facts_parse(JsonObject*                  payload,
                                            const VividOutputIndexEntry* entries,
-                                           guint                        n_entries);
+                                           guint                        n_entries,
+                                           gboolean                     include_applications);
 
 void vivid_window_facts_free(VividWindowFacts* facts);
 

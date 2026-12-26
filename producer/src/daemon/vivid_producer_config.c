@@ -793,6 +793,9 @@ vivid_application_playback_rule_new(const gchar*                  name,
     VividApplicationPlaybackRule* rule = g_new0(VividApplicationPlaybackRule, 1);
     rule->name = g_strdup(name ? name : "");
     g_strstrip(rule->name);
+    /* Preserve the spelling in saved settings. Window and player reports
+     * use the lowercase identifier for all comparisons. */
+    rule->identifier = g_utf8_strdown(rule->name, -1);
     rule->condition =
         normalize_application_rule_condition((gint)condition,
                                              VIVID_APPLICATION_RULE_CONDITION_RUNNING);
@@ -808,6 +811,7 @@ vivid_application_playback_rule_free(gpointer data)
     if (!rule)
         return;
 
+    g_free(rule->identifier);
     g_free(rule->name);
     g_free(rule);
 }

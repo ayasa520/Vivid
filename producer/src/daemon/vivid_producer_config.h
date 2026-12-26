@@ -38,6 +38,7 @@ typedef enum
 typedef struct
 {
     gchar* name;
+    gchar* identifier;
     VividApplicationRuleCondition condition;
     VividPlaybackAction playback;
 } VividApplicationPlaybackRule;

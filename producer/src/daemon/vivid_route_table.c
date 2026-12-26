@@ -60,7 +60,8 @@ vivid_outputs_evaluate_policy(const GPtrArray*           outputs,
 
     /* The parser returns one entry per output in input order, including
      * zero flags for displays omitted from the current report. */
-    VividWindowFacts* facts = vivid_window_facts_parse(report, entries, outputs->len);
+    VividWindowFacts* facts = vivid_window_facts_parse(
+        report, entries, outputs->len, config->application_rules->len > 0);
     for (guint i = 0; i < outputs->len; i++) {
         Output* output = g_ptr_array_index(outputs, i);
         const VividOutputWindowFacts* state =

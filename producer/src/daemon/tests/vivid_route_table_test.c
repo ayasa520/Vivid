@@ -95,6 +95,41 @@ test_policy_replay(void)
 }
 
 static void
+test_application_rules(void)
+{
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, NULL);
+    g_autoptr(GPtrArray) outputs = g_ptr_array_new();
+    Output a = { .output_id = 5, .display_key = "DP-1", .monitor_index = 1 };
+    Output b = { .output_id = 9, .display_key = "DP-2", .monitor_index = 0 };
+    g_ptr_array_add(outputs, &a);
+    g_ptr_array_add(outputs, &b);
+    g_autoptr(JsonNode) report = json_from_string(
+        "{\"displays\":{\"DP-1\":{\"flags\":129},\"HDMI-1\":{\"flags\":8}},"
+        "\"session\":{\"applicationIdentifiers\":[\" Player \"],"
+        "\"mprisPlayers\":[{\"name\":\" rádio \",\"playbackStatus\":\"Playing\"}],"
+        "\"windows\":[{\"monitorIndex\":0,\"identifiers\":[\" Editor \"],\"maximized\":true},"
+        "{\"displayKey\":\"DP-1\",\"identifiers\":[\"GAME\"],\"fullscreen\":true}]}}", NULL);
+    g_ptr_array_add(config.application_rules, vivid_application_playback_rule_new(
+        "PLAYER", VIVID_APPLICATION_RULE_CONDITION_RUNNING, VIVID_PLAYBACK_ACTION_MUTE));
+    g_ptr_array_add(config.application_rules, vivid_application_playback_rule_new(
+        "RÁDIO", VIVID_APPLICATION_RULE_CONDITION_PLAYING_AUDIO, VIVID_PLAYBACK_ACTION_PAUSE_ALL));
+    g_ptr_array_add(config.application_rules, vivid_application_playback_rule_new(
+        "editor", VIVID_APPLICATION_RULE_CONDITION_MAXIMIZED, VIVID_PLAYBACK_ACTION_PAUSE_PER_MONITOR));
+    g_ptr_array_add(config.application_rules, vivid_application_playback_rule_new(
+        "game", VIVID_APPLICATION_RULE_CONDITION_FULLSCREEN, VIVID_PLAYBACK_ACTION_STOP));
+    vivid_window_facts_free(vivid_outputs_evaluate_policy(
+        outputs, &config, json_node_get_object(report)));
+    g_assert_cmpuint(a.window_state_flags, ==, VIVID_WINDOW_FLAG_NON_MINIMIZED);
+    g_assert_cmpuint(b.window_state_flags, ==, 0);
+    g_assert_true(a.policy.global_mute && b.policy.global_mute);
+    g_assert_true(a.policy.global_pause && b.policy.global_pause);
+    g_assert_true(!a.policy.route_pause && b.policy.route_pause);
+    g_assert_true(a.policy.global_stop && !b.policy.global_stop);
+    vivid_producer_config_clear(&config);
+}
+
+static void
 test_disconnect_policy(void)
 {
     g_autoptr(GPtrArray) routes = g_ptr_array_new();
@@ -138,6 +173,7 @@ main(int argc, char** argv)
     g_test_add_func("/routes/membership", test_membership);
     g_test_add_func("/routes/connector-identity", test_connector_identity);
     g_test_add_func("/routes/policy-replay", test_policy_replay);
+    g_test_add_func("/routes/application-rules", test_application_rules);
     g_test_add_func("/routes/disconnect-policy", test_disconnect_policy);
     return g_test_run();
 }

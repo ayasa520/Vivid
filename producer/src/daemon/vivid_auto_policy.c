@@ -2,45 +2,6 @@
 
 #include <string.h>
 
-static gboolean
-identifier_matches_rule_name(const gchar* identifier, const gchar* rule_name)
-{
-    if (!identifier || !*identifier || !rule_name || !*rule_name)
-        return FALSE;
-
-    g_autofree gchar* normalized_identifier = g_utf8_strdown(identifier, -1);
-    g_autofree gchar* normalized_rule = g_utf8_strdown(rule_name, -1);
-    g_strstrip(normalized_identifier);
-    g_strstrip(normalized_rule);
-    if (!*normalized_identifier || !*normalized_rule)
-        return FALSE;
-
-    return g_strcmp0(normalized_identifier, normalized_rule) == 0;
-}
-
-static gboolean
-identifier_array_matches_rule_name(GPtrArray* identifiers, const gchar* rule_name)
-{
-    if (!identifiers || !rule_name || !*rule_name)
-        return FALSE;
-
-    for (guint i = 0; i < identifiers->len; i++) {
-        const gchar* identifier = g_ptr_array_index(identifiers, i);
-        if (identifier_matches_rule_name(identifier, rule_name))
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static gboolean
-window_fact_matches_rule_name(const VividWindowFact* window, const gchar* rule_name)
-{
-    if (!window)
-        return FALSE;
-
-    return identifier_array_matches_rule_name(window->identifiers, rule_name);
-}
-
 VividAutoAction
 vivid_playback_action_to_auto_action(VividPlaybackAction action)
 {
@@ -149,106 +110,38 @@ auto_policy_contribute_session_overlay(const VividAutoPolicy*   effective,
     }
 }
 
-static void
-auto_policy_app_rule_contribute(const VividAutoPolicy*              effective,
-                                const VividSessionFacts*            session,
-                                const VividApplicationPlaybackRule* rule,
-                                const VividOutputWindowFacts*       output_facts,
-                                VividPolicyContribution*            contribution)
+static gboolean
+application_rule_matches(const VividApplicationPlaybackRule* rule,
+                         const VividSessionFacts* session,
+                         guint32 output_id)
 {
-    if (!effective || !session || !rule || !rule->name || !*rule->name || !contribution)
-        return;
-
-    switch (rule->condition) {
-    case VIVID_APPLICATION_RULE_CONDITION_RUNNING:
-        if (identifier_array_matches_rule_name(session->application_identifiers,
-                                               rule->name)) {
-            vivid_auto_policy_apply_playback_action(rule->playback, contribution);
-        }
-        return;
-
-    case VIVID_APPLICATION_RULE_CONDITION_FOCUSED:
-    {
-        if (!output_facts)
-            return;
-
-        for (guint i = 0; session->windows && i < session->windows->len; i++) {
-            const VividWindowFact* window =
-                g_ptr_array_index(session->windows, i);
-            if (!window || !window->focused ||
-                !window_fact_matches_rule_name(window, rule->name))
-                continue;
-            if (window->output_id != output_facts->output_id)
-                continue;
-            vivid_auto_policy_apply_playback_action(rule->playback, contribution);
-            return;
-        }
-        return;
+    const gchar* identifier = rule->identifier;
+    if (rule->condition == VIVID_APPLICATION_RULE_CONDITION_RUNNING) {
+        return session->application_identifiers &&
+            g_ptr_array_find_with_equal_func(session->application_identifiers,
+                                             identifier, g_str_equal, NULL);
     }
-
-    case VIVID_APPLICATION_RULE_CONDITION_PLAYING_AUDIO:
-    {
-        for (guint i = 0; session->mpris_players && i < session->mpris_players->len;
-             i++) {
-            const VividMprisPlayerFact* player =
-                g_ptr_array_index(session->mpris_players, i);
-            if (!player || !player->playing)
-                continue;
-            if (identifier_matches_rule_name(player->name, rule->name))
-                vivid_auto_policy_apply_playback_action(rule->playback, contribution);
+    if (rule->condition == VIVID_APPLICATION_RULE_CONDITION_PLAYING_AUDIO) {
+        for (guint i = 0; session->mpris_players && i < session->mpris_players->len; i++) {
+            const VividMprisPlayerFact* player = g_ptr_array_index(session->mpris_players, i);
+            if (player->playing && g_strcmp0(player->name, identifier) == 0)
+                return TRUE;
         }
-        return;
+        return FALSE;
     }
-
-    case VIVID_APPLICATION_RULE_CONDITION_MAXIMIZED:
-    case VIVID_APPLICATION_RULE_CONDITION_FULLSCREEN:
-        break;
-
-    default:
-        return;
-    }
-
-    if (!output_facts)
-        return;
 
     for (guint i = 0; session->windows && i < session->windows->len; i++) {
         const VividWindowFact* window = g_ptr_array_index(session->windows, i);
-        if (!window || !window_fact_matches_rule_name(window, rule->name))
+        if (window->output_id != output_id)
             continue;
-
-        const gboolean matched_state =
-            (rule->condition == VIVID_APPLICATION_RULE_CONDITION_MAXIMIZED &&
-             window->maximized) ||
-            (rule->condition == VIVID_APPLICATION_RULE_CONDITION_FULLSCREEN &&
-             window->fullscreen);
-        if (!matched_state)
-            continue;
-
-        if (window->output_id != output_facts->output_id)
-            continue;
-
-        vivid_auto_policy_apply_playback_action(rule->playback, contribution);
+        const gboolean matched =
+            (rule->condition == VIVID_APPLICATION_RULE_CONDITION_FOCUSED && window->focused) ||
+            (rule->condition == VIVID_APPLICATION_RULE_CONDITION_MAXIMIZED && window->maximized) ||
+            (rule->condition == VIVID_APPLICATION_RULE_CONDITION_FULLSCREEN && window->fullscreen);
+        if (matched && g_ptr_array_find_with_equal_func(window->identifiers, identifier, g_str_equal, NULL))
+            return TRUE;
     }
-}
-
-static void
-auto_policy_contribute_app_rules(const VividAutoPolicy*        effective,
-                                 const GPtrArray*              app_rules,
-                                 const VividOutputWindowFacts* output_facts,
-                                 const VividSessionFacts*      session,
-                                 VividPolicyContribution*    contribution)
-{
-    if (!effective || !session || !contribution || !app_rules)
-        return;
-
-    for (guint i = 0; i < app_rules->len; i++) {
-        const VividApplicationPlaybackRule* rule = g_ptr_array_index(app_rules, i);
-        auto_policy_app_rule_contribute(effective,
-                                        session,
-                                        rule,
-                                        output_facts,
-                                        contribution);
-    }
+    return FALSE;
 }
 
 VividPolicyContribution
@@ -268,11 +161,11 @@ vivid_auto_policy_evaluate(const VividAutoPolicy*        effective,
                                       &contribution);
     if (session)
         auto_policy_contribute_session_overlay(effective, session, &contribution);
-    auto_policy_contribute_app_rules(effective,
-                                     app_rules,
-                                     output_facts,
-                                     session,
-                                     &contribution);
+    for (guint i = 0; session && app_rules && i < app_rules->len; i++) {
+        const VividApplicationPlaybackRule* rule = g_ptr_array_index(app_rules, i);
+        if (application_rule_matches(rule, session, output_facts->output_id))
+            vivid_auto_policy_apply_playback_action(rule->playback, &contribution);
+    }
 
     return contribution;
 }
