@@ -18,6 +18,7 @@ set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_producer.c
   vivid_auto_policy.c
   vivid_frame_clock.c
+  vivid_frame_delivery.c
   vivid_json.c
   vivid_window_facts.c
   vivid_route_table.c

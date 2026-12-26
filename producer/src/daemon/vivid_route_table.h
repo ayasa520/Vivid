@@ -13,7 +13,6 @@ typedef struct _Producer Producer;
 typedef struct _Client Client;
 typedef struct _Output Output;
 typedef struct _RenderRoute RenderRoute;
-typedef struct _RenderRouteReleaseGateContext RenderRouteReleaseGateContext;
 
 typedef enum
 {
@@ -37,9 +36,6 @@ typedef struct
     gint    plane_fds[VIVID_DISPLAY_DMABUF_MAX_PLANES];
     guint32 plane_strides[VIVID_DISPLAY_DMABUF_MAX_PLANES];
     guint32 plane_offsets[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-    guint64 release_point;
-    guint64 release_sequence;
-    gint64  release_created_usec;
 } OutputBuffer;
 
 struct _Output
@@ -102,8 +98,6 @@ struct _RenderRoute
     gboolean policy_paused;
     VividAutoAction synthesized_action;
     VividProducerRenderer* renderer;
-    VividRendererReleaseGate release_gate;
-    RenderRouteReleaseGateContext* release_gate_context;
     guint32 width;
     guint32 height;
     gdouble scale;

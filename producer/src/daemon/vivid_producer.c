@@ -9,6 +9,7 @@
 
 #include "vivid_auto_policy.h"
 #include "vivid_frame_clock.h"
+#include "vivid_frame_delivery.h"
 #include "vivid_json.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
@@ -21,7 +22,6 @@
 
 #include "../protocol/vivid_display_protocol.h"
 
-#include <drm.h>
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,7 +40,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include <xf86drm.h>
 
 #define DEFAULT_FPS 30u
 #define DRM_RENDER_NODE_FIRST 128
@@ -48,15 +47,11 @@
 #define OUTPUT_MAX_DIMENSION 8192u
 #define RENDERER_DMABUF_RETRY_INTERVAL_USEC G_USEC_PER_SEC
 #define MEDIA_AUDIO_SAMPLE_MAX_VALUES 512u
-#define RELEASE_REAPER_TIMEOUT_MSEC 500u
-#define RELEASE_GATE_WAIT_TIMEOUT_MSEC 600u
 #define CLIENT_SOCKET_SOURCE_PRIORITY G_PRIORITY_HIGH
 #define CLIENT_OUTBOX_MAX_BYTES (256u * 1024u)
 #ifndef DRM_FORMAT_MOD_INVALID
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
-
-typedef struct _ReleaseGroup ReleaseGroup;
 
 typedef enum
 {
@@ -71,22 +66,6 @@ typedef enum
     OUTPUT_REBIND_RESULT_NOT_READY,
     OUTPUT_REBIND_RESULT_FAILED,
 } OutputRebindResult;
-
-typedef struct
-{
-    gboolean shutdown;
-    guint32  binary_handle;
-    guint32  output_id;
-    guint64  generation;
-    guint32  buffer_index;
-    guint64  sequence;
-    guint64  release_point;
-    gint64   created_usec;
-    ReleaseGroup* release_group;
-    VividProducerRenderer* renderer;
-    guint64 renderer_instance_id;
-    guint64 renderer_release_point;
-} ReleaseReaperRecord;
 
 typedef struct
 {
@@ -114,40 +93,6 @@ typedef struct
     VividLayoutLocation location;
     guint32             transform;
 } OutputLayoutParams;
-
-/*
- * The renderer backends copy the release-gate callback into work items that
- * may outlive the RenderRoute.  Keep the callback's user-data separate from
- * the route and retain it until the renderer itself is destroyed.  A route
- * can therefore be retired immediately without leaving an async callback
- * with a dangling RenderRoute*.
- */
-struct _RenderRouteReleaseGateContext
-{
-    Producer* producer;
-    guint32 route_id;
-    GMutex lock;
-    gboolean active;
-    guint64 release_points_renderer_generation;
-    guint64 buffer_release_points[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
-};
-
-struct _ReleaseGroup
-{
-    Producer* producer;
-    guint32 route_id;
-    guint32 buffer_index;
-    guint64 sequence;
-    guint64 aggregate_point;
-    guint expected;
-    guint completed;
-    gint ref_count;
-    gboolean signaled;
-    VividProducerRenderer* renderer;
-    guint64 renderer_instance_id;
-    guint64 renderer_release_point;
-    GMutex lock;
-};
 
 struct _Client
 {
@@ -184,7 +129,6 @@ struct _Producer
     guint32 next_output_id;
     guint64 next_config_generation;
     GPtrArray* routes;
-    GPtrArray* release_gate_contexts;
     guint32 next_route_id;
     GPtrArray* clients;
     GMainLoop* loop;
@@ -192,14 +136,7 @@ struct _Producer
     VividRendererRegistry* renderer_registry;
     VividProducerRenderer* renderer;
     const gchar* missing_nvidia_extension;
-    guint32 release_timeline_handle;
-    guint64 next_release_point;
-    guint64 buffer_release_points[VIVID_PRODUCER_RENDERER_MAX_BUFFERS];
-    guint64 release_points_renderer_generation;
-    GMutex release_lock;
-    GAsyncQueue* release_queue;
-    GThread* release_thread;
-    gboolean release_thread_stopping;
+    VividFrameQueue* frame_queue;
     gboolean user_playing;
     gboolean policy_muted;
     gboolean policy_paused;
@@ -245,9 +182,6 @@ static void producer_maybe_finish_shutdown(Producer* producer);
 static Output* producer_primary_output(Producer* producer);
 static Output* producer_output_for_display_key(Producer* producer, const gchar* display_key);
 static gboolean send_set_config(Client* client, const Output* output);
-static gboolean render_route_release_gate_wait(gpointer user_data,
-                                               guint32  buffer_index,
-                                               guint32  timeout_ms);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
 static VividDisplayClientRole
 client_role_from_text(const gchar* text)
@@ -339,57 +273,7 @@ output_render_scale(const Output* output)
     return output ? output->scale : 1.0;
 }
 
-static RenderRouteReleaseGateContext*
-render_route_release_gate_context_new(Producer* producer, guint32 route_id)
-{
-    RenderRouteReleaseGateContext* context = g_new0(RenderRouteReleaseGateContext, 1);
-    context->producer = producer;
-    context->route_id = route_id;
-    context->active = TRUE;
-    g_mutex_init(&context->lock);
-    if (producer->release_gate_contexts)
-        g_ptr_array_add(producer->release_gate_contexts, context);
-    return context;
-}
-
-static void
-render_route_release_gate_context_disable(RenderRouteReleaseGateContext* context)
-{
-    if (!context)
-        return;
-
-    g_mutex_lock(&context->lock);
-    context->active = FALSE;
-    g_mutex_unlock(&context->lock);
-}
-
-static void
-render_route_release_gate_context_free(gpointer data)
-{
-    RenderRouteReleaseGateContext* context = data;
-    if (!context)
-        return;
-    g_mutex_clear(&context->lock);
-    g_free(context);
-}
-
-static void
-render_route_attach_release_gate(RenderRoute* route)
-{
-    if (!route || !route->renderer)
-        return;
-
-    route->release_gate_context =
-        render_route_release_gate_context_new(route->producer, route->route_id);
-    route->release_gate = (VividRendererReleaseGate) {
-        .abi_version = VIVID_RENDERER_RELEASE_GATE_ABI_VERSION,
-        .user_data = route->release_gate_context,
-        .wait_release = render_route_release_gate_wait,
-    };
-    vivid_producer_renderer_set_release_gate(route->renderer, &route->release_gate);
-}
-
-RenderRoute*
+static RenderRoute*
 producer_render_route_new(Producer* producer, gboolean clone_route, gboolean owns_renderer)
 {
     RenderRoute* route = g_new0(RenderRoute, 1);
@@ -415,7 +299,6 @@ producer_render_route_new(Producer* producer, gboolean clone_route, gboolean own
     vivid_producer_renderer_set_progress_callback(route->renderer,
                                                   route_renderer_progress,
                                                   route);
-    render_route_attach_release_gate(route);
     g_ptr_array_add(producer->routes, route);
     g_debug("VividProducer: created render route=%u clone=%s owns-renderer=%s",
             route->route_id,
@@ -432,11 +315,7 @@ render_route_free(RenderRoute* route)
 
     route_stop_frame_source(route);
     g_clear_handle_id(&route->orphan_reap_source_id, g_source_remove);
-    render_route_release_gate_context_disable(route->release_gate_context);
-    if (route->renderer) {
-        vivid_producer_renderer_set_progress_callback(route->renderer, NULL, NULL);
-        vivid_producer_renderer_set_release_gate(route->renderer, NULL);
-    }
+    vivid_producer_renderer_set_progress_callback(route->renderer, NULL, NULL);
     if (route->owns_renderer)
         vivid_producer_renderer_free(route->renderer);
     g_ptr_array_unref(route->outputs);
@@ -2178,657 +2057,6 @@ output_close_plane_fds(Output* output)
     }
 }
 
-static gint
-drm_call_error(gint result)
-{
-    if (result == 0)
-        return 0;
-    if (result < 0) {
-        if (errno != 0)
-            return errno;
-        return -result;
-    }
-    return result;
-}
-
-static gint64
-drm_wait_deadline_nsec(guint timeout_msec)
-{
-    return ((gint64)g_get_monotonic_time() * 1000) +
-        ((gint64)timeout_msec * G_TIME_SPAN_MILLISECOND * 1000);
-}
-
-static gboolean
-producer_create_signaled_sync_file(Producer* producer,
-                                   gint*     out_fd)
-{
-    g_return_val_if_fail(out_fd != NULL, FALSE);
-    *out_fd = -1;
-
-    if (!producer || producer->render_fd < 0) {
-        g_warning("VividProducer: cannot create acquire sync_file without an open DRM render fd");
-        return FALSE;
-    }
-
-    guint32 handle = 0;
-    errno = 0;
-    gint result = drmSyncobjCreate(producer->render_fd,
-                                   DRM_SYNCOBJ_CREATE_SIGNALED,
-                                   &handle);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjCreate(SIGNALED) for acquire fence failed: %s",
-                  g_strerror(drm_call_error(result)));
-        return FALSE;
-    }
-
-    errno = 0;
-    result = drmSyncobjExportSyncFile(producer->render_fd, handle, out_fd);
-    const gint export_error = drm_call_error(result);
-    errno = 0;
-    const gint destroy_result = drmSyncobjDestroy(producer->render_fd, handle);
-    if (destroy_result != 0) {
-        g_warning("VividProducer: drmSyncobjDestroy(acquire handle=%u) failed: %s",
-                  handle,
-                  g_strerror(drm_call_error(destroy_result)));
-    }
-
-    if (result != 0 || *out_fd < 0) {
-        g_warning("VividProducer: drmSyncobjExportSyncFile(acquire handle=%u) failed: %s",
-                  handle,
-                  g_strerror(export_error));
-        if (*out_fd >= 0) {
-            close(*out_fd);
-            *out_fd = -1;
-        }
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-static gboolean
-producer_create_release_syncobj(Producer* producer,
-                                guint32*  out_handle,
-                                gint*     out_fd)
-{
-    g_return_val_if_fail(out_handle != NULL, FALSE);
-    g_return_val_if_fail(out_fd != NULL, FALSE);
-    *out_handle = 0;
-    *out_fd = -1;
-
-    if (!producer || producer->render_fd < 0) {
-        g_warning("VividProducer: cannot create release syncobj without an open DRM render fd");
-        return FALSE;
-    }
-
-    guint32 handle = 0;
-    errno = 0;
-    gint result = drmSyncobjCreate(producer->render_fd, 0, &handle);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjCreate(release) failed: %s",
-                  g_strerror(drm_call_error(result)));
-        return FALSE;
-    }
-
-    errno = 0;
-    result = drmSyncobjHandleToFD(producer->render_fd, handle, out_fd);
-    if (result != 0 || *out_fd < 0) {
-        const gint error = drm_call_error(result);
-        g_warning("VividProducer: drmSyncobjHandleToFD(release handle=%u) failed: %s",
-                  handle,
-                  g_strerror(error));
-        errno = 0;
-        (void)drmSyncobjDestroy(producer->render_fd, handle);
-        if (*out_fd >= 0) {
-            close(*out_fd);
-            *out_fd = -1;
-        }
-        return FALSE;
-    }
-
-    *out_handle = handle;
-    return TRUE;
-}
-
-static gboolean
-producer_release_coordinator_is_stopping(Producer* producer)
-{
-    gboolean stopping = TRUE;
-    if (!producer)
-        return TRUE;
-
-    g_mutex_lock(&producer->release_lock);
-    stopping = producer->release_thread_stopping;
-    g_mutex_unlock(&producer->release_lock);
-    return stopping;
-}
-
-static void
-producer_release_destroy_syncobj(Producer*    producer,
-                                 guint32      handle,
-                                 const gchar* label)
-{
-    if (!producer || producer->render_fd < 0 || handle == 0)
-        return;
-
-    errno = 0;
-    const gint result = drmSyncobjDestroy(producer->render_fd, handle);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjDestroy(%s handle=%u) failed: %s",
-                  label ? label : "syncobj",
-                  handle,
-                  g_strerror(drm_call_error(result)));
-    }
-}
-
-static gboolean
-producer_release_signal_syncobj(Producer*    producer,
-                                guint32      handle,
-                                const gchar* reason)
-{
-    if (!producer || producer->render_fd < 0 || handle == 0)
-        return FALSE;
-
-    errno = 0;
-    const gint result = drmSyncobjSignal(producer->render_fd, &handle, 1);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjSignal(release handle=%u reason=%s) "
-                  "failed: %s",
-                  handle,
-                  reason ? reason : "reaper",
-                  g_strerror(drm_call_error(result)));
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static gboolean
-producer_release_transfer_to_timeline(Producer*    producer,
-                                      guint32      binary_handle,
-                                      guint64      release_point,
-                                      const gchar* reason)
-{
-    if (!producer ||
-        producer->render_fd < 0 ||
-        producer->release_timeline_handle == 0 ||
-        binary_handle == 0 ||
-        release_point == 0)
-        return FALSE;
-
-    errno = 0;
-    const gint result =
-        drmSyncobjTransfer(producer->render_fd,
-                           producer->release_timeline_handle,
-                           release_point,
-                           binary_handle,
-                           0,
-                           0);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjTransfer(binary handle=%u -> "
-                  "release timeline point=%" G_GUINT64_FORMAT " reason=%s) "
-                  "failed: %s",
-                  binary_handle,
-                  release_point,
-                  reason ? reason : "reaper",
-                  g_strerror(drm_call_error(result)));
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static ReleaseGroup*
-release_group_new(Producer*    producer,
-                  RenderRoute* route,
-                  guint32      buffer_index,
-                  guint64      sequence,
-                  guint        expected,
-                  guint64      aggregate_point,
-                  guint64      renderer_instance_id,
-                  guint64      renderer_release_point)
-{
-    ReleaseGroup* group = g_new0(ReleaseGroup, 1);
-    group->producer = producer;
-    group->route_id = route ? route->route_id : 0;
-    group->buffer_index = buffer_index;
-    group->sequence = sequence;
-    group->aggregate_point = aggregate_point;
-    group->renderer = route && renderer_release_point != 0
-        ? vivid_producer_renderer_ref(route->renderer)
-        : NULL;
-    group->renderer_instance_id = renderer_instance_id;
-    group->renderer_release_point = renderer_release_point;
-    group->expected = MAX(expected, 1u);
-    group->ref_count = 1;
-    g_mutex_init(&group->lock);
-    return group;
-}
-
-static ReleaseGroup*
-release_group_ref(ReleaseGroup* group)
-{
-    if (!group)
-        return NULL;
-    g_mutex_lock(&group->lock);
-    group->ref_count++;
-    g_mutex_unlock(&group->lock);
-    return group;
-}
-
-static void
-release_group_unref(ReleaseGroup* group)
-{
-    if (!group)
-        return;
-
-    gboolean free_group = FALSE;
-    g_mutex_lock(&group->lock);
-    group->ref_count--;
-    free_group = group->ref_count == 0;
-    g_mutex_unlock(&group->lock);
-
-    if (free_group) {
-        vivid_producer_renderer_free(group->renderer);
-        g_mutex_clear(&group->lock);
-        g_free(group);
-    }
-}
-
-static void
-release_group_complete(ReleaseGroup* group, const gchar* reason)
-{
-    if (!group || !group->producer)
-        return;
-
-    gboolean should_signal = FALSE;
-    guint completed = 0;
-    g_mutex_lock(&group->lock);
-    if (group->completed < group->expected)
-        group->completed++;
-    completed = group->completed;
-    if (!group->signaled && group->completed >= group->expected) {
-        group->signaled = TRUE;
-        should_signal = TRUE;
-    }
-    g_mutex_unlock(&group->lock);
-
-    if (!should_signal)
-        return;
-
-    Producer* producer = group->producer;
-    guint32 handle = producer->release_timeline_handle;
-    guint64 point = group->aggregate_point;
-    errno = 0;
-    const gint result =
-        drmSyncobjTimelineSignal(producer->render_fd, &handle, &point, 1);
-    if (result != 0) {
-        g_warning("VividProducer: release group signal route=%u buffer=%u "
-                  "sequence=%" G_GUINT64_FORMAT " aggregate_point=%"
-                  G_GUINT64_FORMAT " completed=%u/%u reason=%s failed: %s",
-                  group->route_id,
-                  group->buffer_index,
-                  group->sequence,
-                  group->aggregate_point,
-                  completed,
-                  group->expected,
-                  reason ? reason : "consumer-release",
-                  g_strerror(drm_call_error(result)));
-    }
-    if (group->renderer && group->renderer_release_point != 0) {
-        g_autoptr(GError) error = NULL;
-        if (!vivid_producer_renderer_complete_frame_release(
-                group->renderer,
-                group->renderer_instance_id,
-                group->renderer_release_point,
-                &error)) {
-            g_warning("VividProducer: worker release signal failed route=%u "
-                      "instance=%" G_GUINT64_FORMAT " point=%" G_GUINT64_FORMAT
-                      ": %s",
-                      group->route_id,
-                      group->renderer_instance_id,
-                      group->renderer_release_point,
-                      error ? error->message : "unknown release error");
-        }
-    }
-}
-
-static void
-producer_release_reaper_process(Producer* producer, ReleaseReaperRecord* record)
-{
-    if (!producer || !record || record->binary_handle == 0)
-        return;
-
-    guint32 handle = record->binary_handle;
-    const gboolean stopping = producer_release_coordinator_is_stopping(producer);
-
-    if (!stopping) {
-        /* The consumer has owned the slot since FRAME_READY. Every queued
-         * slot gets its own deadline so a lost client cannot add another
-         * full timeout for each outstanding frame on the shared reaper. */
-        const gint64 deadline_usec = record->created_usec +
-            RELEASE_REAPER_TIMEOUT_MSEC * G_TIME_SPAN_MILLISECOND;
-        guint32 first_signaled = 0;
-        errno = 0;
-        const gint wait_result =
-            drmSyncobjWait(producer->render_fd,
-                           &handle,
-                           1,
-                           deadline_usec * 1000,
-                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                           &first_signaled);
-        if (wait_result != 0) {
-            const gint error = drm_call_error(wait_result);
-            const gint64 now_usec = g_get_monotonic_time();
-            g_warning("VividProducer: release reaper wait output=%u generation=%"
-                      G_GUINT64_FORMAT " buffer=%u sequence=%" G_GUINT64_FORMAT
-                      " release_point=%" G_GUINT64_FORMAT " handle=%u timed "
-                      "out/error at age=%" G_GINT64_FORMAT "ms: %s; "
-                      "force-signaling to avoid producer-side release deadlock",
-                      record->output_id,
-                      record->generation,
-                      record->buffer_index,
-                      record->sequence,
-                      record->release_point,
-                      handle,
-                      (now_usec - record->created_usec) / G_TIME_SPAN_MILLISECOND,
-                      g_strerror(error));
-            producer_release_signal_syncobj(producer, handle, "reaper-timeout");
-        }
-    } else {
-        producer_release_signal_syncobj(producer, handle, "reaper-stop");
-    }
-
-    if (record->release_group) {
-        release_group_complete(record->release_group,
-                               stopping ? "reaper-stop" : "consumer-release");
-    } else {
-        producer_release_transfer_to_timeline(producer,
-                                              handle,
-                                              record->release_point,
-                                              stopping ? "reaper-stop" : "consumer-release");
-        if (record->renderer && record->renderer_release_point != 0) {
-            g_autoptr(GError) error = NULL;
-            if (!vivid_producer_renderer_complete_frame_release(
-                    record->renderer,
-                    record->renderer_instance_id,
-                    record->renderer_release_point,
-                    &error)) {
-                g_warning("VividProducer: worker release signal failed output=%u "
-                          "instance=%" G_GUINT64_FORMAT " point=%"
-                          G_GUINT64_FORMAT ": %s",
-                          record->output_id,
-                          record->renderer_instance_id,
-                          record->renderer_release_point,
-                          error ? error->message : "unknown release error");
-            }
-        }
-    }
-    producer_release_destroy_syncobj(producer, handle, "release-binary");
-    record->binary_handle = 0;
-}
-
-static gpointer
-producer_release_reaper_thread(gpointer user_data)
-{
-    Producer* producer = user_data;
-
-    for (;;) {
-        ReleaseReaperRecord* record =
-            g_async_queue_pop(producer->release_queue);
-        if (!record)
-            continue;
-
-        if (record->shutdown) {
-            g_free(record);
-            break;
-        }
-
-        producer_release_reaper_process(producer, record);
-        release_group_unref(record->release_group);
-        vivid_producer_renderer_free(record->renderer);
-        g_free(record);
-    }
-
-    return NULL;
-}
-
-static gboolean
-producer_release_coordinator_start(Producer* producer)
-{
-    if (!producer || producer->render_fd < 0) {
-        g_warning("VividProducer: cannot start release coordinator without an open DRM render fd");
-        return FALSE;
-    }
-
-    if (producer->release_timeline_handle != 0)
-        return TRUE;
-
-    guint32 handle = 0;
-    errno = 0;
-    const gint result = drmSyncobjCreate(producer->render_fd, 0, &handle);
-    if (result != 0) {
-        g_warning("VividProducer: drmSyncobjCreate(release timeline) failed: %s",
-                  g_strerror(drm_call_error(result)));
-        return FALSE;
-    }
-
-    producer->release_timeline_handle = handle;
-    producer->next_release_point = 0;
-    producer->release_points_renderer_generation = 0;
-    memset(producer->buffer_release_points,
-           0,
-           sizeof(producer->buffer_release_points));
-
-    g_mutex_lock(&producer->release_lock);
-    producer->release_thread_stopping = FALSE;
-    g_mutex_unlock(&producer->release_lock);
-
-    producer->release_queue = g_async_queue_new();
-    producer->release_thread =
-        g_thread_new("vivid-release-reaper",
-                     producer_release_reaper_thread,
-                     producer);
-    g_message("VividProducer: release coordinator started timeline handle=%u "
-              "reaper-timeout=%ums gate-timeout=%ums",
-              producer->release_timeline_handle,
-              RELEASE_REAPER_TIMEOUT_MSEC,
-              RELEASE_GATE_WAIT_TIMEOUT_MSEC);
-    return TRUE;
-}
-
-static void
-producer_release_coordinator_stop(Producer* producer)
-{
-    if (!producer)
-        return;
-
-    g_mutex_lock(&producer->release_lock);
-    producer->release_thread_stopping = TRUE;
-    g_mutex_unlock(&producer->release_lock);
-
-    if (producer->release_queue && producer->release_thread) {
-        ReleaseReaperRecord* shutdown = g_new0(ReleaseReaperRecord, 1);
-        shutdown->shutdown = TRUE;
-        g_async_queue_push(producer->release_queue, shutdown);
-        g_thread_join(producer->release_thread);
-        producer->release_thread = NULL;
-    }
-
-    if (producer->release_queue) {
-        ReleaseReaperRecord* record = NULL;
-        while ((record = g_async_queue_try_pop(producer->release_queue)) != NULL) {
-            if (record->binary_handle != 0)
-                producer_release_destroy_syncobj(producer,
-                                                 record->binary_handle,
-                                                 "release-binary-drain");
-            release_group_unref(record->release_group);
-            vivid_producer_renderer_free(record->renderer);
-            g_free(record);
-        }
-        g_async_queue_unref(producer->release_queue);
-        producer->release_queue = NULL;
-    }
-
-    if (producer->release_timeline_handle != 0) {
-        producer_release_destroy_syncobj(producer,
-                                         producer->release_timeline_handle,
-                                         "release-timeline");
-        producer->release_timeline_handle = 0;
-    }
-
-    producer->next_release_point = 0;
-    producer->release_points_renderer_generation = 0;
-    memset(producer->buffer_release_points,
-           0,
-           sizeof(producer->buffer_release_points));
-}
-
-static void
-render_route_release_reset_points(RenderRoute* route,
-                                  guint64      renderer_generation)
-{
-    if (!route || !route->release_gate_context)
-        return;
-
-    RenderRouteReleaseGateContext* context = route->release_gate_context;
-    g_mutex_lock(&context->lock);
-    if (context->release_points_renderer_generation != renderer_generation) {
-        context->release_points_renderer_generation = renderer_generation;
-        memset(context->buffer_release_points,
-               0,
-               sizeof(context->buffer_release_points));
-        g_message("VividProducer: reset release gate points route=%u renderer generation=%"
-                  G_GUINT64_FORMAT,
-                  route->route_id,
-                  renderer_generation);
-    }
-    g_mutex_unlock(&context->lock);
-}
-
-static guint64
-producer_release_coordinator_allocate_point(Producer* producer)
-{
-    if (!producer)
-        return 0;
-
-    g_mutex_lock(&producer->release_lock);
-    producer->next_release_point++;
-    const guint64 point = producer->next_release_point;
-    g_mutex_unlock(&producer->release_lock);
-    return point;
-}
-
-static void
-render_route_release_note_buffer_point(RenderRoute* route,
-                                       guint32      buffer_index,
-                                       guint64      release_point)
-{
-    if (!route ||
-        !route->release_gate_context ||
-        buffer_index >= G_N_ELEMENTS(route->release_gate_context->buffer_release_points) ||
-        release_point == 0)
-        return;
-
-    RenderRouteReleaseGateContext* context = route->release_gate_context;
-    g_mutex_lock(&context->lock);
-    if (context->active && context->buffer_release_points[buffer_index] < release_point)
-        context->buffer_release_points[buffer_index] = release_point;
-    g_mutex_unlock(&context->lock);
-}
-
-static gboolean
-producer_release_coordinator_enqueue(Producer*             producer,
-                                     ReleaseReaperRecord*  record)
-{
-    if (!producer || !record)
-        return FALSE;
-
-    if (!producer->release_queue ||
-        producer->release_timeline_handle == 0 ||
-        producer_release_coordinator_is_stopping(producer)) {
-        return FALSE;
-    }
-
-    g_async_queue_push(producer->release_queue, record);
-    return TRUE;
-}
-
-static gboolean
-producer_release_timeline_wait_point(Producer* producer,
-                                     guint32   buffer_index,
-                                     guint64   release_point,
-                                     guint32   timeout_ms)
-{
-    if (!producer || release_point == 0)
-        return TRUE;
-
-    if (producer->release_timeline_handle == 0 || producer->render_fd < 0) {
-        g_warning("VividProducer: release gate cannot wait buffer=%u point=%"
-                  G_GUINT64_FORMAT " without a release timeline",
-                  buffer_index,
-                  release_point);
-        return FALSE;
-    }
-
-    guint32 handle = producer->release_timeline_handle;
-    guint64 point = release_point;
-    guint32 first_signaled = 0;
-    errno = 0;
-    const gint wait_result =
-        drmSyncobjTimelineWait(producer->render_fd,
-                               &handle,
-                               &point,
-                               1,
-                               drm_wait_deadline_nsec(timeout_ms),
-                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                               &first_signaled);
-    if (wait_result == 0)
-        return TRUE;
-
-    const gint error = drm_call_error(wait_result);
-    g_warning("VividProducer: release gate wait buffer=%u release_point=%"
-              G_GUINT64_FORMAT " timed out/error after %ums: %s",
-              buffer_index,
-              release_point,
-              timeout_ms,
-              g_strerror(error));
-    return FALSE;
-}
-
-static gboolean
-render_route_release_gate_wait(gpointer user_data,
-                               guint32  buffer_index,
-                               guint32  timeout_ms)
-{
-    RenderRouteReleaseGateContext* context = user_data;
-    if (!context)
-        return TRUE;
-
-    if (buffer_index >= G_N_ELEMENTS(context->buffer_release_points)) {
-        g_warning("VividProducer: release gate route=%u received out-of-range buffer=%u",
-                  context->route_id,
-                  buffer_index);
-        return FALSE;
-    }
-
-    g_mutex_lock(&context->lock);
-    if (!context->active) {
-        g_mutex_unlock(&context->lock);
-        return TRUE;
-    }
-    Producer* producer = context->producer;
-    const guint64 point = context->buffer_release_points[buffer_index];
-    g_mutex_unlock(&context->lock);
-
-    const gboolean waited = producer_release_timeline_wait_point(producer,
-                                                                  buffer_index,
-                                                                  point,
-                                                                  timeout_ms);
-
-    return waited;
-}
-
 static void
 output_init_plane_fds(Output* output)
 {
@@ -2997,10 +2225,6 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
                                output->n_producer_blacklist);
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
-
-    render_route_release_reset_points(
-        output->route,
-        vivid_producer_renderer_generation(output_renderer(output)));
 
     output->memory_kind = OUTPUT_MEMORY_RENDERER_DMABUF;
     output->fourcc = set.fourcc;
@@ -4064,16 +3288,6 @@ output_has_buffer_index(const Output* output, guint32 buffer_index)
     return FALSE;
 }
 
-static OutputBuffer*
-output_find_buffer(Output* output, guint32 buffer_index)
-{
-    for (guint i = 0; output && i < output->n_buffers; i++) {
-        if (output->buffers[i].index == buffer_index)
-            return &output->buffers[i];
-    }
-    return NULL;
-}
-
 static const gchar*
 output_memory_kind_name(OutputMemoryKind kind)
 {
@@ -4106,195 +3320,27 @@ complete_unsent_worker_frame(Output* output,
 }
 
 static gboolean
-send_frame_ready_event(Client* client,
-                       Output* output,
-                       guint32 buffer_index,
-                       guint64 sequence,
-                       guint64 target_time_usec,
-                       gint    acquire_sync_fd,
-                       ReleaseGroup* release_group,
-                       guint64 renderer_instance_id,
-                       guint64 renderer_release_point)
+deliver_to_output(VividFrameDelivery* delivery, Output* output)
 {
-    OutputBuffer* buffer = output_find_buffer(output, buffer_index);
-    if (!buffer) {
+    Client* client = output->client;
+    return client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) &&
+        vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation);
+}
+
+static gboolean
+send_frame_ready_event(Output* output, VividProducerRendererFrame* frame)
+{
+    VividFrameDelivery* delivery =
+        vivid_frame_delivery_begin(output->client->producer->frame_queue,
+                                   output_renderer(output), frame, 1);
+    const gboolean valid = output_has_buffer_index(output, frame->buffer_index);
+    if (!valid)
         g_warning("VividProducer: refusing FRAME_READY for output=%u generation=%"
                   G_GUINT64_FORMAT " unknown buffer=%u",
-                  output->output_id,
-                  output->generation,
-                  buffer_index);
-        if (acquire_sync_fd >= 0)
-            close(acquire_sync_fd);
-        if (release_group)
-            release_group_complete(release_group, "unknown-buffer");
-        else
-            complete_unsent_worker_frame(output,
-                                         renderer_instance_id,
-                                         renderer_release_point,
-                                         "unknown-buffer");
-        return FALSE;
-    }
-
-    if (!client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY)) {
-        if (acquire_sync_fd >= 0)
-            close(acquire_sync_fd);
-        if (release_group)
-            release_group_complete(release_group, "socket-ordering-blocked");
-        else
-            complete_unsent_worker_frame(output,
-                                         renderer_instance_id,
-                                         renderer_release_point,
-                                         "socket-ordering-blocked");
-        return FALSE;
-    }
-
-    gint acquire_fd = acquire_sync_fd;
-    if (acquire_fd < 0) {
-        if (!producer_create_signaled_sync_file(client->producer, &acquire_fd)) {
-            if (release_group)
-                release_group_complete(release_group, "acquire-create-failed");
-            else
-                complete_unsent_worker_frame(output,
-                                             renderer_instance_id,
-                                             renderer_release_point,
-                                             "acquire-create-failed");
-            return FALSE;
-        }
-    }
-
-    guint32 release_handle = 0;
-    gint release_fd = -1;
-    if (!producer_create_release_syncobj(client->producer, &release_handle, &release_fd)) {
-        close(acquire_fd);
-        if (release_group)
-            release_group_complete(release_group, "release-create-failed");
-        else
-            complete_unsent_worker_frame(output,
-                                         renderer_instance_id,
-                                         renderer_release_point,
-                                         "release-create-failed");
-        return FALSE;
-    }
-    const guint64 release_point = release_group
-        ? release_group->aggregate_point
-        : producer_release_coordinator_allocate_point(client->producer);
-    if (release_point == 0) {
-        close(acquire_fd);
-        close(release_fd);
-        producer_release_destroy_syncobj(client->producer,
-                                         release_handle,
-                                         "release-binary");
-        if (release_group)
-            release_group_complete(release_group, "release-point-failed");
-        else
-            complete_unsent_worker_frame(output,
-                                         renderer_instance_id,
-                                         renderer_release_point,
-                                         "release-point-failed");
-        return FALSE;
-    }
-
-    guint8 body[VIVID_DISPLAY_FRAME_READY_BODY_BYTES];
-    vivid_display_frame_ready_body_write(body,
-                                          output->output_id,
-                                          output->generation,
-                                          buffer_index,
-                                          sequence,
-                                          target_time_usec,
-                                          0);
-
-    const gint fds[VIVID_DISPLAY_FRAME_READY_FD_COUNT] = { acquire_fd, release_fd };
-    const gint result = vivid_display_send_frame(client->fd,
-                                                  VIVID_DISPLAY_EVT_FRAME_READY,
-                                                  body,
-                                                  sizeof(body),
-                                                  fds,
-                                                  G_N_ELEMENTS(fds));
-    close(acquire_fd);
-    close(release_fd);
-
-    if (result < 0) {
-        g_warning("VividProducer: FRAME_READY send failed: %s", g_strerror(-result));
-        producer_release_destroy_syncobj(client->producer,
-                                         release_handle,
-                                         "release-binary-send-failed");
-        if (release_group)
-            release_group_complete(release_group, "send-failed");
-        else
-            complete_unsent_worker_frame(output,
-                                         renderer_instance_id,
-                                         renderer_release_point,
-                                         "send-failed");
-        return FALSE;
-    }
-
-    /*
-     * Keep the display wire protocol unchanged: FRAME_READY still carries
-     * [acquire sync_file, per-frame binary release syncobj]. The binary handle
-     * stays producer-side only long enough for the reaper to observe the
-     * consumer signal, then the reaper TRANSFERs binary@0 onto the
-     * producer-owned release timeline at release_point. Renderer modules wait
-     * that timeline point before reusing the DMA-BUF slot, matching
-     * waywallen's pool/reaper split without exposing timeline details on the
-     * Vivid display protocol.
-     */
-    buffer->release_point = release_point;
-    buffer->release_sequence = sequence;
-    buffer->release_created_usec = g_get_monotonic_time();
-    render_route_release_note_buffer_point(output->route,
-                                           buffer_index,
-                                           release_point);
-
-    ReleaseReaperRecord* record = g_new0(ReleaseReaperRecord, 1);
-    record->binary_handle = release_handle;
-    record->output_id = output->output_id;
-    record->generation = output->generation;
-    record->buffer_index = buffer_index;
-    record->sequence = sequence;
-    record->release_point = release_point;
-    record->created_usec = buffer->release_created_usec;
-    record->release_group = release_group_ref(release_group);
-    if (!release_group && renderer_release_point != 0) {
-        record->renderer = vivid_producer_renderer_ref(output_renderer(output));
-        record->renderer_instance_id = renderer_instance_id;
-        record->renderer_release_point = renderer_release_point;
-    }
-    if (!producer_release_coordinator_enqueue(client->producer, record)) {
-        producer_release_signal_syncobj(client->producer,
-                                        release_handle,
-                                        "enqueue-failed");
-        if (release_group) {
-            release_group_complete(release_group, "enqueue-failed");
-        } else {
-            producer_release_transfer_to_timeline(client->producer,
-                                                  release_handle,
-                                                  release_point,
-                                                  "enqueue-failed");
-            if (record->renderer && record->renderer_release_point != 0) {
-                g_autoptr(GError) release_error = NULL;
-                if (!vivid_producer_renderer_complete_frame_release(
-                        record->renderer,
-                        record->renderer_instance_id,
-                        record->renderer_release_point,
-                        &release_error)) {
-                    g_warning("VividProducer: immediate worker release signal failed "
-                              "instance=%" G_GUINT64_FORMAT " point=%"
-                              G_GUINT64_FORMAT ": %s",
-                              record->renderer_instance_id,
-                              record->renderer_release_point,
-                              release_error ? release_error->message
-                                            : "unknown release error");
-                }
-            }
-        }
-        producer_release_destroy_syncobj(client->producer,
-                                         release_handle,
-                                         "release-binary-enqueue-failed");
-        release_group_unref(record->release_group);
-        vivid_producer_renderer_free(record->renderer);
-        g_free(record);
-    }
-    return result == 0;
+                  output->output_id, output->generation, frame->buffer_index);
+    const gboolean sent = valid && deliver_to_output(delivery, output);
+    vivid_frame_delivery_finish(delivery);
+    return sent;
 }
 
 static void
@@ -4617,17 +3663,7 @@ client_rebind_output(Client* client, Output* output)
         return OUTPUT_REBIND_RESULT_READY;
     }
 
-    const gint first_frame_acquire_fd = first_frame.acquire_sync_fd;
-    first_frame.acquire_sync_fd = -1;
-    if (!send_frame_ready_event(client,
-                                &candidate,
-                                first_frame.buffer_index,
-                                first_frame.sequence,
-                                first_frame.target_time_usec,
-                                first_frame_acquire_fd,
-                                NULL,
-                                first_frame.renderer_instance_id,
-                                first_frame.release_point)) {
+    if (!send_frame_ready_event(&candidate, &first_frame)) {
         output->needs_renderer_rebind = TRUE;
         send_unbind(client, &candidate, candidate.generation);
         output_release_buffers(&candidate);
@@ -4821,10 +3857,6 @@ producer_disconnect_display_clients(Producer* producer, Client* exempt)
 static gboolean
 send_frame_ready(Client* client, Output* output)
 {
-    guint32 buffer_index = 0;
-    guint64 sequence = 0;
-    guint64 target_time_usec = (guint64)g_get_monotonic_time();
-
     const guint64 renderer_generation =
         vivid_producer_renderer_generation(output_renderer(output));
     if (output_needs_renderer_rebind(output, renderer_generation)) {
@@ -4881,61 +3913,40 @@ send_frame_ready(Client* client, Output* output)
             }
             return TRUE;
         }
-        buffer_index = frame.buffer_index;
-        sequence = frame.sequence;
-        target_time_usec = frame.target_time_usec;
-        output->sequence = sequence;
+        output->sequence = frame.sequence;
         if (output->needs_renderer_first_frame) {
             g_message("VividProducer: initial renderer-owned DMA-BUF first frame "
                       "ready output=%u generation=%" G_GUINT64_FORMAT
                       " buffer=%u sequence=%" G_GUINT64_FORMAT,
                       output->output_id,
                       output->generation,
-                      buffer_index,
-                      sequence);
+                      frame.buffer_index,
+                      frame.sequence);
             output->needs_renderer_first_frame = FALSE;
             output->renderer_first_frame_miss_count = 0;
         }
-        const gboolean sent = send_frame_ready_event(client,
-                                                     output,
-                                                     buffer_index,
-                                                     sequence,
-                                                     target_time_usec,
-                                                     frame.acquire_sync_fd,
-                                                     NULL,
-                                                     frame.renderer_instance_id,
-                                                     frame.release_point);
-        return sent;
-    } else {
-        if (!output->bo)
-            return FALSE;
-
-        if (client_try_upgrade_output_to_renderer_dmabuf(client, output))
-            return TRUE;
-
-        output->sequence++;
-        GError* error = NULL;
-        if (!fill_output_buffer(client->producer, output, &error)) {
-            g_warning("VividProducer: failed to refresh output=%u: %s",
-                      output->output_id,
-                      error ? error->message : "unknown frame refresh error");
-            g_clear_error(&error);
-            return FALSE;
-        }
-        buffer_index = 0;
-        sequence = output->sequence;
+        return send_frame_ready_event(output, &frame);
     }
 
-    const gboolean sent = send_frame_ready_event(client,
-                                                 output,
-                                                 buffer_index,
-                                                 sequence,
-                                                 target_time_usec,
-                                                 -1,
-                                                 NULL,
-                                                 0,
-                                                 0);
-    return sent;
+    if (!output->bo)
+        return FALSE;
+    if (client_try_upgrade_output_to_renderer_dmabuf(client, output))
+        return TRUE;
+
+    output->sequence++;
+    g_autoptr(GError) error = NULL;
+    if (!fill_output_buffer(client->producer, output, &error)) {
+        g_warning("VividProducer: failed to refresh output=%u: %s",
+                  output->output_id, error ? error->message : "unknown frame refresh error");
+        return FALSE;
+    }
+
+    VividProducerRendererFrame frame = {
+        .sequence = output->sequence,
+        .target_time_usec = (guint64)g_get_monotonic_time(),
+        .acquire_sync_fd = -1,
+    };
+    return send_frame_ready_event(output, &frame);
 }
 
 static gboolean
@@ -5018,65 +4029,18 @@ route_send_frame(RenderRoute* route)
         }
     }
 
-    const guint64 aggregate_point =
-        producer_release_coordinator_allocate_point(producer);
-    if (aggregate_point == 0) {
-        if (frame.acquire_sync_fd >= 0)
-            close(frame.acquire_sync_fd);
-        Output* first_output = g_ptr_array_index(outputs, 0);
-        complete_unsent_worker_frame(first_output,
-                                     frame.renderer_instance_id,
-                                     frame.release_point,
-                                     "aggregate-point-allocation-failed");
-        return FALSE;
-    }
-
-    ReleaseGroup* group = release_group_new(producer,
-                                            route,
-                                            frame.buffer_index,
-                                            frame.sequence,
-                                            outputs->len,
-                                            aggregate_point,
-                                            frame.renderer_instance_id,
-                                            frame.release_point);
-    render_route_release_note_buffer_point(route,
-                                           frame.buffer_index,
-                                           aggregate_point);
-
+    VividFrameDelivery* delivery = vivid_frame_delivery_begin(
+        producer->frame_queue, route->renderer, &frame, outputs->len);
     gboolean ok = TRUE;
     for (guint i = 0; i < outputs->len; i++) {
         Output* output = g_ptr_array_index(outputs, i);
-        gint acquire_fd = -1;
-        if (frame.acquire_sync_fd >= 0) {
-            acquire_fd = dup(frame.acquire_sync_fd);
-            if (acquire_fd < 0) {
-                release_group_complete(group, "acquire-dup-failed");
-                ok = FALSE;
-                continue;
-            }
-        }
-
         output->sequence = frame.sequence;
-        if (output->needs_renderer_first_frame) {
-            output->needs_renderer_first_frame = FALSE;
-            output->renderer_first_frame_miss_count = 0;
-        }
-        if (!send_frame_ready_event(output->client,
-                                    output,
-                                    frame.buffer_index,
-                                    frame.sequence,
-                                    frame.target_time_usec,
-                                    acquire_fd,
-                                    group,
-                                    0,
-                                    0)) {
+        output->needs_renderer_first_frame = FALSE;
+        output->renderer_first_frame_miss_count = 0;
+        if (!deliver_to_output(delivery, output))
             ok = FALSE;
-        }
     }
-
-    if (frame.acquire_sync_fd >= 0)
-        close(frame.acquire_sync_fd);
-    release_group_unref(group);
+    vivid_frame_delivery_finish(delivery);
     return ok;
 }
 
@@ -7451,10 +6415,7 @@ main(int argc, char** argv)
     };
 
     producer.clients = g_ptr_array_new();
-    producer.release_gate_contexts =
-        g_ptr_array_new_with_free_func(render_route_release_gate_context_free);
     producer.routes = g_ptr_array_new_with_free_func((GDestroyNotify)render_route_free);
-    g_mutex_init(&producer.release_lock);
 
     vivid_producer_config_init(&producer.config, config_path);
     vivid_producer_config_load(&producer.config);
@@ -7482,9 +6443,9 @@ main(int argc, char** argv)
 
     producer.loop = g_main_loop_new(NULL, FALSE);
 
-    const gboolean started = producer_open_dmabuf_allocator(&producer) &&
-        producer_release_coordinator_start(&producer) &&
-        producer_start(&producer);
+    if (producer_open_dmabuf_allocator(&producer))
+        producer.frame_queue = vivid_frame_queue_new(producer.render_fd);
+    const gboolean started = producer.frame_queue && producer_start(&producer);
     if (started) {
         g_unix_signal_add(SIGINT, quit_on_signal, &producer);
         g_unix_signal_add(SIGTERM, quit_on_signal, &producer);
@@ -7492,15 +6453,13 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
+    vivid_frame_queue_free(producer.frame_queue);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);
-    producer_release_coordinator_stop(&producer);
     producer_close_dmabuf_allocator(&producer);
     vivid_producer_renderer_free(producer.renderer);
     vivid_renderer_registry_free(producer.renderer_registry);
-    g_clear_pointer(&producer.release_gate_contexts, g_ptr_array_unref);
     g_main_loop_unref(producer.loop);
     g_clear_pointer(&producer.clients, g_ptr_array_unref);
-    g_mutex_clear(&producer.release_lock);
     vivid_producer_config_clear(&producer.config);
     return started ? 0 : 1;
 }

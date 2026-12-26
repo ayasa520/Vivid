@@ -1485,14 +1485,6 @@ vivid_producer_renderer_request_dmabuf_frame(VividProducerRenderer* renderer,
     return renderer && renderer->process && !renderer->waiting_for_unbind;
 }
 
-void
-vivid_producer_renderer_set_release_gate(VividProducerRenderer* renderer,
-                                         const VividRendererReleaseGate* gate)
-{
-    (void)renderer;
-    (void)gate;
-}
-
 gboolean
 vivid_producer_renderer_get_clear_rgba(VividProducerRenderer* renderer,
                                        gfloat rgba[4])

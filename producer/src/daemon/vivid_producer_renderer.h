@@ -11,7 +11,6 @@
 #include "vivid_producer_config.h"
 #include "vivid_renderer_registry.h"
 #include "../graphics/vivid_gpu_devices.h"
-#include "../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
@@ -233,8 +232,6 @@ void vivid_producer_renderer_clear_startup_error(
 gboolean vivid_producer_renderer_request_dmabuf_frame(VividProducerRenderer* renderer,
                                                        const gchar*            reason);
 void vivid_producer_renderer_buffer_set_clear(VividProducerRendererBufferSet* set);
-void vivid_producer_renderer_set_release_gate(VividProducerRenderer*         renderer,
-                                               const VividRendererReleaseGate* gate);
 
 gboolean vivid_producer_renderer_get_clear_rgba(VividProducerRenderer* renderer,
                                                  gfloat                 rgba[4]);
