@@ -13,7 +13,7 @@ set(CMAKE_AUTOMOC ON)
 include(GNUInstallDirs)
 
 find_package(PkgConfig REQUIRED)
-find_package(Qt6 6.2 REQUIRED COMPONENTS Core DBus Gui Qml Quick)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Core DBus Gui OpenGL Qml Quick)
 find_package(KF6Screen REQUIRED)
 find_package(Vulkan REQUIRED)
 qt_policy(SET QTP0001 NEW)
@@ -134,6 +134,7 @@ target_link_libraries(vivid-display-qml PRIVATE
     Qt6::Core
     Qt6::DBus
     Qt6::Gui
+    Qt6::OpenGL
     Qt6::Qml
     Qt6::Quick
     KF6::Screen

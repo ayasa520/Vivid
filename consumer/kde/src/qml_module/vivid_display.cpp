@@ -23,6 +23,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
 #include <QQuickGraphicsConfiguration>
+#include <QQuickOpenGLUtils>
 #include <QQuickWindow>
 #include <QRunnable>
 #include <QScreen>
@@ -3486,6 +3487,7 @@ void VividDisplay::queueGenerationResources(Generation& generation, const QStrin
     pending.retired = true;
     pending.resourcesQueued = true;
     pending.buffers = std::move(generation.buffers);
+    pending.externalBlitter = std::move(generation.externalBlitter);
 
     generation.retired = true;
     generation.resourcesQueued = true;
@@ -4078,15 +4080,8 @@ bool VividDisplay::importEglImage(Generation& generation,
               << offsetAttr << static_cast<EGLint>(plane.offset)
               << pitchAttr << static_cast<EGLint>(plane.stride);
 
-        /*
-         * Import LINEAR/INVALID buffers through the implicit-modifier EGL path
-         * even when EGL_EXT_image_dma_buf_import_modifiers is available. Some
-         * NVIDIA EGL stacks expose LINEAR as modifier-aware but only allow the
-         * tagged import to bind as GL_TEXTURE_EXTERNAL_OES; Qt Quick needs a
-         * normal GL_TEXTURE_2D. Non-linear modifiers still require explicit
-         * plane modifier attributes because their auxiliary plane layout is not
-         * recoverable from fd/stride/offset alone.
-         */
+        // LINEAR has an implicit import path. Other layouts require explicit
+        // modifiers to describe the auxiliary planes.
         if (includeModifier) {
             const EGLint modLo = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
                 : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT
@@ -4121,14 +4116,10 @@ bool VividDisplay::importEglImage(Generation& generation,
     return true;
 }
 
-bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
+bool VividDisplay::ensureGenerationEglTextures(Generation& generation)
 {
-    if (buffer.glTexture != 0)
+    if (generation.eglTexturesReady)
         return true;
-    if (buffer.importAttempted)
-        return false;
-
-    buffer.importAttempted = true;
 
     auto* context = QOpenGLContext::currentContext();
     if (!context) {
@@ -4137,7 +4128,6 @@ bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
     }
 
     auto* gl = context->extraFunctions();
-    const auto destroyImage = resolveEglProc<EglDestroyImageKhr>("eglDestroyImageKHR");
     /* Resolve the image target through the host GL context first. NVIDIA
      * exposes distinct dispatch stubs for desktop GL and GLES. */
     auto imageTarget = reinterpret_cast<GlEglImageTargetTexture2DOes>(
@@ -4145,57 +4135,56 @@ bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
     if (!imageTarget)
         imageTarget = resolveEglProc<GlEglImageTargetTexture2DOes>(
             "glEGLImageTargetTexture2DOES");
-    if (!gl || !destroyImage || !imageTarget) {
+    if (!gl || !imageTarget) {
         setLastError(QStringLiteral("EGL DMA-BUF texture functions are unavailable"));
         return false;
     }
 
-    const EGLDisplay eglDisplay = buffer.eglDisplay != EGL_NO_DISPLAY
-        ? buffer.eglDisplay
-        : eglGetCurrentDisplay();
-    if (buffer.eglImage == EGL_NO_IMAGE_KHR &&
-        !importEglImage(generation, buffer, eglDisplay)) {
-        return false;
-    }
+    // The I/O thread imported every EGLImage at BIND_BUFFERS. Create the
+    // GL siblings together when the render thread first uses this pool.
+    const auto bindImage = [&](Buffer& buffer, GLenum target) {
+        GLuint texture = 0;
+        while (gl->glGetError() != GL_NO_ERROR) {
+        }
+        gl->glGenTextures(1, &texture);
+        gl->glBindTexture(target, texture);
+        gl->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl->glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl->glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        imageTarget(target, buffer.eglImage);
+        const GLenum error = gl->glGetError();
+        gl->glBindTexture(target, 0);
+        if (error == GL_NO_ERROR)
+            buffer.glTexture = texture;
+        else
+            gl->glDeleteTextures(1, &texture);
+        return error;
+    };
 
-    GLuint texture = 0;
-    gl->glGenTextures(1, &texture);
-    gl->glBindTexture(GL_TEXTURE_2D, texture);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    while (gl->glGetError() != GL_NO_ERROR) {
-    }
-    imageTarget(GL_TEXTURE_2D, buffer.eglImage);
-    const GLenum importError = gl->glGetError();
-    gl->glBindTexture(GL_TEXTURE_2D, 0);
-    if (importError != GL_NO_ERROR) {
-        gl->glDeleteTextures(1, &texture);
-        destroyImage(eglDisplay, buffer.eglImage);
-        buffer.eglImage = EGL_NO_IMAGE_KHR;
-        buffer.eglDisplay = EGL_NO_DISPLAY;
-        setLastError(QStringLiteral("glEGLImageTargetTexture2DOES(GL_TEXTURE_2D) failed with GL error 0x%1")
-                         .arg(static_cast<uint>(importError), 0, 16));
-        return false;
-    }
-
-    buffer.glTexture = texture;
-
-    return true;
-}
-
-bool VividDisplay::ensureGenerationEglTextures(Generation& generation)
-{
-    /*
-     * Waywallen creates the complete set of GL texture siblings on the first
-     * render-thread frame after BIND. That makes every later FRAME_READY a
-     * fence wait plus one blit, with no slot-dependent import spike.
-     */
+    // A foreign LINEAR buffer may be sampleable only as an external texture,
+    // even if the driver advertises ordinary 2D support for local allocations.
+    // All slots have the same layout. Pick the target once for this pool.
     for (Buffer& buffer : generation.buffers) {
-        if (!ensureBufferImported(generation, buffer))
+        if (buffer.glTexture)
+            continue;
+        const GLenum target = generation.externalBlitter ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+        GLenum error = bindImage(buffer, target);
+        if (error == GL_INVALID_OPERATION && &buffer == &generation.buffers.first()) {
+            auto blitter = QSharedPointer<QOpenGLTextureBlitter>::create();
+            if (blitter->supportsExternalOESTarget() && blitter->create()) {
+                error = bindImage(buffer, GL_TEXTURE_EXTERNAL_OES);
+                if (error == GL_NO_ERROR)
+                    generation.externalBlitter = std::move(blitter);
+            }
+        }
+        if (error != GL_NO_ERROR) {
+            setLastError(QStringLiteral("glEGLImageTargetTexture2DOES failed with GL error 0x%1")
+                             .arg(static_cast<uint>(error), 0, 16));
             return false;
+        }
     }
+    generation.eglTexturesReady = true;
     return true;
 }
 
@@ -4297,32 +4286,49 @@ bool VividDisplay::blitEglShadow(Generation& generation, Buffer& buffer)
         return false;
     }
 
-    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_eglShadowReadFramebuffer);
-    gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
-                               GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D,
-                               buffer.glTexture,
-                               0);
     gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_eglShadowFramebuffer);
-    gl->glBlitFramebuffer(0,
-                           0,
-                           generation.width,
-                           generation.height,
-                           0,
-                           0,
-                           generation.width,
-                           generation.height,
-                           GL_COLOR_BUFFER_BIT,
-                           GL_NEAREST);
-
-    /* Match Waywallen's pool-safe teardown order: the read FBO never retains a
-     * producer texture after the copy, so a later pool drain can delete every
-     * GL sibling before destroying its EGLImage. */
-    gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
-                               GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D,
+    if (generation.externalBlitter) {
+        // External textures cannot be framebuffer attachments. Sample into
+        // the same shadow used by the fast framebuffer copy and release the
+        // source through the same draw fence.
+        GLint viewport[4];
+        gl->glGetIntegerv(GL_VIEWPORT, viewport);
+        gl->glViewport(0, 0, generation.width, generation.height);
+        gl->glDisable(GL_BLEND);
+        gl->glActiveTexture(GL_TEXTURE0);
+        auto& blitter = *generation.externalBlitter;
+        blitter.bind(GL_TEXTURE_EXTERNAL_OES);
+        blitter.blit(buffer.glTexture, QMatrix4x4(), QOpenGLTextureBlitter::OriginBottomLeft);
+        blitter.release();
+        QQuickOpenGLUtils::resetOpenGLState();
+        gl->glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    } else {
+        gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_eglShadowReadFramebuffer);
+        gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
+                                   GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D,
+                                   buffer.glTexture,
+                                   0);
+        gl->glBlitFramebuffer(0,
                                0,
-                               0);
+                               generation.width,
+                               generation.height,
+                               0,
+                               0,
+                               generation.width,
+                               generation.height,
+                               GL_COLOR_BUFFER_BIT,
+                               GL_NEAREST);
+
+        /* Match Waywallen's pool-safe teardown order: the read FBO never retains a
+         * producer texture after the copy, so a later pool drain can delete every
+         * GL sibling before destroying its EGLImage. */
+        gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
+                                   GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D,
+                                   0,
+                                   0);
+    }
     restoreQtState();
 
     m_eglShadowHasContent = true;

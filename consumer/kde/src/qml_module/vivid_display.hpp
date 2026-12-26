@@ -13,12 +13,14 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMutex>
+#include <QOpenGLTextureBlitter>
 #include <QPoint>
 #include <QPointer>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRectF>
 #include <QSize>
+#include <QSharedPointer>
 #include <QSocketNotifier>
 #include <QString>
 #include <QStringList>
@@ -250,6 +252,8 @@ private:
         bool hasConfig { false };
         quint64 configGeneration { 0 };
         QVector<Buffer> buffers;
+        bool eglTexturesReady { false };
+        QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
     };
 
     struct FinalGpuCleanup {
@@ -371,7 +375,6 @@ private:
     bool ensureEglShadowResources(int width, int height);
     bool isCurrentGenerationIndex(qsizetype index) const;
     bool importEglImage(Generation& generation, Buffer& buffer, EGLDisplay eglDisplay);
-    bool ensureBufferImported(Generation& generation, Buffer& buffer);
     bool ensureGenerationEglTextures(Generation& generation);
     bool ensureVulkanBufferImported(Generation& generation, Buffer& buffer);
     bool blitEglShadow(Generation& generation, Buffer& buffer);
