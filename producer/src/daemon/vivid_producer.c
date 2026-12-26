@@ -42,8 +42,6 @@
 #include <unistd.h>
 
 #define DEFAULT_FPS 30u
-#define DRM_RENDER_NODE_FIRST 128
-#define DRM_RENDER_NODE_LAST 191
 #define OUTPUT_MAX_DIMENSION 8192u
 #define RENDERER_DMABUF_RETRY_INTERVAL_USEC G_USEC_PER_SEC
 #define CLIENT_SOCKET_SOURCE_PRIORITY G_PRIORITY_HIGH
@@ -1531,76 +1529,67 @@ send_output_accepted(Client* client, const Output* output)
 }
 
 static gboolean
-producer_try_open_render_node(Producer* producer,
-                              const gchar* path,
-                              gboolean     warn_on_failure)
+producer_try_frame_queue(Producer* producer, const gchar* path)
 {
     const gint fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        if (warn_on_failure) {
-            g_warning("VividProducer: failed to open DRM render node %s: %s",
-                      path,
-                      g_strerror(errno));
-        } else if (errno != ENOENT) {
-            g_debug("VividProducer: skipped DRM render node %s: %s",
-                    path,
-                    g_strerror(errno));
-        }
+        g_debug("VividProducer: cannot open DRM render node %s: %s",
+                path, g_strerror(errno));
         return FALSE;
     }
 
-    struct gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        if (warn_on_failure) {
-            g_warning("VividProducer: gbm_create_device failed for %s", path);
-        } else {
-            g_debug("VividProducer: gbm_create_device failed for %s", path);
-        }
+    producer->frame_queue = vivid_frame_queue_new(fd);
+    if (!producer->frame_queue) {
         close(fd);
         return FALSE;
     }
 
     producer->render_fd = fd;
-    producer->gbm_device = device;
     producer->render_node_path = g_strdup(path);
-
-    const guint32 preferred_flags = GBM_BO_USE_WRITE | GBM_BO_USE_LINEAR;
-    g_message("VividProducer: using DRM render node %s with GBM backend %s; "
-              "XRGB8888 CPU-write linear flags supported=%s",
-              path,
-              gbm_device_get_backend_name(device),
-              gbm_device_is_format_supported(device,
-                                             DRM_FORMAT_XRGB8888,
-                                             preferred_flags)
-                  ? "true"
-                  : "false");
+    g_message("VividProducer: using DRM render node %s for frame synchronization", path);
     return TRUE;
 }
 
 static gboolean
-producer_open_dmabuf_allocator(Producer* producer)
+producer_open_frame_queue(Producer* producer)
 {
-    const gchar* env_render_node = g_getenv("VIVID_DRM_RENDER_NODE");
-    if (env_render_node && *env_render_node)
-        return producer_try_open_render_node(producer, env_render_node, TRUE);
+    const gchar* override = g_getenv("VIVID_DRM_RENDER_NODE");
+    if (override && *override) {
+        if (producer_try_frame_queue(producer, override))
+            return TRUE;
+        g_warning("VividProducer: cannot use requested DRM render node %s", override);
+        return FALSE;
+    }
 
-    for (gint node = DRM_RENDER_NODE_FIRST; node <= DRM_RENDER_NODE_LAST; node++) {
-        g_autofree gchar* path = g_strdup_printf("/dev/dri/renderD%d", node);
-        if (producer_try_open_render_node(producer, path, FALSE))
+    /* A worker owns the image allocations. Prefer its GPU for the release
+     * fences, but the queue only needs DRM sync objects. It can also operate
+     * when Vulkan discovery failed and the controller needs diagnostics. */
+    VividGpuDevice gpu;
+    const gchar* preferred = vivid_producer_renderer_resolved_gpu(producer->renderer, &gpu)
+        ? gpu.render_node : NULL;
+    if (preferred && *preferred && producer_try_frame_queue(producer, preferred))
+        return TRUE;
+
+    g_autoptr(GDir) directory = g_dir_open("/dev/dri", 0, NULL);
+    const gchar* entry;
+    while (directory && (entry = g_dir_read_name(directory))) {
+        if (!g_str_has_prefix(entry, "renderD"))
+            continue;
+        g_autofree gchar* path = g_build_filename("/dev/dri", entry, NULL);
+        if (g_strcmp0(path, preferred) != 0 && producer_try_frame_queue(producer, path))
             return TRUE;
     }
 
-    g_warning("VividProducer: no usable DRM render node found under /dev/dri/renderD%d..renderD%d; "
-              "DMA-BUF production cannot start. Set VIVID_DRM_RENDER_NODE to a usable render node "
-              "if the device is exposed somewhere else.",
-              DRM_RENDER_NODE_FIRST,
-              DRM_RENDER_NODE_LAST);
+    g_warning("VividProducer: no DRM render node supporting sync objects under /dev/dri. "
+              "Set VIVID_DRM_RENDER_NODE if the device is exposed elsewhere.");
     return FALSE;
 }
 
 static void
-producer_close_dmabuf_allocator(Producer* producer)
+producer_close_frame_queue(Producer* producer)
 {
+    vivid_frame_queue_free(producer->frame_queue);
+
     if (producer->gbm_device) {
         gbm_device_destroy(producer->gbm_device);
         producer->gbm_device = NULL;
@@ -2022,13 +2011,6 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
         return FALSE;
     }
 
-    if (!producer->gbm_device) {
-        g_warning("VividProducer: cannot create output without a GBM DMA-BUF allocator");
-        vivid_set_buffer_error(error,
-                               "cannot create GBM fallback output because no GBM DMA-BUF allocator is available");
-        return FALSE;
-    }
-
     if (!output_negotiate_linear_dmabuf(output,
                                         producer,
                                         TRUE,
@@ -2037,6 +2019,15 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
                                         NULL,
                                         error)) {
         return FALSE;
+    }
+
+    if (!producer->gbm_device) {
+        producer->gbm_device = gbm_create_device(producer->render_fd);
+        if (!producer->gbm_device) {
+            vivid_set_buffer_error(error, "cannot create GBM diagnostic allocator on %s",
+                                   producer->render_node_path);
+            return FALSE;
+        }
     }
 
     output->bo = create_output_bo(producer, output->width, output->height, error);
@@ -5720,9 +5711,7 @@ main(int argc, char** argv)
 
     producer.loop = g_main_loop_new(NULL, FALSE);
 
-    if (producer_open_dmabuf_allocator(&producer))
-        producer.frame_queue = vivid_frame_queue_new(producer.render_fd);
-    const gboolean started = producer.frame_queue && producer_start(&producer);
+    const gboolean started = producer_open_frame_queue(&producer) && producer_start(&producer);
     if (started) {
         g_unix_signal_add(SIGINT, quit_on_signal, &producer);
         g_unix_signal_add(SIGTERM, quit_on_signal, &producer);
@@ -5730,9 +5719,8 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
-    vivid_frame_queue_free(producer.frame_queue);
+    producer_close_frame_queue(&producer);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);
-    producer_close_dmabuf_allocator(&producer);
     vivid_producer_renderer_free(producer.renderer);
     vivid_renderer_registry_free(producer.renderer_registry);
     g_main_loop_unref(producer.loop);
