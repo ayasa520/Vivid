@@ -3592,25 +3592,26 @@ function enhanceSelect(nativeSelect) {
     renderOptions();
     activeIndex = nativeSelect.selectedIndex;
     updateActive();
-    document.addEventListener('mousedown', onOutside, true);
-    document.addEventListener('keydown', onKey);
   }
 
   function close() {
     if (!isOpen) return;
     isOpen = false;
     wrapper.classList.remove('is-open');
-    document.removeEventListener('mousedown', onOutside, true);
-    document.removeEventListener('keydown', onKey);
   }
 
-  function onOutside(evt) { if (!wrapper.contains(evt.target)) close(); }
-
   function onKey(evt) {
-    if (evt.key === 'Escape') { close(); trigger.focus(); return; }
+    if (!isOpen) {
+      if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(evt.key)) {
+        evt.preventDefault();
+        open();
+      }
+      return;
+    }
+    if (evt.key === 'Escape') { close(); return; }
     if (evt.key === 'Enter' || evt.key === ' ') {
       evt.preventDefault();
-      if (isOpen && activeIndex >= 0 && activeIndex < dropdown.children.length) {
+      if (activeIndex >= 0 && activeIndex < dropdown.children.length) {
         nativeSelect.value = nativeSelect.options[activeIndex].value;
         nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
         syncText();
@@ -3634,15 +3635,11 @@ function enhanceSelect(nativeSelect) {
 
   trigger.addEventListener('mousedown', evt => {
     evt.preventDefault();
+    trigger.focus({preventScroll: true});
     isOpen ? close() : open();
   });
-
-  trigger.addEventListener('keydown', evt => {
-    if (evt.key === 'Enter' || evt.key === ' ' || evt.key === 'ArrowDown') {
-      evt.preventDefault();
-      open();
-    }
-  });
+  trigger.addEventListener('keydown', onKey);
+  trigger.addEventListener('blur', close);
 
   new MutationObserver(() => {
     syncText();
