@@ -1,4 +1,5 @@
 #include "vivid_producer_config.h"
+#include "vivid_json.h"
 #include "vivid_producer_config_schema.h"
 
 #include "../protocol/vivid_display_protocol.h"
@@ -18,24 +19,6 @@ default_config_path(void)
                             "vivid-producer",
                             "config-v1.json",
                             NULL);
-}
-
-static const gchar*
-json_get_string(JsonObject* object, const gchar* member, const gchar* fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    if (json_object_get_null_member(object, member))
-        return fallback;
-    return json_object_get_string_member(object, member);
-}
-
-static gboolean
-json_get_boolean(JsonObject* object, const gchar* member, gboolean fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    return json_object_get_boolean_member(object, member);
 }
 
 static gint
@@ -368,7 +351,7 @@ display_prefs_project_is_empty(const VividDisplayPrefs* prefs)
     if (!prefs || !prefs->project)
         return TRUE;
 
-    const gchar* project_path = json_get_string(prefs->project, "project-path", "");
+    const gchar* project_path = vivid_json_get_string(prefs->project, "project-path", "");
     if (project_path && *project_path)
         return FALSE;
 
@@ -449,7 +432,7 @@ display_prefs_from_json_object(JsonObject* entry)
         prefs->rotation =
             json_get_int_clamped(entry, "rotation", VIVID_DISPLAY_PREFS_UNSET, 0, 3);
     if (json_object_has_member(entry, "alias"))
-        replace_string(&prefs->alias, json_get_string(entry, "alias", ""));
+        replace_string(&prefs->alias, vivid_json_get_string(entry, "alias", ""));
 
     if (json_object_has_member(entry, "saved-projects"))
         replace_saved_projects(prefs,
@@ -642,9 +625,9 @@ display_prefs_render_contract_changed(const VividDisplayPrefs* previous,
     const JsonObject* current_project = current ? current->project : NULL;
 
     const gchar* previous_project_path =
-        json_get_string((JsonObject*)previous_project, "project-path", "");
+        vivid_json_get_string(previous_project, "project-path", "");
     const gchar* current_project_path =
-        json_get_string((JsonObject*)current_project, "project-path", "");
+        vivid_json_get_string(current_project, "project-path", "");
     if (g_strcmp0(previous_project_path, current_project_path) != 0)
         return TRUE;
 
@@ -972,9 +955,9 @@ load_application_rules_member(JsonObject* object,
         if (!rule_object)
             continue;
 
-        const gchar* name = json_get_string(rule_object, "name", "");
+        const gchar* name = vivid_json_get_string(rule_object, "name", "");
         if (!name || !*name)
-            name = json_get_string(rule_object, "application", "");
+            name = vivid_json_get_string(rule_object, "application", "");
         if (!name || !*name)
             continue;
 
@@ -1057,9 +1040,9 @@ vivid_producer_config_load(VividProducerConfig* config)
         ? json_object_get_object_member(root, "global")
         : root;
 
-    config->mute = json_get_boolean(global, "mute", config->mute);
+    config->mute = vivid_json_get_boolean(global, "mute", config->mute);
     config->volume = json_get_int_clamped(global, "volume", config->volume, 0, 100);
-    config->change_wallpaper = json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
+    config->change_wallpaper = vivid_json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
     load_string_member(global, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
     config->change_wallpaper_interval =
         json_get_int_clamped(global, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
@@ -1085,14 +1068,14 @@ vivid_producer_config_load(VividProducerConfig* config)
                                  "playback-on-battery",
                                  config->playback_on_battery,
                                  VIVID_PLAYBACK_ACTION_STOP);
-    if (json_get_boolean(global, "pause-on-focus", FALSE))
+    if (vivid_json_get_boolean(global, "pause-on-focus", FALSE))
         config->playback_on_focus = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
     if (json_get_int_clamped(global, "pause-on-maximize-or-fullscreen", 0, 0, 2) > 0)
         config->playback_on_maximize_or_fullscreen =
             VIVID_PLAYBACK_ACTION_PAUSE_PER_MONITOR;
     if (json_get_int_clamped(global, "pause-on-battery", 0, 0, 2) > 0)
         config->playback_on_battery = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
-    if (json_get_boolean(global, "pause-on-mpris-playing", FALSE))
+    if (vivid_json_get_boolean(global, "pause-on-mpris-playing", FALSE))
         config->playback_on_audio = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
     load_application_rules_member(global, "application-rules", config->application_rules);
     if (config->application_rules->len == 0 && json_object_has_member(global, "stop-on-applications")) {
@@ -1107,11 +1090,11 @@ vivid_producer_config_load(VividProducerConfig* config)
                                 VIVID_PLAYBACK_ACTION_STOP));
         }
     }
-    config->debug_mode = json_get_boolean(global, "debug-mode", config->debug_mode);
+    config->debug_mode = vivid_json_get_boolean(global, "debug-mode", config->debug_mode);
     load_string_member(global, "render-device", &config->render_device);
     config->content_fit = json_get_int_clamped(global, "content-fit", config->content_fit, 1, 3);
     config->scene_fps = json_get_int_clamped(global, "scene-fps", config->scene_fps, 5, 240);
-    config->gfx_reflections = json_get_boolean(global, "gfx-reflections", config->gfx_reflections);
+    config->gfx_reflections = vivid_json_get_boolean(global, "gfx-reflections", config->gfx_reflections);
     config->gfx_volumetrics =
         json_get_int_clamped(global, "gfx-volumetrics", config->gfx_volumetrics, 0, 4);
     config->gfx_shadows =
@@ -1123,14 +1106,14 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->gfx_texture_resolution =
         json_get_int_clamped(global, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->startup_delay = json_get_int_clamped(global, "startup-delay", config->startup_delay, 0, 10000);
-    config->show_panel_menu = json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
+    config->show_panel_menu = vivid_json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
     load_string_member(global, "project-browser-filter-state", &config->project_browser_filter_state);
     load_string_member(global, "project-browser-sort-key", &config->project_browser_sort_key);
     if (json_object_has_member(global, "multi-display-mode")) {
         replace_string(&config->multi_display_mode,
-                       normalize_multi_display_mode(json_get_string(global,
-                                                                    "multi-display-mode",
-                                                                    "clone")));
+                       normalize_multi_display_mode(vivid_json_get_string(global,
+                                                                          "multi-display-mode",
+                                                                          "clone")));
     }
     load_string_member(global, "primary-display-key", &config->primary_display_key);
     load_string_member(global,
@@ -1291,14 +1274,14 @@ vivid_producer_config_save(const VividProducerConfig* config)
 static void
 apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
 {
-    if (json_get_boolean(payload, "reset-defaults", FALSE)) {
+    if (vivid_json_get_boolean(payload, "reset-defaults", FALSE)) {
         vivid_producer_config_reset_defaults(config);
         return;
     }
 
-    config->mute = json_get_boolean(payload, "mute", config->mute);
+    config->mute = vivid_json_get_boolean(payload, "mute", config->mute);
     config->volume = json_get_int_clamped(payload, "volume", config->volume, 0, 100);
-    config->change_wallpaper = json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
+    config->change_wallpaper = vivid_json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
     load_string_member(payload, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
     config->change_wallpaper_interval =
         json_get_int_clamped(payload, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
@@ -1327,11 +1310,11 @@ apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
     load_application_rules_member(payload,
                                   "application-rules",
                                   config->application_rules);
-    config->debug_mode = json_get_boolean(payload, "debug-mode", config->debug_mode);
+    config->debug_mode = vivid_json_get_boolean(payload, "debug-mode", config->debug_mode);
     load_string_member(payload, "render-device", &config->render_device);
     config->content_fit = json_get_int_clamped(payload, "content-fit", config->content_fit, 1, 3);
     config->scene_fps = json_get_int_clamped(payload, "scene-fps", config->scene_fps, 5, 240);
-    config->gfx_reflections = json_get_boolean(payload, "gfx-reflections", config->gfx_reflections);
+    config->gfx_reflections = vivid_json_get_boolean(payload, "gfx-reflections", config->gfx_reflections);
     config->gfx_volumetrics =
         json_get_int_clamped(payload, "gfx-volumetrics", config->gfx_volumetrics, 0, 4);
     config->gfx_shadows =
@@ -1343,14 +1326,14 @@ apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
     config->gfx_texture_resolution =
         json_get_int_clamped(payload, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->startup_delay = json_get_int_clamped(payload, "startup-delay", config->startup_delay, 0, 10000);
-    config->show_panel_menu = json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);
+    config->show_panel_menu = vivid_json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);
     load_string_member(payload, "project-browser-filter-state", &config->project_browser_filter_state);
     load_string_member(payload, "project-browser-sort-key", &config->project_browser_sort_key);
     if (json_object_has_member(payload, "multi-display-mode")) {
         replace_string(&config->multi_display_mode,
-                       normalize_multi_display_mode(json_get_string(payload,
-                                                                    "multi-display-mode",
-                                                                    "clone")));
+                       normalize_multi_display_mode(vivid_json_get_string(payload,
+                                                                          "multi-display-mode",
+                                                                          "clone")));
     }
     if (json_object_has_member(payload, "primary-display-key"))
         load_string_member(payload,
@@ -1384,7 +1367,7 @@ vivid_producer_config_apply_control(VividProducerConfig* config,
 
     switch (control_opcode) {
     case VIVID_DISPLAY_CONTROL_SET_MUTED:
-        config->mute = json_get_boolean(payload, "mute", json_get_boolean(payload, "muted", config->mute));
+        config->mute = vivid_json_get_boolean(payload, "mute", vivid_json_get_boolean(payload, "muted", config->mute));
         return TRUE;
 
     case VIVID_DISPLAY_CONTROL_SET_VOLUME:

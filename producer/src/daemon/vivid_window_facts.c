@@ -1,4 +1,5 @@
 #include "vivid_window_facts.h"
+#include "vivid_json.h"
 
 #include <string.h>
 
@@ -45,43 +46,6 @@ session_facts_clear(VividSessionFacts* session)
     }
 
     memset(session, 0, sizeof(*session));
-}
-
-static gboolean
-json_bool_member(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return FALSE;
-    return json_object_get_boolean_member(object, member);
-}
-
-static const gchar*
-json_string_member(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return NULL;
-    if (json_object_get_null_member(object, member))
-        return NULL;
-    return json_object_get_string_member(object, member);
-}
-
-static gint
-json_int_member(JsonObject* object, const gchar* member, gint fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    if (json_object_get_null_member(object, member))
-        return fallback;
-
-    JsonNode* node = json_object_get_member(object, member);
-    if (!node || !JSON_NODE_HOLDS_VALUE(node))
-        return fallback;
-
-    const GType value_type = json_node_get_value_type(node);
-    if (value_type == G_TYPE_INT64 || value_type == G_TYPE_DOUBLE)
-        return (gint)json_node_get_int(node);
-
-    return fallback;
 }
 
 static JsonObject*
@@ -214,7 +178,7 @@ parse_window_fact(JsonObject*                  window,
     fact->identifiers =
         parse_identifier_array(json_array_member_or_null(window, "identifiers"));
 
-    const gchar* display_key = json_string_member(window, "displayKey");
+    const gchar* display_key = vivid_json_get_string(window, "displayKey", NULL);
     if (display_key && *display_key) {
         fact->output_id =
             lookup_output_id_for_display_key(entries, n_entries, display_key);
@@ -222,12 +186,12 @@ parse_window_fact(JsonObject*                  window,
         fact->output_id =
             lookup_output_id_for_monitor(entries,
                                          n_entries,
-                                         json_int_member(window, "monitorIndex", -1));
+                                         vivid_json_get_int(window, "monitorIndex", -1));
     }
 
-    fact->focused = json_bool_member(window, "focused");
-    fact->maximized = json_bool_member(window, "maximized");
-    fact->fullscreen = json_bool_member(window, "fullscreen");
+    fact->focused = vivid_json_get_boolean(window, "focused", FALSE);
+    fact->maximized = vivid_json_get_boolean(window, "maximized", FALSE);
+    fact->fullscreen = vivid_json_get_boolean(window, "fullscreen", FALSE);
     return fact;
 }
 
@@ -240,8 +204,8 @@ parse_session_facts(JsonObject*                  session,
     if (!session || !out_session)
         return;
 
-    out_session->on_battery = json_bool_member(session, "onBattery");
-    out_session->mpris_playing = json_bool_member(session, "mprisPlaying");
+    out_session->on_battery = vivid_json_get_boolean(session, "onBattery", FALSE);
+    out_session->mpris_playing = vivid_json_get_boolean(session, "mprisPlaying", FALSE);
 
     out_session->mpris_players =
         g_ptr_array_new_with_free_func(mpris_player_fact_free);
@@ -253,11 +217,11 @@ parse_session_facts(JsonObject*                  session,
             continue;
 
         VividMprisPlayerFact* fact = g_new0(VividMprisPlayerFact, 1);
-        const gchar* name = json_string_member(player, "name");
+        const gchar* name = vivid_json_get_string(player, "name", NULL);
         if (name && *name)
             fact->name = g_strdup(name);
         fact->playing =
-            g_strcmp0(json_string_member(player, "playbackStatus"), "Playing") == 0;
+            g_strcmp0(vivid_json_get_string(player, "playbackStatus", NULL), "Playing") == 0;
         g_ptr_array_add(out_session->mpris_players, fact);
     }
 
@@ -308,7 +272,7 @@ parse_display_flags(JsonObject*                  displays,
             continue;
 
         const guint32 flags =
-            (guint32)json_int_member(display, "flags", 0);
+            (guint32)vivid_json_get_int(display, "flags", 0);
         output_facts_set_flags(outputs, output_id, flags);
     }
     g_list_free(members);

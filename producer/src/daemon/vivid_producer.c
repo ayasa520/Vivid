@@ -9,6 +9,7 @@
 
 #include "vivid_auto_policy.h"
 #include "vivid_frame_clock.h"
+#include "vivid_json.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
 #include "vivid_window_facts.h"
@@ -400,23 +401,6 @@ static gboolean render_route_release_gate_wait(gpointer user_data,
                                                guint32  timeout_ms);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
 static void set_buffer_error(GError** error, const gchar* format, ...) G_GNUC_PRINTF(2, 3);
-static guint32 json_object_get_uint_default(JsonObject* object,
-                                            const gchar* member,
-                                            guint32      fallback);
-static gint32 json_object_get_int_default(JsonObject* object,
-                                          const gchar* member,
-                                          gint32       fallback);
-static gdouble json_object_get_double_default(JsonObject* object,
-                                              const gchar* member,
-                                              gdouble      fallback);
-static gboolean json_object_get_boolean_default(const JsonObject* object,
-                                                const gchar* member,
-                                                gboolean     fallback);
-static const gchar* json_object_get_string_default(JsonObject* object,
-                                                   const gchar* member,
-                                                   const gchar* fallback);
-static gboolean json_value_to_uint64(JsonNode* node, guint64* out_value);
-
 static VividDisplayClientRole
 client_role_from_text(const gchar* text)
 {
@@ -994,10 +978,10 @@ control_set_state_requires_output_rebind(const Producer* producer,
     if (control_set_state_target_only_changed(payload))
         return FALSE;
 
-    if (json_object_get_boolean_default(
+    if (vivid_json_get_boolean(
             payload,
             "reset-defaults",
-            json_object_get_boolean_default(payload, "resetDefaults", FALSE))) {
+            vivid_json_get_boolean(payload, "resetDefaults", FALSE))) {
         return TRUE;
     }
 
@@ -1234,7 +1218,7 @@ consumer_dmabuf_caps_parse_uuid(ConsumerDmaBufCaps* caps,
 {
     (void)caps;
 
-    const gchar* text = json_object_get_string_default(object, member, "");
+    const gchar* text = vivid_json_get_string(object, member, "");
     g_clear_pointer(out_text, g_free);
     *out_text = g_strdup(text ? text : "");
     if (text && *text && !hex_uuid_to_bytes(text, out_uuid)) {
@@ -1466,10 +1450,10 @@ consumer_dmabuf_caps_parse_extent_caps(ConsumerDmaBufCaps* caps,
     guint64 width = 0;
     guint64 height = 0;
     if ((json_object_has_member(extent, VIVID_JSON_EXTENT_MAX_WIDTH) &&
-         (!json_value_to_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_WIDTH), &width) ||
+         (!vivid_json_read_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_WIDTH), &width) ||
           width > G_MAXUINT32)) ||
         (json_object_has_member(extent, VIVID_JSON_EXTENT_MAX_HEIGHT) &&
-         (!json_value_to_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_HEIGHT), &height) ||
+         (!vivid_json_read_uint64(json_object_get_member(extent, VIVID_JSON_EXTENT_MAX_HEIGHT), &height) ||
           height > G_MAXUINT32))) {
         set_buffer_error(error,
                          "consumer protocol error: dmabufCaps.%s width/height must be uint32",
@@ -1503,50 +1487,6 @@ uint32_array_append_unique(GArray* array, guint32 value)
 }
 
 static gboolean
-json_value_to_uint64(JsonNode* node, guint64* out_value)
-{
-    if (!node || !out_value)
-        return FALSE;
-    if (JSON_NODE_HOLDS_VALUE(node)) {
-        const GType value_type = json_node_get_value_type(node);
-        if (value_type == G_TYPE_STRING) {
-            const gchar* text = json_node_get_string(node);
-            if (!text || !*text || text[0] == '-')
-                return FALSE;
-            gchar* end = NULL;
-            guint64 value = g_ascii_strtoull(text, &end, 0);
-            if (!end || *end != '\0')
-                return FALSE;
-            *out_value = value;
-            return TRUE;
-        }
-        if (value_type == G_TYPE_DOUBLE || value_type == G_TYPE_FLOAT) {
-            const gdouble double_value = json_node_get_double(node);
-            if (!isfinite(double_value) ||
-                double_value < 0.0 ||
-                floor(double_value) != double_value ||
-                double_value > (gdouble)G_MAXUINT64) {
-                return FALSE;
-            }
-            *out_value = (guint64)double_value;
-            return TRUE;
-        }
-        if (value_type != G_TYPE_INT64 &&
-            value_type != G_TYPE_INT &&
-            value_type != G_TYPE_UINT &&
-            value_type != G_TYPE_UINT64) {
-            return FALSE;
-        }
-        const gint64 value = json_node_get_int(node);
-        if (value < 0)
-            return FALSE;
-        *out_value = (guint64)value;
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static gboolean
 consumer_dmabuf_caps_parse_uint32_array(GArray*      array,
                                         JsonObject*  object,
                                         const gchar* member,
@@ -1568,7 +1508,7 @@ consumer_dmabuf_caps_parse_uint32_array(GArray*      array,
     for (guint i = 0; i < length; i++) {
         JsonNode* node = json_array_get_element(values, i);
         guint64 value = 0;
-        if (!json_value_to_uint64(node, &value) || value > G_MAXUINT32) {
+        if (!vivid_json_read_uint64(node, &value) || value > G_MAXUINT32) {
             set_buffer_error(error,
                              "consumer protocol error: dmabufCaps.%s[%u] must be uint32",
                              member,
@@ -1659,9 +1599,9 @@ consumer_dmabuf_caps_parse_modifiers(ConsumerDmaBufCaps* caps,
         guint64 fourcc = 0;
         guint64 modifier = 0;
         guint64 plane_count = 0;
-        if (!json_value_to_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_FOURCC), &fourcc) ||
-            !json_value_to_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_MODIFIER), &modifier) ||
-            !json_value_to_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_PLANE_COUNT), &plane_count) ||
+        if (!vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_FOURCC), &fourcc) ||
+            !vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_MODIFIER), &modifier) ||
+            !vivid_json_read_uint64(json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_PLANE_COUNT), &plane_count) ||
             plane_count == 0 ||
             plane_count > VIVID_DISPLAY_DMABUF_MAX_PLANES ||
             fourcc > G_MAXUINT32) {
@@ -1710,8 +1650,8 @@ consumer_dmabuf_caps_parse(ConsumerDmaBufCaps* caps, JsonObject* root, GError** 
     JsonObject* object = json_node_get_object(caps_node);
 
     guint64 version_value = 0;
-    if (!json_value_to_uint64(json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_VERSION),
-                              &version_value) ||
+    if (!vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_VERSION),
+                                &version_value) ||
         version_value > G_MAXUINT32) {
         set_buffer_error(error,
                          "consumer protocol error: dmabufCaps.%s must be uint32 and equal %u",
@@ -1732,15 +1672,15 @@ consumer_dmabuf_caps_parse(ConsumerDmaBufCaps* caps, JsonObject* root, GError** 
 
     caps->present = TRUE;
     caps->version = version;
-    caps->backend = g_strdup(json_object_get_string_default(object, VIVID_JSON_DMABUF_CAPS_BACKEND, ""));
-    caps->probe = g_strdup(json_object_get_string_default(object, VIVID_JSON_DMABUF_CAPS_PROBE, ""));
-    caps->render_node = g_strdup(json_object_get_string_default(object,
-                                                                VIVID_JSON_DMABUF_CAPS_RENDER_NODE,
-                                                                ""));
-    caps->vendor = g_strdup(json_object_get_string_default(object, VIVID_JSON_DMABUF_CAPS_VENDOR, ""));
-    caps->pci_address = g_strdup(json_object_get_string_default(object, VIVID_JSON_DMABUF_CAPS_PCI_ADDRESS, ""));
+    caps->backend = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_BACKEND, ""));
+    caps->probe = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_PROBE, ""));
+    caps->render_node = g_strdup(vivid_json_get_string(object,
+                                                       VIVID_JSON_DMABUF_CAPS_RENDER_NODE,
+                                                       ""));
+    caps->vendor = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_VENDOR, ""));
+    caps->pci_address = g_strdup(vivid_json_get_string(object, VIVID_JSON_DMABUF_CAPS_PCI_ADDRESS, ""));
     caps->skips_external_only_modifiers =
-        json_object_get_boolean_default(object, VIVID_JSON_DMABUF_CAPS_SKIPS_EXTERNAL_ONLY_MODIFIERS, FALSE);
+        vivid_json_get_boolean(object, VIVID_JSON_DMABUF_CAPS_SKIPS_EXTERNAL_ONLY_MODIFIERS, FALSE);
 
     if (!consumer_dmabuf_caps_parse_uint32_array(caps->fourccs,
                                                  object,
@@ -6692,36 +6632,6 @@ producer_sync_frame_rate_from_config(Producer* producer, const gchar* reason)
     producer_set_frame_rate(producer, (guint)producer->config.scene_fps, reason);
 }
 
-static guint32
-json_object_get_uint_default(JsonObject* object,
-                             const char* member,
-                             guint32     fallback)
-{
-    if (!object || !json_object_has_member((JsonObject*)object, member))
-        return fallback;
-    return (guint32)MAX(0, json_object_get_int_member(object, member));
-}
-
-static gint32
-json_object_get_int_default(JsonObject* object,
-                            const char* member,
-                            gint32      fallback)
-{
-    if (!object || !json_object_has_member((JsonObject*)object, member))
-        return fallback;
-    return (gint32)json_object_get_int_member(object, member);
-}
-
-static gdouble
-json_object_get_double_default(JsonObject* object,
-                               const char* member,
-                               gdouble     fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    return json_object_get_double_member(object, member);
-}
-
 static JsonObject*
 parse_json_object(const guint8* body, gsize body_len, JsonParser** out_parser)
 {
@@ -6766,16 +6676,6 @@ client_build_output_index_entries(Client* client, guint* n_entries_out)
     return entries;
 }
 
-static gboolean
-json_object_get_boolean_default(const JsonObject* object,
-                                const gchar* member,
-                                gboolean     fallback)
-{
-    if (!object || !json_object_has_member((JsonObject*)object, member))
-        return fallback;
-    return json_object_get_boolean_member((JsonObject*)object, member);
-}
-
 static void
 client_reset_window_state_flags(Client* client)
 {
@@ -6790,23 +6690,6 @@ client_reset_window_state_flags(Client* client)
         output->window_state_flags = 0;
         vivid_auto_policy_contribution_clear(&output->policy);
     }
-}
-
-static const gchar*
-json_object_get_string_default(JsonObject* object,
-                               const gchar* member,
-                               const gchar* fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-
-    JsonNode* node = json_object_get_member(object, member);
-    if (!node || !JSON_NODE_HOLDS_VALUE(node) ||
-        json_node_get_value_type(node) != G_TYPE_STRING)
-        return fallback;
-
-    const gchar* value = json_node_get_string(node);
-    return value ? value : fallback;
 }
 
 static void
@@ -7289,12 +7172,12 @@ producer_apply_config_to_global_renderer(Producer* producer)
                                           1,
                                           3);
             root_config.mute =
-                json_object_get_boolean_default(
+                vivid_json_get_boolean(
                     per_output,
                     "mute",
-                    json_object_get_boolean_default(per_output,
-                                                    "muted",
-                                                    root_config.mute));
+                    vivid_json_get_boolean(per_output,
+                                           "muted",
+                                           root_config.mute));
         }
         root_config.mute = root_config.mute || producer->policy_muted;
         vivid_producer_renderer_apply_config(producer->renderer,
@@ -7377,12 +7260,12 @@ producer_render_route_apply_config(RenderRoute* route)
              * other independent monitors.
              */
             route_config.mute =
-                json_object_get_boolean_default(
+                vivid_json_get_boolean(
                     per_output,
                     "mute",
-                    json_object_get_boolean_default(per_output,
-                                                    "muted",
-                                                    route_config.mute));
+                    vivid_json_get_boolean(per_output,
+                                           "muted",
+                                           route_config.mute));
         }
     }
 
@@ -7440,7 +7323,7 @@ handle_window_state(Client* client, const guint8* body, gsize body_len)
     if (!object)
         return TRUE;
 
-    const gchar* schema = json_object_get_string_default(object, VIVID_JSON_WINDOW_STATE_SCHEMA, "");
+    const gchar* schema = vivid_json_get_string(object, VIVID_JSON_WINDOW_STATE_SCHEMA, "");
     if (g_strcmp0(schema, VIVID_DISPLAY_WINDOW_STATE_SCHEMA_V2) != 0) {
         send_display_error(client,
                            VIVID_DISPLAY_ERR_WINDOW_STATE_INVALID,
@@ -7488,12 +7371,12 @@ handle_media_state(Client* client, const guint8* body, gsize body_len)
     }
 
     client->producer->media_state_received++;
-    const gchar* title = json_object_get_string_default(object, "title", "");
-    const gchar* artist = json_object_get_string_default(object, "artist", "");
+    const gchar* title = vivid_json_get_string(object, "title", "");
+    const gchar* artist = vivid_json_get_string(object, "artist", "");
     const gchar* thumbnail_path =
-        json_object_get_string_default(object, "thumbnailPath", "");
+        vivid_json_get_string(object, "thumbnailPath", "");
     const gboolean has_thumbnail =
-        json_object_get_boolean_default(object, "hasThumbnail", FALSE);
+        vivid_json_get_boolean(object, "hasThumbnail", FALSE);
     g_message("VividProducer: media state received #%" G_GUINT64_FORMAT
               " title='%s' artist='%s' has-thumbnail=%s thumbnail-path=%s bytes=%"
               G_GSIZE_FORMAT,
@@ -7563,7 +7446,7 @@ control_request_id_from_payload(JsonObject* payload)
     guint64 request_id = 0;
     if (!payload)
         return 0;
-    if (json_value_to_uint64(json_object_get_member(payload, "requestId"), &request_id))
+    if (vivid_json_read_uint64(json_object_get_member(payload, "requestId"), &request_id))
         return request_id;
     return 0;
 }
@@ -7643,7 +7526,7 @@ handle_control(Client* client, const guint8* body, gsize body_len)
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_PLAYING) {
         client->producer->user_playing =
-            json_object_get_boolean_default(payload, "playing", client->producer->user_playing);
+            vivid_json_get_boolean(payload, "playing", client->producer->user_playing);
         producer_apply_playback_policy(client->producer);
         g_message("VividProducer: playback user state playing=%s",
                   client->producer->user_playing ? "true" : "false");
@@ -7735,37 +7618,37 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
         return TRUE;
 
     const guint32 monitor_index =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_MONITOR_INDEX, 0);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_MONITOR_INDEX, 0);
     const guint32 consumer_output_id =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_CONSUMER_OUTPUT_ID, monitor_index + 1);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_CONSUMER_OUTPUT_ID, monitor_index + 1);
     const gint32 display_x =
-        json_object_get_int_default(object, VIVID_JSON_REGISTER_OUTPUT_X, 0);
+        vivid_json_get_int(object, VIVID_JSON_REGISTER_OUTPUT_X, 0);
     const gint32 display_y =
-        json_object_get_int_default(object, VIVID_JSON_REGISTER_OUTPUT_Y, 0);
+        vivid_json_get_int(object, VIVID_JSON_REGISTER_OUTPUT_Y, 0);
     const guint32 width =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_WIDTH, 1280);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_WIDTH, 1280);
     const guint32 height =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_HEIGHT, 720);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_HEIGHT, 720);
     const gdouble scale =
-        MAX(1.0, json_object_get_double_default(object, VIVID_JSON_REGISTER_OUTPUT_SCALE, 1.0));
+        MAX(1.0, vivid_json_get_double(object, VIVID_JSON_REGISTER_OUTPUT_SCALE, 1.0));
     guint32 physical_width =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_PHYSICAL_WIDTH, 0);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_PHYSICAL_WIDTH, 0);
     guint32 physical_height =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_PHYSICAL_HEIGHT, 0);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_PHYSICAL_HEIGHT, 0);
     if (physical_width == 0)
         physical_width = (guint32)MAX(1.0, floor((gdouble)width * scale + 0.5));
     if (physical_height == 0)
         physical_height = (guint32)MAX(1.0, floor((gdouble)height * scale + 0.5));
     const guint32 refresh_rate_mhz =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_REFRESH_RATE_MHZ, 0);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_REFRESH_RATE_MHZ, 0);
     const gchar* desktop =
-        json_object_get_string_default(object, VIVID_JSON_REGISTER_OUTPUT_DESKTOP, "");
+        vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_DESKTOP, "");
     const gchar* display_key =
-        json_object_get_string_default(object, VIVID_JSON_REGISTER_OUTPUT_DISPLAY_KEY, "");
+        vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_DISPLAY_KEY, "");
     const gchar* display_name =
-        json_object_get_string_default(object, VIVID_JSON_REGISTER_OUTPUT_DISPLAY_NAME, "");
+        vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_DISPLAY_NAME, "");
     const guint32 layout_output_count =
-        json_object_get_uint_default(object, VIVID_JSON_REGISTER_OUTPUT_LAYOUT_OUTPUT_COUNT, 0);
+        vivid_json_get_uint(object, VIVID_JSON_REGISTER_OUTPUT_LAYOUT_OUTPUT_COUNT, 0);
     if (layout_output_count > 0)
         client->declared_output_count = layout_output_count;
 
@@ -7794,7 +7677,7 @@ handle_register_output(Client* client, const guint8* body, gsize body_len)
                                 display_name);
     output->register_transform =
         vivid_render_layout_transform_from_string(
-            json_object_get_string_default(object, VIVID_JSON_REGISTER_OUTPUT_TRANSFORM, "normal"));
+            vivid_json_get_string(object, VIVID_JSON_REGISTER_OUTPUT_TRANSFORM, "normal"));
     g_ptr_array_add(client->outputs, output);
     producer_relayout_outputs(client->producer, TRUE);
     producer_apply_config_to_renderers(client->producer);
@@ -7970,30 +7853,30 @@ output_update_from_json(Output* output, JsonObject* object)
         g_strdup(output->display_name ? output->display_name : "");
 
     output->monitor_index =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_MONITOR_INDEX, output->monitor_index);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_MONITOR_INDEX, output->monitor_index);
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_CONSUMER_OUTPUT_ID)) {
         output->consumer_output_id =
-            json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_CONSUMER_OUTPUT_ID, output->consumer_output_id);
+            vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_CONSUMER_OUTPUT_ID, output->consumer_output_id);
     }
     output->display_x =
-        json_object_get_int_default(object, VIVID_JSON_UPDATE_OUTPUT_X, output->display_x);
+        vivid_json_get_int(object, VIVID_JSON_UPDATE_OUTPUT_X, output->display_x);
     output->display_y =
-        json_object_get_int_default(object, VIVID_JSON_UPDATE_OUTPUT_Y, output->display_y);
+        vivid_json_get_int(object, VIVID_JSON_UPDATE_OUTPUT_Y, output->display_y);
     output->logical_width =
-        CLAMP(json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_WIDTH, output->logical_width),
+        CLAMP(vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_WIDTH, output->logical_width),
               1u,
               OUTPUT_MAX_DIMENSION);
     output->logical_height =
-        CLAMP(json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_HEIGHT, output->logical_height),
+        CLAMP(vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_HEIGHT, output->logical_height),
               1u,
               OUTPUT_MAX_DIMENSION);
     output->scale =
-        MAX(1.0, json_object_get_double_default(object, VIVID_JSON_UPDATE_OUTPUT_SCALE, output->scale));
+        MAX(1.0, vivid_json_get_double(object, VIVID_JSON_UPDATE_OUTPUT_SCALE, output->scale));
 
     guint32 physical_width =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_PHYSICAL_WIDTH, 0);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_PHYSICAL_WIDTH, 0);
     guint32 physical_height =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_PHYSICAL_HEIGHT, 0);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_PHYSICAL_HEIGHT, 0);
     if (physical_width == 0 &&
         (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_WIDTH) ||
          json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_SCALE))) {
@@ -8012,23 +7895,23 @@ output_update_from_json(Output* output, JsonObject* object)
         output->target_height = CLAMP(physical_height, 1u, OUTPUT_MAX_DIMENSION);
 
     output->refresh_rate_mhz =
-        json_object_get_uint_default(object,
-                                     VIVID_JSON_UPDATE_OUTPUT_REFRESH_RATE_MHZ,
-                                     output->refresh_rate_mhz);
+        vivid_json_get_uint(object,
+                            VIVID_JSON_UPDATE_OUTPUT_REFRESH_RATE_MHZ,
+                            output->refresh_rate_mhz);
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP)) {
         g_free(output->desktop);
         output->desktop =
-            g_strdup(json_object_get_string_default(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP, ""));
+            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DESKTOP, ""));
     }
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY)) {
         g_free(output->display_key);
         output->display_key =
-            g_strdup(json_object_get_string_default(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY, ""));
+            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_KEY, ""));
     }
     if (json_object_has_member(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME)) {
         g_free(output->display_name);
         output->display_name =
-            g_strdup(json_object_get_string_default(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME, ""));
+            g_strdup(vivid_json_get_string(object, VIVID_JSON_UPDATE_OUTPUT_DISPLAY_NAME, ""));
     }
 
     return old_consumer_output_id != output->consumer_output_id ||
@@ -8060,11 +7943,11 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
     }
 
     const guint32 output_id =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_OUTPUT_ID, 0);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_OUTPUT_ID, 0);
     const guint32 update_monitor_index =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_MONITOR_INDEX, G_MAXUINT32);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_MONITOR_INDEX, G_MAXUINT32);
     const guint32 update_consumer_output_id =
-        json_object_get_uint_default(object, VIVID_JSON_UPDATE_OUTPUT_CONSUMER_OUTPUT_ID, 0);
+        vivid_json_get_uint(object, VIVID_JSON_UPDATE_OUTPUT_CONSUMER_OUTPUT_ID, 0);
     const guint32 consumer_output_id =
         update_consumer_output_id != 0
             ? update_consumer_output_id
@@ -8245,7 +8128,7 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
                                      "HELLO payload must be a JSON object");
 
     const gchar* protocol =
-        json_object_get_string_default(object, VIVID_JSON_HELLO_PROTOCOL, NULL);
+        vivid_json_get_string(object, VIVID_JSON_HELLO_PROTOCOL, NULL);
     if (g_strcmp0(protocol, VIVID_DISPLAY_PROTOCOL_NAME) != 0) {
         return client_protocol_error(client,
                                      VIVID_DISPLAY_ERR_PROTO_NAME_MISMATCH,
@@ -8255,7 +8138,7 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
     }
 
     guint64 version = 0;
-    if (!json_value_to_uint64(json_object_get_member(object, VIVID_JSON_HELLO_VERSION), &version) ||
+    if (!vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_HELLO_VERSION), &version) ||
         version < VIVID_DISPLAY_PROTOCOL_MIN_SUPPORTED ||
         version > VIVID_DISPLAY_PROTOCOL_VERSION) {
         send_display_error(client,
@@ -8270,7 +8153,7 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
     }
 
     const gchar* role_text =
-        json_object_get_string_default(object, VIVID_JSON_HELLO_ROLE, NULL);
+        vivid_json_get_string(object, VIVID_JSON_HELLO_ROLE, NULL);
     client->role = client_role_from_text(role_text);
     if (client->role == 0) {
         return client_protocol_error(client,
@@ -8282,7 +8165,7 @@ handle_hello(Client* client, const guint8* body, gsize body_len)
     client->negotiated_version =
         (guint32)MIN(version, (guint64)VIVID_DISPLAY_PROTOCOL_VERSION);
     const gchar* client_name =
-        json_object_get_string_default(object, VIVID_JSON_HELLO_CLIENT_NAME, "(unknown)");
+        vivid_json_get_string(object, VIVID_JSON_HELLO_CLIENT_NAME, "(unknown)");
     client->protocol_state = CLIENT_PROTOCOL_READY;
     g_message("VividProducer: client hello name=%s role=%s protocol=%s version=%"
               G_GUINT64_FORMAT " negotiated=%u",
@@ -8376,17 +8259,17 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
     guint64 modifier = DRM_FORMAT_MOD_LINEAR;
     guint64 generation = 0;
     const gboolean have_fourcc =
-        json_value_to_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_FOURCC), &raw_fourcc);
+        vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_FOURCC), &raw_fourcc);
     const gboolean have_modifier =
-        json_value_to_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_MODIFIER), &modifier);
+        vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_MODIFIER), &modifier);
     const gboolean have_generation =
-        json_value_to_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_GENERATION), &generation);
+        vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_BIND_FAILED_GENERATION), &generation);
     if (modifier == DRM_FORMAT_MOD_INVALID)
         modifier = DRM_FORMAT_MOD_LINEAR;
 
-    const guint32 output_id = json_object_get_uint_default(object, VIVID_JSON_BIND_FAILED_OUTPUT_ID, 0);
-    const guint32 reason = json_object_get_uint_default(object, VIVID_JSON_BIND_FAILED_REASON, 0);
-    const gchar* message = json_object_get_string_default(object, VIVID_JSON_BIND_FAILED_MESSAGE, "");
+    const guint32 output_id = vivid_json_get_uint(object, VIVID_JSON_BIND_FAILED_OUTPUT_ID, 0);
+    const guint32 reason = vivid_json_get_uint(object, VIVID_JSON_BIND_FAILED_REASON, 0);
+    const gchar* message = vivid_json_get_string(object, VIVID_JSON_BIND_FAILED_MESSAGE, "");
 
     if (!have_fourcc ||
         !have_modifier ||
@@ -8543,8 +8426,8 @@ handle_unbind_done(Client* client, const guint8* body, gsize body_len)
         return TRUE;
 
     guint64 generation = 0;
-    json_value_to_uint64(json_object_get_member(object, VIVID_JSON_UNBIND_DONE_GENERATION), &generation);
-    const guint32 output_id = json_object_get_uint_default(object, VIVID_JSON_UNBIND_DONE_OUTPUT_ID, 0);
+    vivid_json_read_uint64(json_object_get_member(object, VIVID_JSON_UNBIND_DONE_GENERATION), &generation);
+    const guint32 output_id = vivid_json_get_uint(object, VIVID_JSON_UNBIND_DONE_OUTPUT_ID, 0);
     const VividUnbindAckResult ack_result =
         vivid_unbind_ack_tracker_ack(&client->unbind_acks, output_id, generation);
     if (ack_result == VIVID_UNBIND_ACK_RESULT_MATCHED) {
