@@ -41,6 +41,7 @@ import {
     VIVID_DISPLAY_REQ_POINTER_MOTION,
     VIVID_DISPLAY_REQ_REGISTER_OUTPUT,
     VIVID_DISPLAY_REQ_UNBIND_DONE,
+    VIVID_DISPLAY_REQ_UPDATE_OUTPUT,
     VIVID_DISPLAY_REQ_WINDOW_STATE,
 } from './protocol-constants.js';
 import {
@@ -550,46 +551,21 @@ const isPlaceholderDisplayName = (name, monitorIndex) => {
     return /^Monitor \d+$/.test(text);
 };
 
-const sameMonitorGeometry = (left, right) =>
-    left.x === right.x &&
-    left.y === right.y &&
-    left.logicalWidth === right.logicalWidth &&
-    left.logicalHeight === right.logicalHeight;
-
-const findGdkDisplayNameForMonitorInfo = (display, target) => {
-    const monitors = display?.get_monitors?.();
-    const nItems = monitors?.get_n_items?.() ?? 0;
-    for (let i = 0; i < nItems; i++) {
+// Shell and GDK can report different monitor orders. During a layout
+// change the connector stays stable even while their geometries disagree.
+const findGdkMonitor = (display, target) => {
+    const monitors = display?.get_monitors();
+    const count = monitors?.get_n_items() ?? 0;
+    let atOrigin = null;
+    for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
-        if (!monitor)
-            continue;
-        const info = monitorInfoFromGdkMonitor(monitor, i);
-        if (sameMonitorGeometry(info, target) && info.displayName)
-            return info.displayName;
+        if (target.displayKey && monitorConnector(monitor) === target.displayKey)
+            return monitor;
+        const {x, y} = monitor.get_geometry();
+        if (x === target.x && y === target.y)
+            atOrigin = monitor;
     }
-
-    const monitor = target.monitorIndex >= 0 && target.monitorIndex < nItems
-        ? monitors.get_item(target.monitorIndex)
-        : null;
-    return monitor ? monitorDisplayName(monitor) : '';
-};
-
-const findGdkConnectorForMonitorInfo = (display, target) => {
-    const monitors = display?.get_monitors?.();
-    const nItems = monitors?.get_n_items?.() ?? 0;
-    for (let i = 0; i < nItems; i++) {
-        const monitor = monitors.get_item(i);
-        if (!monitor)
-            continue;
-        const info = monitorInfoFromGdkMonitor(monitor, i);
-        if (sameMonitorGeometry(info, target) && info.displayKey)
-            return info.displayKey;
-    }
-
-    const monitor = target.monitorIndex >= 0 && target.monitorIndex < nItems
-        ? monitors.get_item(target.monitorIndex)
-        : null;
-    return monitor ? monitorConnector(monitor) : '';
+    return atOrigin ?? (target.monitorIndex < count ? monitors.get_item(target.monitorIndex) : null);
 };
 
 const monitorInfoFromPayload = (payload, fallbackIndex, display = null) => {
@@ -612,11 +588,13 @@ const monitorInfoFromPayload = (payload, fallbackIndex, display = null) => {
         displayKey: String(payload?.displayKey ?? '').trim(),
         displayName: String(payload?.displayName ?? `Monitor ${monitorIndex + 1}`).trim(),
     };
-    if (!info.displayKey)
-        info.displayKey = findGdkConnectorForMonitorInfo(display, info);
-    if (isPlaceholderDisplayName(info.displayName, monitorIndex)) {
-        const gdkName = findGdkDisplayNameForMonitorInfo(display, info);
-        info.displayName = gdkName || `Monitor ${monitorIndex + 1}`;
+    const needName = isPlaceholderDisplayName(info.displayName, monitorIndex);
+    if (!info.displayKey || needName) {
+        const monitor = findGdkMonitor(display, info);
+        if (!info.displayKey)
+            info.displayKey = monitorConnector(monitor);
+        if (needName)
+            info.displayName = monitorDisplayName(monitor) || `Monitor ${monitorIndex + 1}`;
     }
     return info;
 };
@@ -2120,9 +2098,7 @@ class MediaRuntimeBridge {
 class OutputWindow {
     constructor(app, monitorInfo) {
         this._app = app;
-        this.monitorIndex = monitorInfo.monitorIndex;
-        this.consumerOutputId = monitorInfo.consumerOutputId;
-        this.layoutOutputCount = monitorInfo.layoutOutputCount;
+        Object.assign(this, monitorInfo);
         this.backendOutputId = null;
         this._bufferGenerations = new Map();
         this._currentGeneration = null;
@@ -2132,20 +2108,6 @@ class OutputWindow {
         this._onBindFailed = null;
         this.paintable = DisplayConsumer.BufferPaintable.new();
 
-        this.geometry = {
-            x: monitorInfo.x,
-            y: monitorInfo.y,
-            width: monitorInfo.logicalWidth,
-            height: monitorInfo.logicalHeight,
-        };
-        this.scale = monitorInfo.scale;
-        this.logicalWidth = monitorInfo.logicalWidth;
-        this.logicalHeight = monitorInfo.logicalHeight;
-        this.physicalWidth = monitorInfo.physicalWidth;
-        this.physicalHeight = monitorInfo.physicalHeight;
-        this.refreshRate = monitorInfo.refreshRate;
-        this.displayKey = monitorInfo.displayKey;
-        this.displayName = monitorInfo.displayName;
         this.picture = null;
         this.window = null;
         this._windowRealizeId = 0;
@@ -2155,8 +2117,6 @@ class OutputWindow {
         this.picture = new Gtk.Picture({
             can_shrink: true,
             content_fit: Gtk.ContentFit.FILL,
-            width_request: this.logicalWidth,
-            height_request: this.logicalHeight,
         });
         this.picture.set_paintable(this.paintable);
         this.picture.set_can_target(false);
@@ -2166,13 +2126,35 @@ class OutputWindow {
             application: this._app,
             decorated: false,
             resizable: false,
-            default_width: this.logicalWidth,
-            default_height: this.logicalHeight,
         });
         this.window.set_child(this.picture);
         this.window.set_can_target(false);
         this.window.set_can_focus(false);
+        this._windowRealizeId = this.window.connect('realize', () => this._onRealize());
+        this.window.set_focus_on_map?.(false);
+        this._placeWindow();
+        this.window.present();
+    }
 
+    updateMonitor(info) {
+        const moved = this.x !== info.x || this.y !== info.y;
+        const resized = this.logicalWidth !== info.logicalWidth || this.logicalHeight !== info.logicalHeight;
+        const changed = moved || resized || this.scale !== info.scale ||
+            this.physicalWidth !== info.physicalWidth || this.physicalHeight !== info.physicalHeight ||
+            this.refreshRate !== info.refreshRate || this.displayName !== info.displayName;
+        Object.assign(this, info);
+        // Mutter can keep a minimized fullscreen surface on its old monitor
+        // after the layout shifts. Remap just that window, keeping its texture.
+        if (this.window && moved) {
+            this._destroyWindow('monitor-moved');
+            this._createWindow();
+        } else if (this.window && resized) {
+            this._placeWindow();
+        }
+        return changed;
+    }
+
+    _placeWindow() {
         /*
          * Match the legacy renderer-window contract: the GTK helper
          * window is only a compositor-side source for Clutter.Clone, while the
@@ -2189,12 +2171,12 @@ class OutputWindow {
             keepAtBottom: true,
             keepMinimized: true,
             keepPosition: true,
-            position: [this.geometry.x, this.geometry.y],
+            position: [this.x, this.y],
         };
         this.window.set_title(`${TITLE_PREFIX}${JSON.stringify(state)}|${this.monitorIndex}`);
-        this._windowRealizeId = this.window.connect('realize', () => this._onRealize());
+        this.picture.set_size_request(this.logicalWidth, this.logicalHeight);
         this.window.set_size_request(this.logicalWidth, this.logicalHeight);
-        this.window.set_focus_on_map?.(false);
+        this.window.set_default_size(this.logicalWidth, this.logicalHeight);
 
         /*
          * Bind the window to its target monitor before the first map
@@ -2205,10 +2187,9 @@ class OutputWindow {
          * wrong monitor, which is exactly when LiveWallpaper picks its clone
          * source; a helper for monitor 0 could then be cloned onto monitor 1.
          */
-        const gdkMonitor = this._findGdkMonitor();
+        const gdkMonitor = findGdkMonitor(this.window.get_display(), this);
         if (gdkMonitor)
             this.window.fullscreen_on_monitor(gdkMonitor);
-        this.window.present();
     }
 
     setBindFailedReporter(callback) {
@@ -2235,8 +2216,8 @@ class OutputWindow {
             [J.REGISTER_OUTPUT.consumerOutputId]: this.consumerOutputId,
             [J.REGISTER_OUTPUT.monitorIndex]: this.monitorIndex,
             [J.REGISTER_OUTPUT.layoutOutputCount]: this.layoutOutputCount,
-            [J.REGISTER_OUTPUT.x]: this.geometry.x,
-            [J.REGISTER_OUTPUT.y]: this.geometry.y,
+            [J.REGISTER_OUTPUT.x]: this.x,
+            [J.REGISTER_OUTPUT.y]: this.y,
             [J.REGISTER_OUTPUT.width]: this.logicalWidth,
             [J.REGISTER_OUTPUT.height]: this.logicalHeight,
             [J.REGISTER_OUTPUT.scale]: this.scale,
@@ -2613,31 +2594,9 @@ class OutputWindow {
             log(`output ${this.monitorIndex}: failed to make helper window input-transparent: ${error}`);
         }
     }
-
-    /*
-     * The Gdk monitor list order is not guaranteed to match the Shell monitor
-     * index this output was registered with, so match by monitor origin first
-     * and only fall back to positional indexing.
-     */
-    _findGdkMonitor() {
-        const display = this.window?.get_display?.() ?? Gdk.Display.get_default();
-        const monitors = display?.get_monitors?.();
-        const nItems = monitors?.get_n_items?.() ?? 0;
-        for (let i = 0; i < nItems; i++) {
-            const monitor = monitors.get_item(i);
-            if (!monitor)
-                continue;
-            const geometry = monitor.get_geometry();
-            if (geometry.x === this.geometry.x && geometry.y === this.geometry.y)
-                return monitor;
-        }
-        if (this.monitorIndex >= 0 && this.monitorIndex < nItems)
-            return monitors.get_item(this.monitorIndex);
-        return null;
-    }
 }
 
-function createOutputs(app, display, layout) {
+function monitorLayout(display, layout) {
     const monitors = [];
     if (Array.isArray(layout)) {
         for (const [index, payload] of layout.entries())
@@ -2652,20 +2611,15 @@ function createOutputs(app, display, layout) {
     }
 
     log(`monitor layout count=${monitors.length}`);
-    return monitors.map(info => {
-        log(`monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
-            `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
-            `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
-            `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
-        return new OutputWindow(app, info);
-    });
+    return monitors;
 }
 
 class DisplayConnection {
-    constructor(app, opts, outputs) {
+    constructor(app, opts, monitors) {
         this._app = app;
         this._opts = opts;
-        this._setOutputs(outputs);
+        this._outputs = [];
+        this._outputsByConsumerId = new Map();
         this._pendingLayout = null;
         this._outputsByBackendId = new Map();
         this._socketClient = null;
@@ -2689,13 +2643,39 @@ class DisplayConnection {
             onMediaState: payload => this.sendMediaState(payload),
             onAudioSamples: samples => this.sendAudioSamples(samples),
         });
+        this._applyLayout(monitors);
     }
 
-    _setOutputs(outputs) {
-        this._outputs = outputs;
-        this._outputsByConsumerId = new Map(outputs.map(output => [output.consumerOutputId, output]));
-        for (const output of outputs)
-            output.setBindFailedReporter(payload => this._sendBindFailed(payload));
+    _applyLayout(monitors) {
+        // A display connection can add and resize outputs. Removing one or
+        // changing the connector behind an ID requires new registrations.
+        // BYE lets the receiver drain the final frame releases before reconnect.
+        if (this._connection && (this._pendingLayout || this._outputs.some((output, i) =>
+            output.displayKey !== monitors[i]?.displayKey ||
+            output.consumerOutputId !== monitors[i]?.consumerOutputId))) {
+            if (!this._pendingLayout)
+                this._queueFrame(encodeFrame(VIVID_DISPLAY_REQ_BYE));
+            this._pendingLayout = monitors;
+            return;
+        }
+
+        this._outputsByConsumerId.clear();
+        this._outputs = monitors.map((info, i) => {
+            let output = this._connection && this._outputs[i];
+            if (!output) {
+                output = new OutputWindow(this._app, info);
+                output.setBindFailedReporter(payload => this._sendBindFailed(payload));
+                if (this._connection)
+                    this._sendRegisterOutput(output);
+            } else if (output.updateMonitor(info)) {
+                this._queueFrame(encodeJsonFrame(VIVID_DISPLAY_REQ_UPDATE_OUTPUT, {
+                    ...output.outputPayload(),
+                    [J.UPDATE_OUTPUT.outputId]: output.backendOutputId ?? 0,
+                }));
+            }
+            this._outputsByConsumerId.set(output.consumerOutputId, output);
+            return output;
+        });
     }
 
     start() {
@@ -2743,16 +2723,7 @@ class DisplayConnection {
             return;
 
         if (message.type === 'outputs' && Array.isArray(message.outputs)) {
-            // Output registrations live for one connection. BYE stops the
-            // producer while the receiver drains any final frame releases.
-            // A pending connect already picks up the latest layout.
-            if (this._connection) {
-                if (!this._pendingLayout)
-                    this._queueFrame(encodeFrame(VIVID_DISPLAY_REQ_BYE));
-                this._pendingLayout = message.outputs;
-            } else {
-                this._setOutputs(createOutputs(this._app, Gdk.Display.get_default(), message.outputs));
-            }
+            this._applyLayout(monitorLayout(Gdk.Display.get_default(), message.outputs));
         } else if (message.type === 'pointer') {
             this._sendPointerEvent(message.event);
         } else if (message.type === 'window-state') {
@@ -2869,7 +2840,7 @@ class DisplayConnection {
         this._coalescedPointerMotionCount = 0;
 
         if (reconnect && this._pendingLayout) {
-            this._setOutputs(createOutputs(this._app, Gdk.Display.get_default(), this._pendingLayout));
+            this._applyLayout(this._pendingLayout);
             this._pendingLayout = null;
             this._connect();
         } else if (reconnect) {
@@ -3339,14 +3310,14 @@ app.connect('activate', application => {
         return;
     }
 
-    const outputs = createOutputs(application, display, opts.outputs);
-    if (outputs.length === 0) {
+    const monitors = monitorLayout(display, opts.outputs);
+    if (monitors.length === 0) {
         log('no monitor layout available');
         application.quit();
         return;
     }
 
-    displayConnection = new DisplayConnection(application, opts, outputs);
+    displayConnection = new DisplayConnection(application, opts, monitors);
     displayConnection.start();
     stdinBridge = new StdinBridge(displayConnection);
     stdinBridge.start();
