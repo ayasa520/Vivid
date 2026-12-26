@@ -5325,12 +5325,15 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
     }
 
     const guint32 previous_transform = output->register_transform;
+    const gboolean was_active = output->active;
     const gboolean reconfigure = output_update_from_json(output, object);
     if (reconfigure) {
         producer_relayout_outputs(client->producer);
         producer_apply_config_to_renderers(client->producer);
         producer_apply_playback_policy(client->producer);
         client_evaluate_window_policy(client);
+        if (was_active && !output->active)
+            producer_rebind_all_outputs(client->producer);
     } else if (output->route && output->register_transform != previous_transform &&
                output_apply_layout(output, output->route)) {
         output_resync_config(output);
