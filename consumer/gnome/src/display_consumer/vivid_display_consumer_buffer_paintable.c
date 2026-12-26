@@ -65,13 +65,9 @@ typedef struct
     gint      drm_fd;
     gboolean  premultiplied;
     GPtrArray* buffers;
+    GdkDmabufTextureBuilder* shadow_builder;
+    GUnixFDList* shadow_fds;
 } VividDmaBufGeneration;
-
-typedef struct
-{
-    gint  fds[MAX_DMABUF_PLANES];
-    guint n_fds;
-} VividTextureDupFds;
 
 typedef struct
 {
@@ -95,8 +91,6 @@ struct _VividDisplayConsumerBufferPaintable
     GPtrArray*  generations;
     GdkTexture* texture;
 
-    guint64 current_generation;
-    guint32 current_buffer_index;
     guint32 current_width;
     guint32 current_height;
 
@@ -126,10 +120,6 @@ static gboolean import_shadow_buffer(VividDisplayConsumerBufferPaintable* self,
                                      VividDmaBufGeneration*               generation,
                                      VividDmaBufBuffer*                   buffer,
                                      GError**                             error);
-static GdkTexture* build_shadow_texture_for_generation(
-    VividDisplayConsumerBufferPaintable* self,
-    VividDmaBufGeneration*               generation,
-    GError**                             error);
 
 G_DEFINE_TYPE_WITH_CODE(
     VividDisplayConsumerBufferPaintable,
@@ -183,20 +173,6 @@ uuid_bytes_to_hex(const guint8 uuid[VK_UUID_SIZE],
 }
 
 static void
-close_texture_dup_fds(gpointer data)
-{
-    VividTextureDupFds* dup_fds = data;
-    if (!dup_fds)
-        return;
-
-    for (guint i = 0; i < dup_fds->n_fds; i++) {
-        if (dup_fds->fds[i] >= 0)
-            close(dup_fds->fds[i]);
-    }
-    g_free(dup_fds);
-}
-
-static void
 buffer_free(gpointer data)
 {
     VividDmaBufBuffer* buffer = data;
@@ -221,6 +197,8 @@ generation_free(gpointer data)
     if (!generation)
         return;
 
+    g_clear_object(&generation->shadow_builder);
+    g_clear_object(&generation->shadow_fds);
     g_clear_pointer(&generation->buffers, g_ptr_array_unref);
     if (generation->drm_fd >= 0)
         close(generation->drm_fd);
@@ -586,10 +564,10 @@ ensure_shadow_export(VividDisplayConsumerBufferPaintable* self,
         return FALSE;
     }
 
-    const int rc = ww_vk_blitter_ensure_shadow_exportable(&self->vk_blitter,
-                                                          generation->width,
-                                                          generation->height,
-                                                          format);
+    int rc = ww_vk_blitter_ensure_shadow_exportable(&self->vk_blitter,
+                                                    generation->width,
+                                                    generation->height,
+                                                    format);
     if (rc != 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
@@ -602,6 +580,47 @@ ensure_shadow_export(VividDisplayConsumerBufferPaintable* self,
                     generation->height,
                     generation->fourcc);
         return FALSE;
+    }
+
+    /* The exported allocation and its layout are stable for the pool. */
+    int shadow_fd = -1;
+    uint32_t n_planes = 0;
+    uint32_t strides[MAX_DMABUF_PLANES] = {0};
+    uint64_t offsets[MAX_DMABUF_PLANES] = {0};
+    uint64_t modifier = 0;
+    rc = ww_vk_blitter_get_export(&self->vk_blitter,
+                                  &shadow_fd,
+                                  &n_planes,
+                                  strides,
+                                  offsets,
+                                  &modifier);
+    if (rc != 0 || shadow_fd < 0 || n_planes == 0 || n_planes > MAX_DMABUF_PLANES) {
+        g_set_error(error,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
+                    "Vulkan relay has no exportable shadow DMA-BUF rc=%d",
+                    rc);
+        return FALSE;
+    }
+
+    generation->shadow_builder = gdk_dmabuf_texture_builder_new();
+    GdkDmabufTextureBuilder* builder = generation->shadow_builder;
+    gdk_dmabuf_texture_builder_set_display(builder, self->relay->display);
+    gdk_dmabuf_texture_builder_set_width(builder, generation->width);
+    gdk_dmabuf_texture_builder_set_height(builder, generation->height);
+    gdk_dmabuf_texture_builder_set_fourcc(builder, generation->fourcc);
+    gdk_dmabuf_texture_builder_set_modifier(builder, modifier);
+    gdk_dmabuf_texture_builder_set_premultiplied(builder, generation->premultiplied);
+    gdk_dmabuf_texture_builder_set_n_planes(builder, n_planes);
+
+    generation->shadow_fds = g_unix_fd_list_new();
+    for (guint plane = 0; plane < n_planes; plane++) {
+        if (g_unix_fd_list_append(generation->shadow_fds, shadow_fd, error) < 0)
+            return FALSE;
+        const gint* fds = g_unix_fd_list_peek_fds(generation->shadow_fds, NULL);
+        gdk_dmabuf_texture_builder_set_fd(builder, plane, fds[plane]);
+        gdk_dmabuf_texture_builder_set_stride(builder, plane, strides[plane]);
+        gdk_dmabuf_texture_builder_set_offset(builder, plane, offsets[plane]);
     }
     return TRUE;
 }
@@ -740,69 +759,6 @@ import_shadow_buffer(VividDisplayConsumerBufferPaintable* self,
     buffer->vk_backend = &self->vk_blitter.backend;
     buffer->has_vk_image = TRUE;
     return TRUE;
-}
-
-static GdkTexture*
-build_shadow_texture_for_generation(VividDisplayConsumerBufferPaintable* self,
-                                    VividDmaBufGeneration*               generation,
-                                    GError**                             error)
-{
-    int shadow_fd = -1;
-    uint32_t n_planes = 0;
-    uint32_t strides[MAX_DMABUF_PLANES] = {0};
-    uint64_t offsets[MAX_DMABUF_PLANES] = {0};
-    uint64_t modifier = 0;
-    int rc = ww_vk_blitter_get_export(&self->vk_blitter,
-                                      &shadow_fd,
-                                      &n_planes,
-                                      strides,
-                                      offsets,
-                                      &modifier);
-    if (rc != 0 || shadow_fd < 0 || n_planes == 0 || n_planes > MAX_DMABUF_PLANES) {
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                    "Vulkan relay has no exportable shadow DMA-BUF rc=%d",
-                    rc);
-        return NULL;
-    }
-    VividTextureDupFds* dup_fds = g_new0(VividTextureDupFds, 1);
-    for (guint i = 0; i < MAX_DMABUF_PLANES; i++)
-        dup_fds->fds[i] = -1;
-    GdkDmabufTextureBuilder* builder = gdk_dmabuf_texture_builder_new();
-    gdk_dmabuf_texture_builder_set_display(builder, self->relay->display);
-    gdk_dmabuf_texture_builder_set_width(builder, generation->width);
-    gdk_dmabuf_texture_builder_set_height(builder, generation->height);
-    gdk_dmabuf_texture_builder_set_fourcc(builder, generation->fourcc);
-    gdk_dmabuf_texture_builder_set_modifier(builder, modifier);
-    gdk_dmabuf_texture_builder_set_premultiplied(builder, generation->premultiplied);
-    gdk_dmabuf_texture_builder_set_n_planes(builder, n_planes);
-
-    for (uint32_t plane = 0; plane < n_planes; plane++) {
-        const gint dup_fd = fcntl(shadow_fd, F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) {
-            g_set_error(error,
-                        VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
-                        VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                        "failed to duplicate Vulkan shadow DMA-BUF fd: %s",
-                        g_strerror(errno));
-            close_texture_dup_fds(dup_fds);
-            g_object_unref(builder);
-            return NULL;
-        }
-        dup_fds->fds[plane] = dup_fd;
-        dup_fds->n_fds = plane + 1;
-        gdk_dmabuf_texture_builder_set_fd(builder, plane, dup_fd);
-        gdk_dmabuf_texture_builder_set_stride(builder, plane, strides[plane]);
-        gdk_dmabuf_texture_builder_set_offset(builder, plane, offsets[plane]);
-    }
-
-    GdkTexture* texture =
-        gdk_dmabuf_texture_builder_build(builder, close_texture_dup_fds, dup_fds, error);
-    g_object_unref(builder);
-    if (!texture)
-        close_texture_dup_fds(dup_fds);
-    return texture;
 }
 
 static gboolean
@@ -1139,8 +1095,6 @@ vivid_display_consumer_buffer_paintable_init(
     VividDisplayConsumerBufferPaintable* self)
 {
     self->generations = g_ptr_array_new_with_free_func(generation_free);
-    self->current_generation = 0;
-    self->current_buffer_index = 0;
     self->clear[3] = 1.0f;
 }
 
@@ -1322,18 +1276,23 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
         return TRUE;
     }
 
-    g_autoptr(GdkTexture) texture = build_shadow_texture_for_generation(self, generation, error);
-    if (!texture)
+    /* GDK textures are immutable. Build one per frame and keep the shared
+     * descriptors open until the last snapshot releases its texture, even
+     * if UNBIND has already retired the pool. */
+    GUnixFDList* fds = g_object_ref(generation->shadow_fds);
+    GdkTexture* texture = gdk_dmabuf_texture_builder_build(
+        generation->shadow_builder, g_object_unref, fds, error);
+    if (!texture) {
+        g_object_unref(fds);
         return FALSE;
+    }
 
     const gboolean size_changed =
         self->current_width != generation->width ||
         self->current_height != generation->height;
 
     g_clear_object(&self->texture);
-    self->texture = g_steal_pointer(&texture);
-    self->current_generation = generation_id;
-    self->current_buffer_index = buffer_index;
+    self->texture = texture;
     self->current_width = generation->width;
     self->current_height = generation->height;
 
@@ -1425,8 +1384,6 @@ clear_state(VividDisplayConsumerBufferPaintable* self,
         g_rc_box_release_full(self->relay, relay_device_destroy);
         self->relay = NULL;
     }
-    self->current_generation = 0;
-    self->current_buffer_index = 0;
     self->current_width = 0;
     self->current_height = 0;
     self->have_config = FALSE;
