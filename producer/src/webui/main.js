@@ -47,7 +47,6 @@ const app = {
   browserFilterState: null,
   selectedProject: null,
   selectedOverrides: {},
-  propertyRows: new Map(),
   propertySections: [],
   settingControls: new Map(),
   configTimers: new Map(),
@@ -1770,7 +1769,6 @@ async function resetAllDefaults() {
     app.selectedProject = null;
     app.selectedOverrides = {};
     app.browserFilterState = null;
-    app.propertyRows.clear();
     app.propertySections = [];
     await refreshState({projects: true});
     setLocalizedStatus('status.defaultsRestored', 'ok');
@@ -2942,7 +2940,6 @@ function createPropertyRow(property) {
     row.classList.add('is-text');
     const note = createMarkupElement(property.text, property.name, 'property-text rich-markup', app.selectedProject);
     row.append(note);
-    app.propertyRows.set(property.name, row);
     return row;
   }
 
@@ -3010,26 +3007,7 @@ function createPropertyRow(property) {
   }
 
   row.append(label, controlWrap);
-  app.propertyRows.set(property.name, row);
   return row;
-}
-
-function renderInspectorMessage(title, subtitle) {
-  dom.inspectorTitle.textContent = title;
-  dom.inspectorSubtitle.textContent = subtitle;
-  dom.inspectorType.textContent = t('type.none');
-  dom.inspectorPreview.replaceChildren();
-  dom.inspectorProperties.replaceChildren();
-  app.propertyRows.clear();
-  app.propertySections = [];
-  updateInspectorPanelState();
-}
-
-function setInspectorOpen(open, {focusPanel = false} = {}) {
-  app.inspectorOpen = Boolean(open && app.selectedProject);
-  updateInspectorPanelState();
-  if (focusPanel && app.inspectorOpen && !wideBrowseQuery.matches)
-    dom.inspectorTitle.focus?.();
 }
 
 function updateInspectorPanelState() {
@@ -3048,16 +3026,17 @@ function updateInspectorPanelState() {
 }
 
 function renderInspector() {
-  const project = app.selectedProject;
-  if (!project) {
-    renderInspectorMessage(t('inspector.wallpaper'), t('inspector.noneSelected'));
+  updateInspectorPanelState();
+  dom.inspectorPreview.replaceChildren();
+  dom.inspectorProperties.replaceChildren();
+  app.propertySections = [];
+  if (!app.inspectorOpen)
     return;
-  }
 
+  const project = app.selectedProject;
   dom.inspectorTitle.textContent = project.title || project.basename || t('inspector.wallpaper');
   dom.inspectorSubtitle.textContent = project.path;
   dom.inspectorType.textContent = formatType(project.type);
-  dom.inspectorPreview.replaceChildren();
   if (project.previewPath) {
     const image = document.createElement('img');
     image.alt = '';
@@ -3065,9 +3044,6 @@ function renderInspector() {
     dom.inspectorPreview.append(image);
   }
 
-  dom.inspectorProperties.replaceChildren();
-  app.propertyRows.clear();
-  app.propertySections = [];
   const properties = project.sceneProperties ?? [];
   if (properties.length === 0) {
     const empty = document.createElement('p');
@@ -3110,7 +3086,6 @@ function renderInspector() {
   }
   updateInspectorVisibility();
   enhanceAllSelects(dom.inspectorProperties);
-  updateInspectorPanelState();
 }
 
 function scrollProjectCardIntoView(projectPath = activeProjectPath()) {
@@ -3123,7 +3098,8 @@ function scrollProjectCardIntoView(projectPath = activeProjectPath()) {
 
 function closeInspectorAndRestoreProject() {
   const projectPath = app.selectedProject?.path ?? activeProjectPath();
-  setInspectorOpen(false);
+  app.inspectorOpen = false;
+  renderInspector();
   requestAnimationFrame(() => scrollProjectCardIntoView(projectPath));
 }
 
@@ -3138,9 +3114,11 @@ async function selectProject(project, {openInspector = false} = {}) {
   app.selectedProject = project;
   app.selectedOverrides = payloadToOverrides(project, storedPayloadForProject(project));
   updateActiveProjectCard(project.path);
-  renderInspector();
   if (openInspector)
-    setInspectorOpen(true, {focusPanel: true});
+    app.inspectorOpen = true;
+  renderInspector();
+  if (openInspector && !wideBrowseQuery.matches)
+    dom.inspectorTitle.focus?.();
 
   const payload = buildUserPropertyPayload(project, app.selectedOverrides);
   setStoredPayloadForProject(project, payload);
@@ -3444,7 +3422,7 @@ async function refreshState({projects = false} = {}) {
     updateStateOutput();
     populateSettings();
     renderDisplayModal();
-    if (app.projects.length > 0)
+    if (!projects && app.projects.length > 0)
       syncSelectedProjectFromState();
     setLocalizedStatus('status.connected', 'ok');
     if (projects)
@@ -3485,12 +3463,12 @@ async function refreshProjects() {
     syncBrowserControlsFromState();
     updateStateOutput();
     renderProjects();
-    renderInspector();
     renderDisplayModal();
     setLocalizedStatus('status.loadedWallpapers', 'ok', {count: app.projects.length});
   } catch (error) {
     setStatus(error.message, 'error');
     app.projects = prepareProjects([]);
+    syncSelectedProjectFromState();
     renderProjects();
   }
 }
@@ -3521,7 +3499,6 @@ function refreshLocalizedUi() {
   renderProjects();
   renderInspector();
   renderDisplayModal();
-  updateInspectorPanelState();
 }
 
 function setLocale(locale, {persist = true} = {}) {
