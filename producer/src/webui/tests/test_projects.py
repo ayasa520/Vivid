@@ -16,12 +16,13 @@ class ProjectLibraryTest(unittest.TestCase):
         video = self.root / "海 风.MP4"
         cover = video.with_suffix(".jpg")
         for path in (video, cover, self.root / "lake.mov", self.root / "night.m4v",
-                     self.root / "note.txt", self.root / "unsupported.webm"):
+                     self.root / "city.MKV", self.root / "clouds.webm",
+                     self.root / "note.txt", self.root / "unsupported.avi"):
             path.touch()
 
         projects = webui.list_projects(self.root)
-        self.assertEqual(len(projects), 3)
-        self.assertEqual(len({p["configId"] for p in projects}), 3)
+        self.assertEqual(len(projects), 5)
+        self.assertEqual(len({p["configId"] for p in projects}), 5)
         self.assertTrue(all(p["type"] == "video" and p["path"] == p["entryPath"]
                             for p in projects))
         single, = webui.list_projects(video)

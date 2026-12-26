@@ -12,7 +12,7 @@ import tempfile
 
 PRODUCER = Path(__file__).resolve().parents[3] / "producer"
 GST_PLUGINS = """
-    coreelements app gio isomp4 videoparsersbad jpegformat nvcodec va
+    coreelements app gio isomp4 matroska videoparsersbad jpegformat nvcodec va
     libav vpx aom jpeg
     playback typefindfunctions audioparsers audioconvert audioresample volume
     autodetect pulseaudio alsa faad mpg123 opus vorbis flac

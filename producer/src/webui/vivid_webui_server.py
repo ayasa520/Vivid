@@ -84,8 +84,7 @@ SCENE_PROPERTY_EDITABLE_TYPES = {
     "textinput",
 }
 THUMBNAIL_EXTENSIONS = (".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp")
-# The video worker demuxes QuickTime and MPEG-4 containers with qtdemux.
-LOCAL_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov"}
+LOCAL_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 REMOTE_IMAGE_MAX_BYTES = 16 * 1024 * 1024
 REMOTE_IMAGE_TIMEOUT_SECONDS = 8
 REMOTE_IMAGE_USER_AGENT = (
