@@ -3601,9 +3601,9 @@ function enhanceSelect(nativeSelect) {
   nativeSelect.parentNode.insertBefore(wrapper, nativeSelect);
   wrapper.append(nativeSelect);
 
-  nativeSelect.style.cssText = 'position:absolute;overflow:hidden;width:1px;height:1px;clip:rect(0,0,0,0);opacity:0;pointer-events:none';
-  nativeSelect.tabIndex = -1;
-  nativeSelect.setAttribute('aria-hidden', 'true');
+  // A wrapping label forwards clicks to the select. Keep it unfocusable so
+  // releasing the mouse doesn't blur the trigger and close the menu.
+  nativeSelect.hidden = true;
 
   let isOpen = false;
   let activeIndex = -1;
