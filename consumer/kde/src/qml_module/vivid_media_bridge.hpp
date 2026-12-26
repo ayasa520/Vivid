@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vivid_audio_spectrum.h"
 #include "vivid_display.hpp"
 
 #include <QHash>
@@ -12,6 +13,7 @@
 #include <QVector>
 #include <qqml.h>
 
+#include <memory>
 #include <optional>
 #include <cstddef>
 
@@ -77,26 +79,6 @@ private:
         QVector<double> highContrast { 1.0, 1.0, 1.0 };
     };
 
-    struct SpectrumState {
-        QVector<double> real;
-        QVector<double> imag;
-        QVector<double> values;
-    };
-
-    struct SpectrumConfiguration {
-        int sampleRate { 0 };
-        int fftSize { 0 };
-        int pcmSampleCount { 0 };
-        int analysisBinCount { 0 };
-        int convolutionSize { 0 };
-
-        bool valid() const
-        {
-            return sampleRate > 0 && fftSize > 0 && pcmSampleCount > 0 &&
-                analysisBinCount > 1 && convolutionSize >= fftSize * 2 - 1;
-        }
-    };
-
     void start();
     void stop();
     void updateActiveState();
@@ -117,13 +99,8 @@ private:
     void startAudioCapture();
     void stopAudioCapture();
     void scheduleAudioRestart();
-    void handlePulseAudioChunk(QVector<float> interleaved);
+    void handlePulseAudioChunk(const QVector<float>& interleaved);
     void processNextAudioFrame();
-    void appendAudioChunk(const QVector<float>& interleaved);
-    int copyLatestAudioWindow();
-    QVector<double> processSpectrumFrame(const QVector<float>& pcm, SpectrumState& state);
-    void resetSpectrumState();
-    bool configureSpectrumTransform(int sampleRate);
 
     static void pulseContextStateCallback(pa_context* context, void* userdata);
     static void pulseServerInfoCallback(pa_context* context,
@@ -155,22 +132,6 @@ private:
     bool m_paMainloopStarted { false };
     bool m_audioShouldRun { false };
 
-    SpectrumConfiguration m_spectrumConfiguration;
-    QVector<float> m_leftPcmRing;
-    QVector<float> m_rightPcmRing;
-    qsizetype m_pcmWriteIndex { 0 };
-    qsizetype m_pcmFramesAvailable { 0 };
-    quint64 m_pcmFramesWritten { 0 };
-    quint64 m_lastAnalyzedFramesWritten { 0 };
-
-    QVector<float> m_leftSamples;
-    QVector<float> m_rightSamples;
-    SpectrumState m_leftSpectrum;
-    SpectrumState m_rightSpectrum;
-    QVector<double> m_audioFrame;
-
-    QVector<double> m_audioChirpReal;
-    QVector<double> m_audioChirpImag;
-    QVector<double> m_audioKernelReal;
-    QVector<double> m_audioKernelImag;
+    std::unique_ptr<VividAudioSpectrum, decltype(&vivid_audio_spectrum_free)>
+        m_spectrum { nullptr, vivid_audio_spectrum_free };
 };

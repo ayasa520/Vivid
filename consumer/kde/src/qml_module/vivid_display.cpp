@@ -2243,7 +2243,7 @@ bool VividDisplay::sendMediaState(const QJsonObject& payload)
     return true;
 }
 
-bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 timeUsec)
+bool VividDisplay::sendAudioSamples(std::span<const float> samples, quint64 timeUsec)
 {
     if (m_fd < 0 || m_connState != Connected)
         return false;
@@ -2251,23 +2251,17 @@ bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 time
     constexpr int sampleCount = static_cast<int>(
         Proto::VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT
     );
-    if (samples.size() != static_cast<qsizetype>(sampleCount))
+    if (samples.size() != sampleCount)
         return false;
 
     QByteArray body;
     body.resize(12 + sampleCount * static_cast<int>(sizeof(float)));
-    std::vector<float> encoded(static_cast<size_t>(sampleCount));
-    for (int i = 0; i < sampleCount; i++) {
-        const double value = samples.at(i);
-        encoded[static_cast<size_t>(i)] =
-            std::isfinite(value) && value > 0.0 ? static_cast<float>(value) : 0.0f;
-    }
     const int written = vivid_display_audio_samples_bin_body_write(
         reinterpret_cast<uint8_t*>(body.data()),
         static_cast<size_t>(body.size()),
         static_cast<uint32_t>(sampleCount),
         timeUsec,
-        encoded.data());
+        samples.data());
     if (written < 0)
         return false;
     body.resize(written);

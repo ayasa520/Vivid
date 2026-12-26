@@ -31,6 +31,7 @@
 #include <qqml.h>
 
 #include <memory>
+#include <span>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -184,7 +185,7 @@ public:
 
     void setMprisPlaybackFacts(const QJsonArray& players);
     bool sendMediaState(const QJsonObject& payload);
-    bool sendAudioSamples(const QVector<double>& samples, quint64 timeUsec);
+    bool sendAudioSamples(std::span<const float> samples, quint64 timeUsec);
 
     bool eventFilter(QObject* object, QEvent* event) override;
 

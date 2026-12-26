@@ -124,6 +124,7 @@ qt_add_qml_module(vivid-display-qml
         src/qml_module/vivid_media_bridge.cpp
         src/qml_module/plugin_info.hpp
         src/qml_module/log_internal.h
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_audio_spectrum.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_sync.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_gbm.c"
         "${VIVID_CONSUMER_COMMON_DIR}/vivid_egl_dmabuf.c"
