@@ -63,7 +63,6 @@ typedef struct
     guint32   fourcc;
     guint64   modifier;
     gint      drm_fd;
-    guint8    consumer_device_uuid[VK_UUID_SIZE];
     gboolean  premultiplied;
     GPtrArray* buffers;
 } VividDmaBufGeneration;
@@ -82,6 +81,12 @@ typedef struct
     const gchar* context;
 } VividReleaseSignalContext;
 
+typedef struct
+{
+    GdkDisplay*   display;
+    guint8        uuid[VK_UUID_SIZE];
+    ww_vk_owned_t vk;
+} VividRelayDevice;
 
 struct _VividDisplayConsumerBufferPaintable
 {
@@ -89,7 +94,6 @@ struct _VividDisplayConsumerBufferPaintable
 
     GPtrArray*  generations;
     GdkTexture* texture;
-    GdkDisplay* display;
 
     guint64 current_generation;
     guint32 current_buffer_index;
@@ -102,10 +106,8 @@ struct _VividDisplayConsumerBufferPaintable
     guint    transform;
     gfloat   clear[4];
 
-    ww_vk_owned_t   vk_owned;
-    ww_vk_blitter_t vk_blitter;
-    gboolean        vk_relay_ready;
-    guint8          vk_device_uuid[VK_UUID_SIZE];
+    VividRelayDevice* relay;
+    ww_vk_blitter_t   vk_blitter;
 };
 
 static void vivid_display_consumer_buffer_paintable_iface_init(
@@ -437,7 +439,7 @@ static void
 drain_blitter_before_buffer_teardown(VividDisplayConsumerBufferPaintable* self,
                                      VividDmaBufGeneration*               generation)
 {
-    if (!self->vk_relay_ready || !generation || !generation->buffers)
+    if (!self->relay || !generation || !generation->buffers)
         return;
 
     static const guint64 TEARDOWN_DRAIN_NS = 2ull * 1000ull * 1000ull * 1000ull;
@@ -470,13 +472,70 @@ remove_generation(VividDisplayConsumerBufferPaintable* self,
     }
 }
 
+/* All GTK paintables submit on the display thread. Share just the Vulkan
+ * device and queue for the negotiated UUID. Command buffers, shadow images
+ * and release fences stay local to each output. The display only indexes
+ * active devices, so clearing the last paintable also closes the GPU. */
+static const char relay_devices_key[] = "vivid-relay-devices";
+
+static VividRelayDevice*
+relay_device_acquire(const guint8 uuid[VK_UUID_SIZE], GError** error)
+{
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) {
+        g_set_error_literal(error,
+                            VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
+                            VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
+                            "GDK display is unavailable for Vulkan shadow DMA-BUF import");
+        return NULL;
+    }
+
+    GSList* devices = g_object_get_data(G_OBJECT(display), relay_devices_key);
+    for (GSList* link = devices; link; link = link->next) {
+        VividRelayDevice* relay = link->data;
+        if (memcmp(relay->uuid, uuid, VK_UUID_SIZE) == 0)
+            return g_rc_box_acquire(relay);
+    }
+
+    VividRelayDevice* relay = g_rc_box_new0(VividRelayDevice);
+    gchar uuid_text[VK_UUID_SIZE * 2 + 1];
+    uuid_bytes_to_hex(uuid, uuid_text);
+    const int rc = ww_vk_create_owned_for_device_uuid(&relay->vk, uuid);
+    if (rc != 0) {
+        g_rc_box_release(relay);
+        g_set_error(error,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
+                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
+                    "failed to create Vulkan relay device for consumer deviceUUID=%s rc=%d",
+                    uuid_text, rc);
+        return NULL;
+    }
+
+    relay->display = g_object_ref(display);
+    memcpy(relay->uuid, uuid, VK_UUID_SIZE);
+    g_object_set_data(G_OBJECT(display), relay_devices_key, g_slist_prepend(devices, relay));
+    g_message("VividDisplayConsumer: Vulkan relay pinned to consumer deviceUUID=%s", uuid_text);
+    return relay;
+}
+
+static void
+relay_device_destroy(gpointer data)
+{
+    VividRelayDevice* relay = data;
+    GObject* display = G_OBJECT(relay->display);
+    GSList* devices = g_object_get_data(display, relay_devices_key);
+    g_object_set_data(display, relay_devices_key, g_slist_remove(devices, relay));
+    ww_vk_destroy_owned(&relay->vk);
+    g_object_unref(display);
+}
+
 static gboolean
 ensure_vulkan_relay(VividDisplayConsumerBufferPaintable* self,
                     const guint8 expected_device_uuid[VK_UUID_SIZE],
-                    GError**                             error)
+                    GError** error)
 {
-    if (self->vk_relay_ready) {
-        if (memcmp(self->vk_device_uuid, expected_device_uuid, VK_UUID_SIZE) != 0) {
+    if (self->relay) {
+        if (memcmp(self->relay->uuid, expected_device_uuid, VK_UUID_SIZE) != 0) {
             g_set_error_literal(error,
                                 VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                                 VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
@@ -486,37 +545,20 @@ ensure_vulkan_relay(VividDisplayConsumerBufferPaintable* self,
         return TRUE;
     }
 
-    /*
-     * Capability discovery and buffer import happen at different times in the
-     * GNOME helper. Selecting an arbitrary physical device here can therefore
-     * advertise modifiers from the preferred GPU but import them on another
-     * GPU. BIND_BUFFERS carries the exact deviceUUID accepted by negotiation;
-     * make that identity the creation constraint so preference, modifier
-     * support, and the live Vulkan relay remain one atomic device contract.
-     */
-    int rc = ww_vk_create_owned_for_device_uuid(&self->vk_owned,
-                                                expected_device_uuid);
-    if (rc != 0) {
-        gchar uuid_text[(VK_UUID_SIZE * 2) + 1] = {0};
-        uuid_bytes_to_hex(expected_device_uuid, uuid_text);
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                    "failed to create Vulkan relay device for consumer deviceUUID=%s rc=%d",
-                    uuid_text,
-                    rc);
+    VividRelayDevice* relay = relay_device_acquire(expected_device_uuid, error);
+    if (!relay)
         return FALSE;
-    }
 
-    rc = ww_vk_blitter_init(&self->vk_blitter,
-                            self->vk_owned.instance,
-                            self->vk_owned.physical_device,
-                            self->vk_owned.device,
-                            self->vk_owned.queue_family_index,
-                            self->vk_owned.queue,
-                            NULL);
+    const ww_vk_owned_t* vk = &relay->vk;
+    const int rc = ww_vk_blitter_init(&self->vk_blitter,
+                                      vk->instance,
+                                      vk->physical_device,
+                                      vk->device,
+                                      vk->queue_family_index,
+                                      vk->queue,
+                                      NULL);
     if (rc != 0) {
-        ww_vk_destroy_owned(&self->vk_owned);
+        g_rc_box_release_full(relay, relay_device_destroy);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
@@ -525,12 +567,7 @@ ensure_vulkan_relay(VividDisplayConsumerBufferPaintable* self,
         return FALSE;
     }
 
-    memcpy(self->vk_device_uuid, expected_device_uuid, VK_UUID_SIZE);
-    self->vk_relay_ready = TRUE;
-    gchar uuid_text[(VK_UUID_SIZE * 2) + 1] = {0};
-    uuid_bytes_to_hex(expected_device_uuid, uuid_text);
-    g_message("VividDisplayConsumer: Vulkan relay pinned to consumer deviceUUID=%s",
-              uuid_text);
+    self->relay = relay;
     return TRUE;
 }
 
@@ -644,9 +681,6 @@ import_shadow_buffer(VividDisplayConsumerBufferPaintable* self,
                      VividDmaBufBuffer*                   buffer,
                      GError**                             error)
 {
-    if (!ensure_vulkan_relay(self, generation->consumer_device_uuid, error))
-        return FALSE;
-
     ww_vk_dmabuf_import_t import = {
         .fourcc = generation->fourcc,
         .width = generation->width,
@@ -732,21 +766,11 @@ build_shadow_texture_for_generation(VividDisplayConsumerBufferPaintable* self,
                     rc);
         return NULL;
     }
-    if (!self->display)
-        self->display = gdk_display_get_default();
-    if (!self->display) {
-        g_set_error_literal(error,
-                            VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
-                            VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                            "GDK display is unavailable for Vulkan shadow DMA-BUF import");
-        return NULL;
-    }
-
     VividTextureDupFds* dup_fds = g_new0(VividTextureDupFds, 1);
     for (guint i = 0; i < MAX_DMABUF_PLANES; i++)
         dup_fds->fds[i] = -1;
     GdkDmabufTextureBuilder* builder = gdk_dmabuf_texture_builder_new();
-    gdk_dmabuf_texture_builder_set_display(builder, self->display);
+    gdk_dmabuf_texture_builder_set_display(builder, self->relay->display);
     gdk_dmabuf_texture_builder_set_width(builder, generation->width);
     gdk_dmabuf_texture_builder_set_height(builder, generation->height);
     gdk_dmabuf_texture_builder_set_fourcc(builder, generation->fourcc);
@@ -858,14 +882,11 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
         generation_free(generation);
         return FALSE;
     }
-    memcpy(generation->consumer_device_uuid,
-           consumer_device_uuid,
-           VK_UUID_SIZE);
     generation->premultiplied =
         json_member_get_boolean_default(object, "premultiplied", FALSE);
     generation->buffers = g_ptr_array_new_with_free_func(buffer_free);
 
-    if (!ensure_vulkan_relay(self, generation->consumer_device_uuid, error) ||
+    if (!ensure_vulkan_relay(self, consumer_device_uuid, error) ||
         !ensure_shadow_export(self, generation, error)) {
         generation_free(generation);
         return FALSE;
@@ -1399,10 +1420,10 @@ clear_state(VividDisplayConsumerBufferPaintable* self,
     /* Unlike UNBIND, a full clear ends presentation. Drop the device after
      * its imports so a disconnected monitor does not hold GPU resources
      * until the next GJS collection. A later bind can select a new GPU. */
-    if (self->vk_relay_ready) {
+    if (self->relay) {
         ww_vk_blitter_shutdown(&self->vk_blitter);
-        ww_vk_destroy_owned(&self->vk_owned);
-        self->vk_relay_ready = FALSE;
+        g_rc_box_release_full(self->relay, relay_device_destroy);
+        self->relay = NULL;
     }
     self->current_generation = 0;
     self->current_buffer_index = 0;
