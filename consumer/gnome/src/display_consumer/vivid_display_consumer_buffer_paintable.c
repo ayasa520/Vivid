@@ -1202,7 +1202,6 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
                                       generation_id,
                                       buffer_index,
                                       "shadow-copy-missing-buffer");
-            release_syncobj_fd = -1;
         }
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);

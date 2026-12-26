@@ -233,30 +233,6 @@ function callDisplayConsumerFunction(name, ...args) {
     }
 }
 
-function takeFrameFd(fdList, index, _label) {
-    try {
-        if (!fdList || typeof fdList.get_length !== 'function' ||
-            fdList.get_length() <= index)
-            return -1;
-        const fd = fdList.get(index);
-        return Number.isFinite(fd) ? fd : -1;
-    } catch (_error) {
-        return -1;
-    }
-}
-
-function closeFrameFdList(fdList) {
-    const length = fdList?.get_length?.() ?? 0;
-    for (let index = 0; index < length; index++)
-        closeDisplayConsumerFd(takeFrameFd(fdList, index));
-}
-
-function closeDisplayConsumerFd(fd) {
-    if (!Number.isFinite(fd) || fd < 0)
-        return;
-    callDisplayConsumerFunction('dmabuf_texture_close_fd', fd);
-}
-
 function stringFromDisplayConsumer(value) {
     return typeof value === 'string' ? value.trim() : '';
 }
@@ -2360,8 +2336,6 @@ class OutputWindow {
     }
 
     showFrame(frame, fdList) {
-        let acquireFd = takeFrameFd(fdList, 0, 'acquire sync_file');
-        let releaseFd = takeFrameFd(fdList, 1, 'release syncobj');
         const frameStartUsec = GLib.get_monotonic_time();
         const previousFrameUsec = this._lastFrameUsec;
         const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
@@ -2370,22 +2344,10 @@ class OutputWindow {
             log(`output ${this.backendOutputId}: FRAME_READY has no texture ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-generations=${formatGenerationKeys(this._bufferGenerations)}`);
-            closeDisplayConsumerFd(acquireFd);
-            closeDisplayConsumerFd(releaseFd);
-            return;
-        }
-        if (acquireFd < 0 || releaseFd < 0) {
-            closeDisplayConsumerFd(acquireFd);
-            if (releaseFd >= 0)
-                this._signalReleaseSyncobj(generation, releaseFd, 'missing-frame-fd');
-            closeDisplayConsumerFd(releaseFd);
-            log(`output ${this.backendOutputId}: FRAME_READY rejected because explicit sync fds are incomplete`);
             return;
         }
         if (!generation.configured) {
-            this._signalReleaseSyncobj(generation, releaseFd, 'pending-config');
-            closeDisplayConsumerFd(acquireFd);
-            closeDisplayConsumerFd(releaseFd);
+            this._signalReleaseSyncobj(generation, fdList.peek_fds()[1], 'pending-config');
             log(`output ${this.backendOutputId}: FRAME_READY rejected before SET_CONFIG ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}`);
             return;
@@ -2394,40 +2356,19 @@ class OutputWindow {
         let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
-            if (generation.payload?.presentationPath !== 'shadow-copy')
-                throw new Error(`unsupported presentation path: ${generation.payload?.presentationPath ?? '(missing)'}`);
-            if (typeof this.paintable.show_frame_with_sync !== 'function')
-                throw new Error('display paintable lacks show_frame_with_sync for shadow-copy');
-            /*
-             * Match waywallen's DMABUF_RELAY: the display module imports the
-             * acquire sync_file as a temporary Vulkan semaphore, waits in the
-             * blit submit, and signals the release syncobj after the shadow copy
-             * fence completes. Ownership of both fds transfers here.
-             */
-            const displayConsumerAcquireFd = acquireFd;
-            const displayConsumerReleaseFd = releaseFd;
-            acquireFd = -1;
-            releaseFd = -1;
-            this.paintable.show_frame_with_sync(
-                frame.generation,
-                frame.bufferIndex,
-                displayConsumerAcquireFd,
-                displayConsumerReleaseFd
-            );
+            // The blitter consumes both descriptors even when submission fails.
+            // Leave rejected frames in the list for the receiver to close.
+            const [acquireFd, releaseFd] = fdList.steal_fds();
+            this.paintable.show_frame_with_sync(frame.generation, frame.bufferIndex, acquireFd, releaseFd);
             textureRefreshUsec = GLib.get_monotonic_time() - textureStartUsec;
             this._currentGeneration = Number(frame.generation);
         } catch (error) {
             log(`output ${this.backendOutputId}: display paintable refresh failed ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}: ${error}`);
-            if (releaseFd >= 0)
-                this._signalReleaseSyncobj(generation, releaseFd, 'paintable-refresh-failed');
-            closeDisplayConsumerFd(releaseFd);
             this._reportBindFailed(generation.payload, error, 2, frame.bufferIndex);
             this.unbindGeneration(frame.generation, {logMissing: false, logSuccess: false});
             return;
         }
-        closeDisplayConsumerFd(acquireFd);
-        closeDisplayConsumerFd(releaseFd);
         this._lastFrameUsec = frameStartUsec;
 
         // Shell clones a mapped window immediately. Keep the desktop visible
@@ -3209,10 +3150,9 @@ class DisplayConnection {
     }
 
     _handleFrameReady(frame, fdList) {
-        const fdCount = fdList?.get_length?.() ?? 0;
+        const fdCount = fdList.get_length();
         if (fdCount !== FRAME_READY_FD_COUNT) {
             log(`FRAME_READY invalid explicit sync fd count=${fdCount} expected=${FRAME_READY_FD_COUNT}`);
-            closeFrameFdList(fdList);
             return;
         }
         const output = this._outputsByBackendId.get(Number(frame.outputId));
@@ -3220,7 +3160,6 @@ class DisplayConnection {
             log(`FRAME_READY for unknown output=${frame.outputId} ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-outputs=${[...this._outputsByBackendId.keys()].join(',') || '(none)'}`);
-            closeFrameFdList(fdList);
             return;
         }
         output.showFrame(frame, fdList);
