@@ -49,7 +49,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -824,124 +823,6 @@ QString uuidBytesToHex(const quint8 uuid[16])
     return text;
 }
 
-QString dlErrorMessage()
-{
-    const char* error = ::dlerror();
-    return QString::fromLocal8Bit(error ? error : "unknown dynamic-loader error");
-}
-
-template<typename T>
-T resolveLibrarySymbol(void* library, const char* name)
-{
-    ::dlerror();
-    void* symbol = ::dlsym(library, name);
-    if (!symbol)
-        return nullptr;
-    return reinterpret_cast<T>(symbol);
-}
-
-struct VulkanProcTable {
-    ~VulkanProcTable()
-    {
-        if (library)
-            ::dlclose(library);
-    }
-
-    bool loadLoader(QString* diagnostics)
-    {
-        library = ::dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!library)
-            library = ::dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        if (!library) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(" Vulkan UUID probe dlopen failed: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        getInstanceProcAddr =
-            resolveLibrarySymbol<PFN_vkGetInstanceProcAddr>(library, "vkGetInstanceProcAddr");
-        if (!getInstanceProcAddr) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(
-                    " Vulkan UUID probe missing vkGetInstanceProcAddr: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        createInstance =
-            reinterpret_cast<PFN_vkCreateInstance>(
-                getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
-        if (!createInstance)
-            createInstance = resolveLibrarySymbol<PFN_vkCreateInstance>(library, "vkCreateInstance");
-        if (!createInstance) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(" Vulkan UUID probe missing vkCreateInstance: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        return true;
-    }
-
-    bool loadInstanceFunctions(VkInstance instance, QString* diagnostics)
-    {
-        /*
-         * Some Qt/Plasma build configurations include Vulkan headers with
-         * VK_NO_PROTOTYPES, so this file must not rely on link-time function
-         * declarations. Resolve the tiny probe surface explicitly from the
-         * loader and keep the failure diagnostic in dmabufCaps instead of
-         * silently advertising an incomplete device identity.
-         */
-        destroyInstance =
-            reinterpret_cast<PFN_vkDestroyInstance>(
-                getInstanceProcAddr(instance, "vkDestroyInstance"));
-        enumeratePhysicalDevices =
-            reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
-                getInstanceProcAddr(instance, "vkEnumeratePhysicalDevices"));
-        getPhysicalDeviceProperties2 =
-            reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
-
-        if (!destroyInstance)
-            destroyInstance =
-                resolveLibrarySymbol<PFN_vkDestroyInstance>(library, "vkDestroyInstance");
-        if (!enumeratePhysicalDevices) {
-            enumeratePhysicalDevices =
-                resolveLibrarySymbol<PFN_vkEnumeratePhysicalDevices>(
-                    library,
-                    "vkEnumeratePhysicalDevices");
-        }
-        if (!getPhysicalDeviceProperties2) {
-            getPhysicalDeviceProperties2 =
-                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                    getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
-        }
-
-        if (destroyInstance && enumeratePhysicalDevices && getPhysicalDeviceProperties2)
-            return true;
-
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(
-                " Vulkan UUID probe missing instance functions destroy=%1 enumerate=%2 props2=%3;")
-                                .arg(destroyInstance ? 1 : 0)
-                                .arg(enumeratePhysicalDevices ? 1 : 0)
-                                .arg(getPhysicalDeviceProperties2 ? 1 : 0);
-        }
-        return false;
-    }
-
-    void* library = nullptr;
-    PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
-    PFN_vkCreateInstance createInstance = nullptr;
-    PFN_vkDestroyInstance destroyInstance = nullptr;
-    PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
-    PFN_vkGetPhysicalDeviceProperties2 getPhysicalDeviceProperties2 = nullptr;
-};
-
 QString readSysfsText(const QString& path)
 {
     QFile file(path);
@@ -1022,93 +903,6 @@ QString renderNodeForDrmIds(qint64 renderMajor, qint64 renderMinor)
     return {};
 }
 
-void populateIdentityUuidFromVulkan(GpuIdentity& identity)
-{
-    if (identity.renderNode.isEmpty())
-        return;
-
-    VulkanProcTable vk;
-    if (!vk.loadLoader(&identity.diagnostics))
-        return;
-
-    const VkApplicationInfo appInfo {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pNext = nullptr,
-        .pApplicationName = "Vivid KDE consumer GPU identity probe",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName = "VividDisplayKde",
-        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = VK_API_VERSION_1_1,
-    };
-    const VkInstanceCreateInfo createInfo {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .pApplicationInfo = &appInfo,
-        .enabledLayerCount = 0,
-        .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = 0,
-        .ppEnabledExtensionNames = nullptr,
-    };
-
-    VkInstance instance = VK_NULL_HANDLE;
-    VkResult result = vk.createInstance(&createInfo, nullptr, &instance);
-    if (result != VK_SUCCESS) {
-        identity.diagnostics += QStringLiteral(" vkCreateInstance UUID probe failed result=%1;")
-                                    .arg(static_cast<int>(result));
-        return;
-    }
-    if (!vk.loadInstanceFunctions(instance, &identity.diagnostics)) {
-        if (vk.destroyInstance)
-            vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    uint32_t count = 0;
-    result = vk.enumeratePhysicalDevices(instance, &count, nullptr);
-    if (result != VK_SUCCESS || count == 0) {
-        vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    QVector<VkPhysicalDevice> devices(static_cast<int>(count));
-    result = vk.enumeratePhysicalDevices(instance, &count, devices.data());
-    if (result != VK_SUCCESS) {
-        vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        VkPhysicalDeviceDrmPropertiesEXT drmProps {};
-        drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
-        VkPhysicalDeviceIDProperties idProps {};
-        idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-        idProps.pNext = &drmProps;
-        VkPhysicalDeviceProperties2 props {};
-        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props.pNext = &idProps;
-        vk.getPhysicalDeviceProperties2(devices[static_cast<int>(i)], &props);
-        if (!drmProps.hasRender)
-            continue;
-
-        const QString candidate =
-            renderNodeForDrmIds(drmProps.renderMajor, drmProps.renderMinor);
-        if (candidate != identity.renderNode)
-            continue;
-
-        identity.deviceUuid = uuidBytesToHex(idProps.deviceUUID);
-        identity.driverUuid = uuidBytesToHex(idProps.driverUUID);
-        break;
-    }
-
-    vk.destroyInstance(instance, nullptr);
-    if (identity.deviceUuid.isEmpty()) {
-        identity.diagnostics += QStringLiteral(
-            " Vulkan UUID probe found no physical device for render node %1;")
-                                    .arg(identity.renderNode);
-    }
-}
-
 GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
 {
     GpuIdentity identity;
@@ -1129,6 +923,26 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
         EGLAttrib deviceAttrib = 0;
         if (queryDisplayAttrib(eglDisplay, EGL_DEVICE_EXT, &deviceAttrib) && deviceAttrib != 0) {
             const auto device = reinterpret_cast<EGLDeviceEXT>(deviceAttrib);
+#ifdef EGL_EXT_device_persistent_id
+            // Query the device Qt actually uses. Creating a Vulkan instance
+            // just to look up an EGL identity loads unrelated drivers into
+            // Plasma. The producer can match DRM device numbers without UUIDs.
+            if (extensionListHasToken(queryDeviceString(device, EGL_EXTENSIONS),
+                                      "EGL_EXT_device_persistent_id")) {
+                const auto query = resolveEglProc<PFNEGLQUERYDEVICEBINARYEXTPROC>(
+                    "eglQueryDeviceBinaryEXT");
+                const auto uuid = [device, query](EGLint name) {
+                    quint8 bytes[16];
+                    EGLint size = 0;
+                    if (query && query(device, name, sizeof(bytes), bytes, &size) &&
+                        size == sizeof(bytes))
+                        return uuidBytesToHex(bytes);
+                    return QString {};
+                };
+                identity.deviceUuid = uuid(EGL_DEVICE_UUID_EXT);
+                identity.driverUuid = uuid(EGL_DRIVER_UUID_EXT);
+            }
+#endif
 #ifdef EGL_DRM_RENDER_NODE_FILE_EXT
             if (const char* renderNode = queryDeviceString(device, EGL_DRM_RENDER_NODE_FILE_EXT))
                 identity.renderNode = QString::fromLocal8Bit(renderNode).trimmed();
@@ -1150,7 +964,6 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
 
     identity.renderNode = normalizedRenderNode(identity.renderNode);
     populateIdentityFromRenderNode(identity);
-    populateIdentityUuidFromVulkan(identity);
 
     if (identity.vendor.isEmpty()) {
         identity.vendor = vendorFromGlString(
@@ -1162,14 +975,6 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
     }
 
     return identity;
-}
-
-QString describeGpuIdentity(const GpuIdentity& identity)
-{
-    return QStringLiteral("render-node=%1 vendor=%2 pci=%3")
-        .arg(identity.renderNode.isEmpty() ? QStringLiteral("(unknown)") : identity.renderNode,
-             identity.vendor.isEmpty() ? QStringLiteral("(unknown)") : identity.vendor,
-             identity.pciAddress.isEmpty() ? QStringLiteral("(unknown)") : identity.pciAddress);
 }
 
 std::optional<quint32> probeGbmModifierPlaneCount(quint32 fourcc,
@@ -1687,43 +1492,6 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
     };
 }
 
-QString bindBuffersGpuMismatchReason(const QString& renderNode,
-                                     const QString& vendor,
-                                     const QString& pciAddress)
-{
-    const GpuIdentity producer {
-        normalizedRenderNode(renderNode),
-        normalizeGpuText(vendor),
-        normalizeGpuText(pciAddress),
-        {},
-        {},
-        {},
-    };
-    const GpuIdentity plasma = currentPlasmaGpuIdentity(eglGetCurrentDisplay());
-
-    if (!producer.renderNode.isEmpty() && !plasma.renderNode.isEmpty() &&
-        producer.renderNode != plasma.renderNode) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-    if (!producer.pciAddress.isEmpty() && !plasma.pciAddress.isEmpty() &&
-        producer.pciAddress != plasma.pciAddress) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-    if (!producer.vendor.isEmpty() && !plasma.vendor.isEmpty() &&
-        producer.vendor != plasma.vendor) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-
-    if ((!producer.renderNode.isEmpty() || !producer.vendor.isEmpty() || !producer.pciAddress.isEmpty()) &&
-        plasma.renderNode.isEmpty() && plasma.vendor.isEmpty() && plasma.pciAddress.isEmpty()) {
-        return {};
-    }
-
-    return {};
-}
 } // namespace
 
 VividDisplay::VividDisplay(QQuickItem* parent): QQuickItem(parent)
@@ -3111,8 +2879,6 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
     generation.modifier = jsonUInt64(object.value(QStringLiteral("modifier")), DrmFormatModInvalid);
     generation.planesPerBuffer = jsonUInt32(object.value(QStringLiteral("planesPerBuffer")));
     generation.renderNode = jsonStringMember(object, Proto::BIND_BUFFERS::producerRenderNode);
-    generation.vendor = jsonStringMember(object, QStringLiteral("producerVendor"));
-    generation.pciAddress = jsonStringMember(object, QStringLiteral("producerPciAddress"));
     generation.negotiatedPath = jsonStringMember(object, QStringLiteral("negotiatedPath"));
     generation.memorySource = jsonStringMember(object, QStringLiteral("memorySource"));
     generation.memoryHint = jsonStringMember(object, QStringLiteral("memoryHint"));
@@ -4390,14 +4156,6 @@ bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
     if (buffer.eglImage == EGL_NO_IMAGE_KHR &&
         !importEglImage(generation, buffer, eglDisplay)) {
         return false;
-    }
-
-    const QString gpuMismatch =
-        bindBuffersGpuMismatchReason(generation.renderNode, generation.vendor, generation.pciAddress);
-    if (!gpuMismatch.isEmpty()) {
-        qCInfo(lcWallpaperKde,
-               "producer GPU differs from Plasma GPU; attempting DMA-BUF import: %s",
-               qPrintable(gpuMismatch));
     }
 
     GLuint texture = 0;

@@ -230,8 +230,6 @@ private:
         quint64 modifier { 0 };
         quint32 planesPerBuffer { 0 };
         QString renderNode;
-        QString vendor;
-        QString pciAddress;
         QString negotiatedPath;
         QString memorySource;
         QString memoryHint;
