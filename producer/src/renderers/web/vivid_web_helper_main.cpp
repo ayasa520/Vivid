@@ -178,6 +178,32 @@ public:
         frame->ExecuteJavaScript(kVividWebBridgeJs, frame->GetURL(), 0);
     }
 
+    bool OnProcessMessageReceived(CefRefPtr<CefBrowser>,
+                                  CefRefPtr<CefFrame> frame,
+                                  CefProcessId source,
+                                  CefRefPtr<CefProcessMessage> message) override
+    {
+        if (source != PID_BROWSER || message->GetName() != kVividWebAudioMessage)
+            return false;
+
+        // Enter the receiving document's context for each event. A navigation
+        // replaces the context and invalidates any retained JS function.
+        auto context = frame->GetV8Context();
+        if (!context || !context->Enter())
+            return true;
+        auto global = context->GetGlobal();
+        auto apply = global->GetValue("__vividApplyAudioFrame");
+        if (apply && apply->IsFunction()) {
+            auto data = message->GetArgumentList()->GetBinary(0);
+            // V8 copies the bytes and keeps the spectrum valid after this IPC callback.
+            auto buffer = CefV8Value::CreateArrayBufferWithCopy(
+                const_cast<void*>(data->GetRawData()), data->GetSize());
+            apply->ExecuteFunction(global, {buffer});
+        }
+        context->Exit();
+        return true;
+    }
+
 private:
     IMPLEMENT_REFCOUNTING(VividWebRendererApp);
     DISALLOW_COPY_AND_ASSIGN(VividWebRendererApp);

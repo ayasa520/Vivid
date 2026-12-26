@@ -25,6 +25,7 @@
 #include "vivid_web_producer.h"
 #include "vivid_gpu_devices.h"
 #include "vivid_producer_frame_route.hpp"
+#include "vivid_web_bridge_js.h"
 #include "vivid_web_vulkan_route.hpp"
 
 #include <dlfcn.h>
@@ -57,7 +58,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -1689,6 +1689,20 @@ public:
         ApplyViewportToBrowser(browser, true, "viewport-changed");
     }
 
+    void SendAudioSamples(const gfloat* samples, guint32 count)
+    {
+        // CEF accepts browser-side frame messages from any thread. Copy the
+        // worker's samples into the message before its input buffer is reused.
+        auto browser = current_browser();
+        auto frame = browser ? browser->GetMainFrame() : nullptr;
+        if (!frame)
+            return;
+        auto message = CefProcessMessage::Create(kVividWebAudioMessage);
+        auto data = CefBinaryValue::Create(samples, count * sizeof(*samples));
+        message->GetArgumentList()->SetBinary(0, data);
+        frame->SendProcessMessage(PID_RENDERER, message);
+    }
+
     void DoExecuteJs(std::string script)
     {
         CEF_REQUIRE_UI_THREAD();
@@ -2917,24 +2931,8 @@ vivid_web_producer_set_audio_samples(VividWebProducer* self,
     g_mutex_lock(&self->lock);
     CefRefPtr<VividWebClient> client = self->client;
     g_mutex_unlock(&self->lock);
-    if (!client)
-        return;
-
-    std::string script = "window.__vividApplyAudioFrame && window.__vividApplyAudioFrame([";
-    script.reserve(script.size() + count * 20 + 3);
-    for (guint32 i = 0; i < count; i++) {
-        if (i)
-            script += ',';
-        // JavaScript reads doubles. Serialize the exact promoted value
-        // without allocating a separate string for each spectrum bin.
-        char number[G_ASCII_DTOSTR_BUF_SIZE];
-        const auto end = std::to_chars(number, number + sizeof(number),
-                                       static_cast<double>(samples[i])).ptr;
-        script.append(number, end);
-    }
-    script += "]);";
-    post_client_task(client,
-                     base::BindOnce(&VividWebClient::DoExecuteJs, client, std::move(script)));
+    if (client)
+        client->SendAudioSamples(samples, count);
 }
 
 void

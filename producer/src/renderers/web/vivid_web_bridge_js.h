@@ -18,7 +18,8 @@
  */
 #pragma once
 
-static const char kVividWebBridgeJs[] = R"VIVID_JS(
+inline constexpr char kVividWebAudioMessage[] = "vivid.audio";
+inline constexpr char kVividWebBridgeJs[] = R"VIVID_JS(
 (function() {
     if (window.__vividWallpaperBridgeInstalled)
         return;
@@ -80,15 +81,14 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
 
     /* ---- audio visualization bridge (wallpaperRegisterAudioListener) ---- */
     var wallpaperAudioListenerValue = null;
-    var latestAudioFrame = new Array(128);
-    for (var sampleIndex = 0; sampleIndex < 128; sampleIndex++)
-        latestAudioFrame[sampleIndex] = 0;
+    var latestAudioFrame = new Float32Array(128);
 
     function flushAudioFrame() {
         if (typeof wallpaperAudioListenerValue !== 'function')
             return;
         try {
-            wallpaperAudioListenerValue(latestAudioFrame.slice());
+            // The public callback receives an ordinary, independently owned array.
+            wallpaperAudioListenerValue(Array.from(latestAudioFrame));
         } catch (error) {
             logBridgeError('wallpaperRegisterAudioListener', error);
         }
@@ -103,10 +103,8 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
         },
     });
 
-    window.__vividApplyAudioFrame = function(payload) {
-        latestAudioFrame = Array.isArray(payload) ? payload.slice(0, 128) : [];
-        while (latestAudioFrame.length < 128)
-            latestAudioFrame.push(0);
+    window.__vividApplyAudioFrame = function(buffer) {
+        latestAudioFrame = new Float32Array(buffer);
         flushAudioFrame();
     };
 
