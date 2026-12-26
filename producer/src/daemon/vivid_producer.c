@@ -276,12 +276,7 @@ producer_render_route_new(Producer* producer, gboolean clone_route, gboolean own
     g_autofree gchar* renderer_route_id =
         g_strdup_printf("route-%u", route->route_id);
     route->renderer = owns_renderer
-        ? vivid_producer_renderer_new_from_gpu_devices(
-              producer->renderer_registry,
-              renderer_route_id,
-              producer && producer->renderer
-                  ? vivid_producer_renderer_gpu_devices(producer->renderer)
-                  : NULL)
+        ? vivid_producer_renderer_new_for_output(producer->renderer, renderer_route_id)
         : producer->renderer;
     vivid_producer_renderer_set_playback_paused(
         route->renderer,

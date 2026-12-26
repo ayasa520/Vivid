@@ -120,10 +120,9 @@ typedef enum
 VividProducerRenderer* vivid_producer_renderer_new(
     const VividRendererRegistry* registry,
     const gchar* route_id);
-VividProducerRenderer* vivid_producer_renderer_new_from_gpu_devices(
-    const VividRendererRegistry* registry,
-    const gchar* route_id,
-    const VividGpuDeviceList* gpu_devices);
+VividProducerRenderer* vivid_producer_renderer_new_for_output(
+    const VividProducerRenderer* root,
+    const gchar* route_id);
 void                    vivid_producer_renderer_free(VividProducerRenderer* renderer);
 VividProducerRenderer* vivid_producer_renderer_ref(VividProducerRenderer* renderer);
 

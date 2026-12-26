@@ -720,7 +720,7 @@ renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
 static VividProducerRenderer*
 renderer_new_internal(const VividRendererRegistry* registry,
                       const gchar* route_id,
-                      const VividGpuDeviceList* gpu_devices)
+                      const VividProducerRenderer* root)
 {
     g_return_val_if_fail(registry != NULL, NULL);
     g_return_val_if_fail(route_id != NULL && *route_id != '\0', NULL);
@@ -731,8 +731,10 @@ renderer_new_internal(const VividRendererRegistry* registry,
     renderer->render_device = g_strdup("auto");
     renderer->project_path = g_strdup("");
     renderer->user_properties_json = g_strdup("{}");
-    renderer->media_state_json = g_strdup(default_media_state_json());
-    renderer->audio_samples = new_silent_audio_samples();
+    /* A monitor may appear after the last media notification. Start with
+     * the desktop's current state even if the track never changes again. */
+    renderer->media_state_json = g_strdup(root ? root->media_state_json : default_media_state_json());
+    renderer->audio_samples = root ? g_variant_ref(root->audio_samples) : new_silent_audio_samples();
     renderer->volume = 50;
     renderer->content_fit = 1;
     renderer->fps = 30;
@@ -747,8 +749,8 @@ renderer_new_internal(const VividRendererRegistry* registry,
     renderer->completed_release_points =
         g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
     g_mutex_init(&renderer->release_lock);
-    if (gpu_devices)
-        renderer->gpu_devices = *gpu_devices;
+    if (root)
+        renderer->gpu_devices = root->gpu_devices;
     else if (!vivid_gpu_devices_query(&renderer->gpu_devices, NULL, VIVID_GPU_QUERY_DISPLAY_NAMES))
         g_warning("VividProducerRenderer: GPU enumeration failed for route=%s",
                   route_id);
@@ -781,12 +783,10 @@ vivid_producer_renderer_new(const VividRendererRegistry* registry,
 }
 
 VividProducerRenderer*
-vivid_producer_renderer_new_from_gpu_devices(
-    const VividRendererRegistry* registry,
-    const gchar* route_id,
-    const VividGpuDeviceList* gpu_devices)
+vivid_producer_renderer_new_for_output(const VividProducerRenderer* root,
+                                       const gchar* route_id)
 {
-    return renderer_new_internal(registry, route_id, gpu_devices);
+    return renderer_new_internal(root->registry, route_id, root);
 }
 
 VividProducerRenderer*
