@@ -10,6 +10,7 @@
 #include "vivid_vulkan_dmabuf.h"
 
 #include <drm/drm_fourcc.h>
+#include <xf86drm.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -122,61 +123,70 @@ fill_lspci_name_for_pci_address(const gchar* pci_address,
     g_strfreev(lines);
 }
 
+static gboolean
+match_render_node(const gchar* path,
+                  const VkPhysicalDeviceDrmPropertiesEXT* drm,
+                  VividGpuDevice* device)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode))
+        return FALSE;
+
+    const guint node_major = major(st.st_rdev);
+    const guint node_minor = minor(st.st_rdev);
+    if (drm->hasRender &&
+        (node_major != drm->renderMajor || node_minor != drm->renderMinor))
+        return FALSE;
+
+    /* Without DRM properties, require the full PCI address, including the
+     * domain and function. Without PCI properties, keep the sysfs identity. */
+    if (!drm->hasRender || !device->pci_address[0]) {
+        g_autofree gchar* sysfs =
+            g_strdup_printf("/sys/dev/char/%u:%u/device", node_major, node_minor);
+        g_autofree gchar* link = g_file_read_link(sysfs, NULL);
+        g_autofree gchar* bus_id = link ? g_path_get_basename(link) : NULL;
+        if (!drm->hasRender && g_strcmp0(bus_id, device->pci_address) != 0)
+            return FALSE;
+        if (!device->pci_address[0] && bus_id)
+            g_strlcpy(device->pci_address, bus_id, sizeof(device->pci_address));
+    }
+
+    device->drm_render_major = node_major;
+    device->drm_render_minor = node_minor;
+    g_strlcpy(device->render_node, path, sizeof(device->render_node));
+    return TRUE;
+}
+
 static void
-find_render_node(const VkPhysicalDeviceDrmPropertiesEXT*        drm,
+find_render_node(const VkPhysicalDeviceDrmPropertiesEXT*         drm,
                  const VkPhysicalDevicePCIBusInfoPropertiesEXT* pci,
-                 VividGpuDevice*                               device)
+                 VividGpuDevice*                                device)
 {
     if (!drm->hasRender && !pci)
         return;
 
-    gchar address[VIVID_GPU_DEVICE_PCI_ADDRESS_MAX] = {0};
     if (pci)
-        g_snprintf(address, sizeof(address), "%04x:%02x:%02x.%x",
+        g_snprintf(device->pci_address, sizeof(device->pci_address), "%04x:%02x:%02x.%x",
                    pci->pciDomain, pci->pciBus, pci->pciDevice, pci->pciFunction);
 
-    g_autoptr(GDir) dir = g_dir_open("/dev/dri", 0, NULL);
-    if (!dir)
-        return;
+    /* The kernel names render nodes by minor number. Only scan the directory
+     * for PCI-only drivers or a container with remapped device names. */
+    gchar path[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
+    if (drm->hasRender) {
+        g_snprintf(path, sizeof(path), DRM_DIR_NAME "/" DRM_RENDER_MINOR_NAME "%" G_GINT64_FORMAT,
+                   (gint64)drm->renderMinor);
+        if (match_render_node(path, drm, device))
+            return;
+    }
 
+    g_autoptr(GDir) dir = g_dir_open(DRM_DIR_NAME, 0, NULL);
     const gchar* entry;
-    while ((entry = g_dir_read_name(dir))) {
-        if (!g_str_has_prefix(entry, "renderD"))
+    while (dir && (entry = g_dir_read_name(dir))) {
+        if (!g_str_has_prefix(entry, DRM_RENDER_MINOR_NAME))
             continue;
-
-        gchar path[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
-        g_snprintf(path, sizeof(path), "/dev/dri/%s", entry);
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode))
-            continue;
-
-        const guint node_major = major(st.st_rdev);
-        const guint node_minor = minor(st.st_rdev);
-        if (drm->hasRender &&
-            (node_major != drm->renderMajor || node_minor != drm->renderMinor))
-            continue;
-
-        /*
-         * A driver without DRM properties can still report its PCI function.
-         * Resolve the actual character device through sysfs and require the
-         * entire PCI address to match, including domain and function.
-         */
-        if (!drm->hasRender || !pci) {
-            g_autofree gchar* sysfs =
-                g_strdup_printf("/sys/dev/char/%u:%u/device", node_major, node_minor);
-            g_autofree gchar* link = g_file_read_link(sysfs, NULL);
-            g_autofree gchar* bus_id = link ? g_path_get_basename(link) : NULL;
-            if (!drm->hasRender && g_strcmp0(bus_id, address) != 0)
-                continue;
-            if (!pci && bus_id)
-                g_strlcpy(address, bus_id, sizeof(address));
-        }
-
-        device->drm_render_major = node_major;
-        device->drm_render_minor = node_minor;
-        g_strlcpy(device->render_node, path, sizeof(device->render_node));
-        g_strlcpy(device->pci_address, address, sizeof(device->pci_address));
-        return;
+        g_snprintf(path, sizeof(path), DRM_DIR_NAME "/%s", entry);
+        if (match_render_node(path, drm, device))
+            return;
     }
 }
 
