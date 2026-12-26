@@ -308,7 +308,6 @@ struct _Client
     gint fd;
     guint source_id;
     guint write_source_id;
-    guint frame_source_id;
     guint32 declared_output_count;
     guint32 negotiated_version;
     VividDisplayClientRole role;
@@ -6258,9 +6257,7 @@ route_send_frame(RenderRoute* route)
          * A missing renderer frame is a transient producer-side condition, not
          * a reason to destroy the route frame clock. Video pipelines can resume
          * from PAUSED before appsink has a fresh sample, and scene swapchains can
-         * have an empty poll at the configured frame cadence. Returning FALSE
-         * here removes the GSource while route->frame_source_id still looks
-         * active, so later config changes cannot restart playback for that route.
+         * have an empty poll at the configured frame cadence.
          */
         return TRUE;
     }
@@ -6527,8 +6524,22 @@ route_schedule_orphan_reap(RenderRoute* route)
                       route);
 }
 
-static gboolean route_frame_tick(gpointer user_data);
+static gboolean route_frame_tick(RenderRoute* route);
 static void route_schedule_worker_progress(RenderRoute* route);
+
+static gboolean
+route_clock_tick(gpointer user_data)
+{
+    RenderRoute* route = user_data;
+    if (route_frame_tick(route))
+        return G_SOURCE_CONTINUE;
+
+    /* A rebind can replace this clock with a worker event during the tick.
+     * Only clear the handle if this clock is still attached to the route. */
+    if (!g_source_is_destroyed(g_main_current_source()))
+        route->frame_source_id = 0;
+    return G_SOURCE_REMOVE;
+}
 
 static guint
 route_add_frame_source(RenderRoute* route)
@@ -6545,7 +6556,7 @@ route_add_frame_source(RenderRoute* route)
     clock->next_due_usec = frame_clock_next_due_usec(clock);
 
     g_source_set_priority(source, G_PRIORITY_HIGH);
-    g_source_set_callback(source, route_frame_tick, route, NULL);
+    g_source_set_callback(source, route_clock_tick, route, NULL);
     g_source_set_name(source, "vivid-producer-route-frame-clock");
     const guint source_id = g_source_attach(source, NULL);
     g_source_unref(source);
@@ -6598,6 +6609,11 @@ route_ensure_frame_source(RenderRoute* route)
         return;
     }
 
+    /* The diagnostic GBM path has no shared pool to present to clones. */
+    if (route->clone_route) {
+        route_stop_frame_source(route);
+        return;
+    }
     if (route->frame_source_id != 0 && route->frame_source_is_worker_event)
         route_stop_frame_source(route);
     if (route->frame_source_id != 0)
@@ -6616,9 +6632,8 @@ producer_sync_route_frame_sources(Producer* producer)
 }
 
 static gboolean
-route_frame_tick(gpointer user_data)
+route_frame_tick(RenderRoute* route)
 {
-    RenderRoute* route = user_data;
     Producer* producer = route ? route->producer : NULL;
     if (!producer)
         return G_SOURCE_REMOVE;
