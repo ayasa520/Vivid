@@ -2741,7 +2741,11 @@ function createPropertyVisibility(project, overrides) {
 
   function readProperty(name) {
     const property = properties.get(name);
-    return property && isVisible(property) ? resolvePropertyValue(property, overrides) : undefined;
+    // Web listeners receive all properties, including hidden controls. Scene
+    // bindings instead disable a property when its own condition is false.
+    if (!property || (project.type !== 'web' && !isVisible(property)))
+      return undefined;
+    return resolvePropertyValue(property, overrides);
   }
 
   function isVisible(property) {
