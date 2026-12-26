@@ -133,14 +133,10 @@ gboolean vivid_producer_config_apply_control(VividProducerConfig*  config,
 const VividDisplayPrefs* vivid_producer_config_display_prefs(
     const VividProducerConfig* config,
     const gchar*               display_key);
-const JsonObject* vivid_producer_config_display_project_view(
-    const VividProducerConfig* config,
-    const gchar*               display_key);
 
-gchar* vivid_producer_config_stored_user_properties_json(
-    const VividProducerConfig* config,
-    const gchar*               display_key,
-    const gchar*               project_path);
+const gchar* vivid_display_prefs_project_path(const VividDisplayPrefs* prefs);
+gint vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs);
+gchar* vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs);
 
 gchar* vivid_producer_config_to_json(const VividProducerConfig* config);
 VividApplicationPlaybackRule* vivid_application_playback_rule_new(

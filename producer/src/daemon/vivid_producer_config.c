@@ -161,25 +161,6 @@ replace_saved_projects(VividDisplayPrefs* prefs, JsonObject* source)
     g_list_free(project_paths);
 }
 
-static gchar*
-json_object_member_to_compact_string(JsonObject*  object,
-                                     const gchar* kebab_member,
-                                     const gchar* camel_member)
-{
-    JsonNode* node = NULL;
-
-    if (!object)
-        return g_strdup("{}");
-    if (json_object_has_member(object, kebab_member))
-        node = json_object_get_member(object, kebab_member);
-    else if (camel_member && json_object_has_member(object, camel_member))
-        node = json_object_get_member(object, camel_member);
-    if (!node)
-        return g_strdup("{}");
-
-    return json_to_string(node, FALSE);
-}
-
 static void
 json_object_move_member(JsonObject* destination,
                         JsonObject* source,
@@ -346,8 +327,7 @@ display_prefs_project_is_empty(const VividDisplayPrefs* prefs)
     if (!prefs || !prefs->project)
         return TRUE;
 
-    const gchar* project_path = vivid_json_get_string(prefs->project, "project-path", "");
-    if (project_path && *project_path)
+    if (*vivid_display_prefs_project_path(prefs))
         return FALSE;
 
     if (json_object_has_member(prefs->project, "type"))
@@ -531,67 +511,43 @@ vivid_producer_config_display_prefs(const VividProducerConfig* config,
     return g_hash_table_lookup(config->display_prefs, display_key);
 }
 
-const JsonObject*
-vivid_producer_config_display_project_view(const VividProducerConfig* config,
-                                           const gchar*               display_key)
+const gchar*
+vivid_display_prefs_project_path(const VividDisplayPrefs* prefs)
 {
-    const VividDisplayPrefs* prefs =
-        vivid_producer_config_display_prefs(config, display_key);
-    return prefs ? prefs->project : NULL;
+    return prefs ? vivid_json_get_string(prefs->project, "project-path", "") : "";
+}
+
+gint
+vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs)
+{
+    return prefs
+        ? json_get_int_clamped(prefs->project, "content-fit", VIVID_DISPLAY_PREFS_UNSET, 1, 3)
+        : VIVID_DISPLAY_PREFS_UNSET;
 }
 
 gchar*
-vivid_producer_config_stored_user_properties_json(const VividProducerConfig* config,
-                                                 const gchar*               display_key,
-                                                 const gchar*               project_path)
+vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs)
 {
-    const VividDisplayPrefs* prefs =
-        vivid_producer_config_display_prefs(config, display_key);
-    JsonObject*              entry = NULL;
+    const gchar* path = vivid_display_prefs_project_path(prefs);
+    if (!*path || !json_object_has_member(prefs->saved_projects, path))
+        return NULL;
 
-    if (!prefs || !project_path || !*project_path || !prefs->saved_projects)
-        return g_strdup("{}");
-
-    if (!json_object_has_member(prefs->saved_projects, project_path))
-        return g_strdup("{}");
-
-    entry = json_object_get_object_member(prefs->saved_projects, project_path);
-    return json_object_member_to_compact_string(entry,
-                                                "user-properties",
-                                                "userProperties");
+    JsonObject* entry = json_object_get_object_member(prefs->saved_projects, path);
+    if (!entry)
+        return NULL;
+    JsonNode* node = json_object_get_member(entry, "user-properties");
+    if (!node)
+        node = json_object_get_member(entry, "userProperties");
+    return node ? json_to_string(node, FALSE) : NULL;
 }
 
 static gboolean
 display_prefs_render_contract_changed(const VividDisplayPrefs* previous,
                                       const VividDisplayPrefs* current)
 {
-    const JsonObject* previous_project = previous ? previous->project : NULL;
-    const JsonObject* current_project = current ? current->project : NULL;
-
-    const gchar* previous_project_path =
-        vivid_json_get_string(previous_project, "project-path", "");
-    const gchar* current_project_path =
-        vivid_json_get_string(current_project, "project-path", "");
-    if (g_strcmp0(previous_project_path, current_project_path) != 0)
-        return TRUE;
-
-    const gint previous_content_fit =
-        previous_project
-            ? json_get_int_clamped((JsonObject*)previous_project,
-                                   "content-fit",
-                                   -1,
-                                   -1,
-                                   3)
-            : -1;
-    const gint current_content_fit =
-        current_project
-            ? json_get_int_clamped((JsonObject*)current_project,
-                                   "content-fit",
-                                   -1,
-                                   -1,
-                                   3)
-            : -1;
-    return previous_content_fit != current_content_fit;
+    return g_strcmp0(vivid_display_prefs_project_path(previous),
+                     vivid_display_prefs_project_path(current)) != 0 ||
+        vivid_display_prefs_content_fit(previous) != vivid_display_prefs_content_fit(current);
 }
 
 static gboolean

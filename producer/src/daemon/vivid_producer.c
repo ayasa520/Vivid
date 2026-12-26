@@ -160,7 +160,6 @@ static gboolean client_send_frame(Client* client,
                                    gsize n_fds);
 static const gchar* output_memory_kind_name(OutputMemoryKind kind);
 static void producer_apply_playback_policy(Producer* producer);
-static void producer_apply_config_to_global_renderer(Producer* producer);
 static void producer_apply_config_to_renderers(Producer* producer);
 static void producer_relayout_outputs(Producer* producer);
 static void producer_rebind_all_outputs(Producer* producer);
@@ -168,7 +167,6 @@ static void producer_disconnect_display_clients(Producer* producer,
                                                 Client* exempt);
 static RenderRoute* producer_find_clone_route(Producer* producer);
 static RenderRoute* producer_get_or_create_clone_route(Producer* producer);
-static void producer_render_route_apply_config(RenderRoute* route);
 static gboolean route_send_frame(RenderRoute* route);
 static void route_ensure_frame_source(RenderRoute* route);
 static void route_stop_frame_source(RenderRoute* route);
@@ -339,7 +337,6 @@ producer_independent_route_for_output(Producer* producer, Output* output)
     if (!route) {
         route = producer_render_route_new(producer, FALSE, TRUE);
         route->display_key = g_strdup(output->display_key);
-        producer_render_route_apply_config(route);
     }
     return route;
 }
@@ -366,70 +363,7 @@ producer_get_or_create_clone_route(Producer* producer)
     if (route)
         return route;
 
-    route = producer_render_route_new(producer, TRUE, FALSE);
-    producer_render_route_apply_config(route);
-    return route;
-}
-
-static JsonNode*
-json_object_get_member_alias(const JsonObject* object,
-                             const gchar* kebab_member,
-                             const gchar* camel_member)
-{
-    if (!object)
-        return NULL;
-    if (kebab_member && json_object_has_member((JsonObject*)object, kebab_member))
-        return json_object_get_member((JsonObject*)object, kebab_member);
-    if (camel_member && json_object_has_member((JsonObject*)object, camel_member))
-        return json_object_get_member((JsonObject*)object, camel_member);
-    return NULL;
-}
-
-static const gchar*
-json_object_get_string_alias(const JsonObject* object,
-                             const gchar* kebab_member,
-                             const gchar* camel_member,
-                             const gchar* fallback)
-{
-    JsonNode* node = json_object_get_member_alias(object, kebab_member, camel_member);
-    if (!node || !JSON_NODE_HOLDS_VALUE(node) ||
-        json_node_get_value_type(node) != G_TYPE_STRING)
-        return fallback;
-    const gchar* value = json_node_get_string(node);
-    return value ? value : fallback;
-}
-
-static gint
-json_object_get_int_alias(const JsonObject* object,
-                          const gchar* kebab_member,
-                          const gchar* camel_member,
-                          gint         fallback,
-                          gint         min_value,
-                          gint         max_value)
-{
-    JsonNode* node = json_object_get_member_alias(object, kebab_member, camel_member);
-    if (!node || !JSON_NODE_HOLDS_VALUE(node))
-        return fallback;
-
-    const GType value_type = json_node_get_value_type(node);
-    if (value_type == G_TYPE_INT64 || value_type == G_TYPE_DOUBLE)
-        return CLAMP((gint)json_node_get_double(node), min_value, max_value);
-    if (value_type == G_TYPE_STRING) {
-        const gchar* text = json_node_get_string(node);
-        if (!text)
-            return fallback;
-        gchar* end = NULL;
-        const gint64 parsed = g_ascii_strtoll(text, &end, 10);
-        if (end == text)
-            return fallback;
-        while (end && g_ascii_isspace(*end))
-            end++;
-        if (end && *end != '\0')
-            return fallback;
-        return CLAMP((gint)parsed, min_value, max_value);
-    }
-
-    return fallback;
+    return producer_render_route_new(producer, TRUE, FALSE);
 }
 
 static OutputLayoutParams
@@ -457,18 +391,9 @@ producer_output_layout_params(const Producer* producer, const Output* output)
     if (prefs->rotation != VIVID_DISPLAY_PREFS_UNSET)
         params.transform = (guint32)CLAMP(prefs->rotation, 0, 3);
 
-    const JsonObject* project = prefs->project;
-    if (project) {
-        const gint per_output_fit =
-            json_object_get_int_alias((JsonObject*)project,
-                                      "content-fit",
-                                      "contentFit",
-                                      -1,
-                                      -1,
-                                      3);
-        if (per_output_fit >= 1)
-            params.fillmode = vivid_render_layout_fillmode_from_content_fit(per_output_fit);
-    }
+    const gint fit = vivid_display_prefs_content_fit(prefs);
+    if (fit != VIVID_DISPLAY_PREFS_UNSET)
+        params.fillmode = vivid_render_layout_fillmode_from_content_fit(fit);
 
     return params;
 }
@@ -497,24 +422,11 @@ output_apply_layout(Output* output, const RenderRoute* route)
 }
 
 static gboolean
-per_output_project_has_wallpaper(const JsonObject* per_output)
-{
-    const gchar* project_path =
-        json_object_get_string_alias((JsonObject*)per_output,
-                                     "project-path",
-                                     "projectPath",
-                                     NULL);
-    return project_path && *project_path;
-}
-
-static gboolean
 producer_output_has_wallpaper(const Producer* producer, const Output* output)
 {
-    if (!producer || !output)
-        return FALSE;
-
-    return per_output_project_has_wallpaper(
-        vivid_producer_config_display_project_view(&producer->config, output->display_key));
+    const VividDisplayPrefs* prefs =
+        vivid_producer_config_display_prefs(&producer->config, output->display_key);
+    return *vivid_display_prefs_project_path(prefs) != '\0';
 }
 
 static void
@@ -4321,163 +4233,44 @@ producer_apply_playback_policy(Producer* producer)
 }
 
 static void
-producer_apply_config_to_global_renderer(Producer* producer)
+producer_configure_renderer(Producer* producer,
+                            VividProducerRenderer* renderer,
+                            const gchar* display_key)
 {
-    if (!producer || !producer->renderer)
-        return;
+    const VividDisplayPrefs* prefs =
+        vivid_producer_config_display_prefs(&producer->config, display_key);
+    VividProducerConfig config = producer->config;
+    const gint fit = vivid_display_prefs_content_fit(prefs);
+    if (fit != VIVID_DISPLAY_PREFS_UNSET)
+        config.content_fit = fit;
+    if (prefs)
+        config.mute = vivid_json_get_boolean(prefs->project, "mute", config.mute);
+    config.mute |= producer->policy_muted;
 
-    /*
-     * The root renderer owns GPU discovery, device resolution, state snapshots,
-     * and the primary wallpaper. Keep that scene configured while independent
-     * routes are active; detached per-output routes are reaped by
-     * producer_prune_unused_routes instead of retaining their Vulkan pools.
-     */
-    {
-        VividProducerConfig root_config = producer->config;
-        g_autofree gchar* per_output_project_path = NULL;
-        g_autofree gchar* per_output_user_properties = NULL;
-        Output* primary = producer_primary_output(producer);
-        const gchar* primary_display_key = primary && primary->display_key
-            ? primary->display_key
-            : (producer->config.primary_display_key
-                   ? producer->config.primary_display_key
-                   : "");
-        const JsonObject* per_output =
-            vivid_producer_config_display_project_view(&producer->config,
-                                                       primary ? primary->display_key : NULL);
-        if (per_output) {
-            const gchar* project_path =
-                json_object_get_string_alias(per_output,
-                                             "project-path",
-                                             "projectPath",
-                                             NULL);
-            if (project_path)
-                per_output_project_path = g_strdup(project_path);
-
-            if (project_path && primary && primary->display_key) {
-                per_output_user_properties =
-                    vivid_producer_config_stored_user_properties_json(
-                        &producer->config,
-                        primary->display_key,
-                        project_path);
-            }
-            if (!per_output_user_properties)
-                per_output_user_properties = g_strdup("{}");
-
-            root_config.content_fit =
-                json_object_get_int_alias(per_output,
-                                          "content-fit",
-                                          "contentFit",
-                                          root_config.content_fit,
-                                          1,
-                                          3);
-            root_config.mute =
-                vivid_json_get_boolean(
-                    per_output,
-                    "mute",
-                    vivid_json_get_boolean(per_output,
-                                           "muted",
-                                           root_config.mute));
-        }
-        root_config.mute = root_config.mute || producer->policy_muted;
-        vivid_producer_renderer_apply_config(producer->renderer,
-                                             &root_config,
-                                             per_output_project_path,
-                                             per_output_user_properties);
-        g_message("VividProducer: root renderer config primary-display-key=%s project=%s",
-                  primary_display_key && *primary_display_key
-                      ? primary_display_key
-                      : "(auto)",
-                  per_output_project_path && *per_output_project_path
-                      ? per_output_project_path
-                      : "(none)");
-        RenderRoute* clone_route = producer_find_clone_route(producer);
-        route_resync_configs(clone_route);
-    }
-}
-
-static void
-producer_render_route_apply_config(RenderRoute* route)
-{
-    if (!route || !route->renderer || !route->producer)
-        return;
-
-    /*
-     * Clone mode renders the primary monitor's wallpaper image once; secondary
-     * monitors only cover-crop that image through SET_CONFIG. Independent routes
-     * look up wallpaper bindings by the monitor connector key while still
-     * inheriting global audio, GPU, content-fit, and frame-rate settings.
-     */
-    VividProducerConfig route_config = route->producer->config;
-    g_autofree gchar* per_output_project_path = NULL;
-    g_autofree gchar* per_output_user_properties = NULL;
-    if (!route->clone_route) {
-        const JsonObject* per_output =
-            vivid_producer_config_display_project_view(&route->producer->config,
-                                                       route->display_key);
-        if (per_output) {
-            const gchar* project_path =
-                json_object_get_string_alias(per_output,
-                                             "project-path",
-                                             "projectPath",
-                                             NULL);
-            if (project_path)
-                per_output_project_path = g_strdup(project_path);
-
-            if (project_path) {
-                per_output_user_properties =
-                    vivid_producer_config_stored_user_properties_json(
-                        &route->producer->config,
-                        route->display_key,
-                        project_path);
-            }
-            if (!per_output_user_properties)
-                per_output_user_properties = g_strdup("{}");
-
-            route_config.content_fit =
-                json_object_get_int_alias(per_output,
-                                          "content-fit",
-                                          "contentFit",
-                                          route_config.content_fit,
-                                          1,
-                                          3);
-            /*
-             * Independent render routes inherit global audio by default, but a
-             * display chooser can store a per-output mute flag beside that
-             * output's wallpaper selection. Keep the override local to this
-             * route so muting one monitor does not leak into clone rendering or
-             * other independent monitors.
-             */
-            route_config.mute =
-                vivid_json_get_boolean(
-                    per_output,
-                    "mute",
-                    vivid_json_get_boolean(per_output,
-                                           "muted",
-                                           route_config.mute));
-        }
-    }
-
-    route_config.mute = route_config.mute || route->producer->policy_muted;
-    vivid_producer_renderer_apply_config(route->renderer,
-                                         &route_config,
-                                         per_output_project_path,
-                                         per_output_user_properties);
-
-    route_resync_configs(route);
+    g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
+    vivid_producer_renderer_apply_config(renderer, &config,
+                                          vivid_display_prefs_project_path(prefs),
+                                          properties);
 }
 
 static void
 producer_apply_config_to_renderers(Producer* producer)
 {
-    producer_apply_config_to_global_renderer(producer);
+    /* The root renderer resolves devices and supplies state snapshots in
+     * both modes. Cloned outputs share its primary wallpaper and pool. */
+    const Output* primary = producer_primary_output(producer);
+    producer_configure_renderer(producer, producer->renderer,
+                                primary ? primary->display_key : NULL);
+    route_resync_configs(producer_find_clone_route(producer));
+
     for (guint i = 0; i < producer->routes->len; i++) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
         /* An idle worker must be able to quiesce while its last frames are
-         * still awaiting release. Runtime settings can block on those frames
-         * and are reapplied when the connector is attached again. */
-        if (route->owns_renderer && route->outputs->len > 0)
-            producer_render_route_apply_config(route);
+         * awaiting release. Apply settings once its connector is attached. */
+        if (route->owns_renderer && route->outputs->len > 0) {
+            producer_configure_renderer(producer, route->renderer, route->display_key);
+            route_resync_configs(route);
+        }
     }
 }
 
@@ -6048,7 +5841,7 @@ main(int argc, char** argv)
     }
     /* Keep a configured project dormant until at least one route is attached. */
     producer_apply_playback_policy(&producer);
-    producer_apply_config_to_global_renderer(&producer);
+    producer_apply_config_to_renderers(&producer);
 
     producer.loop = g_main_loop_new(NULL, FALSE);
 

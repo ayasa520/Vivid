@@ -37,6 +37,29 @@ test_display_policy_round_trip(void)
 }
 
 static void
+test_display_project(void)
+{
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, NULL);
+    VividConfigChanges changes;
+    g_autoptr(JsonNode) patch = json_from_string(
+        "{\"perOutputProjects\":{\"DP-1\":{\"projectPath\":\"one\",\"contentFit\":\"2\","
+        "\"savedProjects\":{\"one\":{\"userProperties\":{\"speed\":4}},"
+        "\"two\":{\"user-properties\":{\"speed\":5}}}},\"DP-2\":{\"project-path\":\"one\"}}}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+    const VividDisplayPrefs* first = vivid_producer_config_display_prefs(&config, "DP-1");
+    const VividDisplayPrefs* second = vivid_producer_config_display_prefs(&config, "DP-2");
+    g_assert_cmpstr(vivid_display_prefs_project_path(first), ==, "one");
+    g_assert_cmpint(vivid_display_prefs_content_fit(first), ==, 2);
+    g_autofree gchar* properties = vivid_display_prefs_user_properties_json(first);
+    g_assert_cmpstr(properties, ==, "{\"speed\":4}");
+    g_assert_null(vivid_display_prefs_user_properties_json(second));
+    g_assert_cmpint(vivid_display_prefs_content_fit(second), ==, VIVID_DISPLAY_PREFS_UNSET);
+    vivid_producer_config_clear(&config);
+}
+
+static void
 test_output_changes(void)
 {
     VividProducerConfig config;
@@ -75,6 +98,7 @@ main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
+    g_test_add_func("/config/display-project", test_display_project);
     g_test_add_func("/config/output-changes", test_output_changes);
     return g_test_run();
 }
