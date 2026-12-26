@@ -10,14 +10,23 @@ typedef struct {
     gint peer_fd;
     VividRendererHost* host;
     guint shutdowns;
+    gboolean async_failure;
 } TestBackend;
 
+static gpointer
+fail_on_loader_thread(gpointer data)
+{
+    vivid_renderer_host_report_error(data, VIVID_RENDERER_ERROR_BACKEND_INIT,
+                                     VIVID_RENDERER_STAGE_BACKEND_INIT, "invalid scene");
+    return NULL;
+}
+
 static gboolean
-disconnect_during_init(VividRendererHost* host,
-                       const VividRendererHostInit* init,
-                       guint64 request_id,
-                       gpointer data,
-                       GError** error)
+initialize_backend(VividRendererHost* host,
+                   const VividRendererHostInit* init,
+                   guint64 request_id,
+                   gpointer data,
+                   GError** error)
 {
     (void)init;
     (void)request_id;
@@ -30,6 +39,10 @@ disconnect_during_init(VividRendererHost* host,
         ==, VIVID_RENDERER_TRANSPORT_OK);
     g_assert_cmpuint(hello.header.opcode, ==, VIVID_RENDERER_MSG_HELLO);
     vivid_renderer_packet_clear(&hello);
+    if (backend->async_failure) {
+        g_thread_join(g_thread_new("loader", fail_on_loader_thread, host));
+        return TRUE;
+    }
     close(backend->peer_fd);
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "initialization interrupted");
     return FALSE;
@@ -54,20 +67,20 @@ finish_backend(VividRendererHost* host, gpointer data)
     g_assert_cmpint(fd, ==, -1);
 }
 
-int
-main(void)
+static void
+run_failure(gboolean async_failure)
 {
     gint sockets[2];
     g_assert_cmpint(vivid_renderer_transport_socket_pair(sockets), ==, 0);
-    TestBackend state = { .peer_fd = sockets[0] };
+    TestBackend state = { .peer_fd = sockets[0], .async_failure = async_failure };
     const VividRendererHostBackend backend = {
         .renderer_id = "test",
         .kind = VIVID_RENDERER_KIND_VIDEO,
-        .initialize = disconnect_during_init,
+        .initialize = initialize_backend,
         .shutdown = finish_backend,
     };
 
-    /* Queue INIT before running the host so the disconnect is deterministic. */
+    /* Queue INIT before running the host so the handshake is deterministic. */
     guint8 payload[VIVID_RENDERER_INIT_FIXED_BYTES + 6] = {0};
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_INIT_RENDERER_KIND_OFFSET, backend.kind);
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_INIT_RENDERER_ID_LENGTH_OFFSET, 4);
@@ -82,5 +95,26 @@ main(void)
     gchar* args[] = { "worker", ipc_arg, "--renderer-id=test", "--renderer-instance-id=1", NULL };
     g_assert_cmpint(vivid_renderer_host_run(4, args, &backend, &state), ==, 1);
     g_assert_cmpuint(state.shutdowns, ==, 1);
+    if (async_failure) {
+        VividRendererPacket packet;
+        vivid_renderer_packet_init(&packet);
+        g_assert_cmpint(vivid_renderer_transport_receive(
+            sockets[0], 1, VIVID_RENDERER_DIRECTION_WORKER_TO_DAEMON, &packet),
+            ==, VIVID_RENDERER_TRANSPORT_OK);
+        g_assert_cmpuint(packet.header.opcode, ==, VIVID_RENDERER_MSG_ERROR);
+        g_assert_cmpuint(packet.header.request_id, ==, 0);
+        g_assert_cmpmem(packet.payload + VIVID_RENDERER_ERROR_FIXED_BYTES,
+                        packet.payload_length - VIVID_RENDERER_ERROR_FIXED_BYTES,
+                        "invalid scene", strlen("invalid scene"));
+        vivid_renderer_packet_clear(&packet);
+        close(sockets[0]);
+    }
+}
+
+int
+main(void)
+{
+    run_failure(FALSE);
+    run_failure(TRUE);
     return 0;
 }

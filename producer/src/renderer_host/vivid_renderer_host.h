@@ -97,6 +97,13 @@ gboolean vivid_renderer_host_publish_moved(VividRendererHost* host,
 const gchar* vivid_renderer_host_renderer_id(const VividRendererHost* host);
 guint64 vivid_renderer_host_instance_id(const VividRendererHost* host);
 
+/* Report a fatal asynchronous backend failure from any publishing thread.
+ * The host drains earlier events and sends the diagnostic before shutdown. */
+void vivid_renderer_host_report_error(VividRendererHost* host,
+                                      VividRendererErrorCode code,
+                                      VividRendererLifecycleStage stage,
+                                      const gchar* diagnostic);
+
 /* Parse host-only argv, supervise the IPC loop, and return the process exit code. */
 gint vivid_renderer_host_run(gint argc,
                              gchar** argv,

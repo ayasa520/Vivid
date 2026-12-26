@@ -294,6 +294,12 @@ note_sent_event(VividRendererHost* host, const VividRendererHostEvent* event)
     case VIVID_RENDERER_MSG_QUIESCED:
         host_transition(host, VIVID_RENDERER_HOST_QUIESCED);
         break;
+    case VIVID_RENDERER_MSG_ERROR:
+        /* Only the IPC thread owns the run loop, including when a loader
+         * thread publishes an error while the socket is backpressured. */
+        host->stop_after_flush = TRUE;
+        host->exit_code = 1;
+        break;
     default:
         break;
     }
@@ -445,16 +451,14 @@ vivid_renderer_host_parse_init(const VividRendererPacket* packet,
     return cursor == packet->payload + packet->payload_length;
 }
 
-static gboolean
-enqueue_error(VividRendererHost* host,
-              guint64 request_id,
-              VividRendererErrorCode error_code,
-              VividRendererLifecycleStage stage,
-              const gchar* diagnostic)
+static void
+enqueue_error_locked(VividRendererHost* host,
+                     guint64 request_id,
+                     VividRendererErrorCode error_code,
+                     VividRendererLifecycleStage stage,
+                     const gchar* diagnostic)
 {
-    g_mutex_lock(&host->publish_lock);
     host->accepting_backend_events = FALSE;
-    g_mutex_unlock(&host->publish_lock);
     const gchar* text = diagnostic && *diagnostic ? diagnostic : "renderer host error";
     const gsize text_length = MIN(strlen(text), VIVID_RENDERER_MAX_DIAGNOSTIC_BYTES);
     const gsize payload_length = VIVID_RENDERER_ERROR_FIXED_BYTES + text_length;
@@ -478,12 +482,31 @@ enqueue_error(VividRendererHost* host,
                       0,
                       &event,
                       NULL)) {
-        return FALSE;
+        return;
     }
     enqueue_internal_event(host, event);
-    host->stop_after_flush = TRUE;
-    host->exit_code = 1;
-    return TRUE;
+}
+
+static void
+enqueue_error(VividRendererHost* host,
+              guint64 request_id,
+              VividRendererErrorCode code,
+              VividRendererLifecycleStage stage,
+              const gchar* diagnostic)
+{
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&host->publish_lock);
+    enqueue_error_locked(host, request_id, code, stage, diagnostic);
+}
+
+void
+vivid_renderer_host_report_error(VividRendererHost* host,
+                                 VividRendererErrorCode code,
+                                 VividRendererLifecycleStage stage,
+                                 const gchar* diagnostic)
+{
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&host->publish_lock);
+    if (host->accepting_backend_events)
+        enqueue_error_locked(host, 0, code, stage, diagnostic);
 }
 
 static gboolean
