@@ -742,6 +742,13 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
     timeout = 10
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # Navigation can cancel a preview or close an idle keep-alive socket.
+            return
+
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
@@ -773,11 +780,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", cache_control)
             self.end_headers()
             if size:
-                try:
-                    self.connection.sendfile(source, count=size)
-                except ConnectionError:
-                    # Browsers cancel outstanding previews when the project grid changes.
-                    return
+                self.connection.sendfile(source, count=size)
 
     def _serve_static(self, request_path):
         rel_path = request_path.lstrip("/") or "index.html"
