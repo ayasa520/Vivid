@@ -349,7 +349,6 @@ producer_independent_route_for_output(Producer* producer, Output* output)
         route->display_key = g_strdup(output->display_key);
         producer_render_route_apply_config(route);
     }
-    vivid_route_attach(route, output);
     return route;
 }
 
@@ -606,19 +605,6 @@ producer_output_has_wallpaper(const Producer* producer, const Output* output)
 
     return per_output_project_has_wallpaper(
         vivid_producer_config_display_project_view(&producer->config, output->display_key));
-}
-
-static gboolean
-producer_output_should_be_active(Producer* producer, Output* output)
-{
-    if (!producer || !output)
-        return FALSE;
-
-    if (!producer_uses_clone_routes(producer))
-        return producer_output_has_wallpaper(producer, output);
-
-    Output* primary = producer_primary_output(producer);
-    return primary && producer_output_has_wallpaper(producer, primary);
 }
 
 static void
@@ -2763,180 +2749,88 @@ producer_primary_output(Producer* producer)
 }
 
 static void
-producer_relayout_outputs(Producer* producer)
+output_select_route(Output* output, RenderRoute* route)
 {
-    if (!producer)
+    output->active = route != NULL;
+    if (output->route == route)
         return;
 
-    if (producer_uses_clone_routes(producer)) {
-        if (producer_clone_route_waiting_for_primary(producer)) {
-            /*
-             * Clone mode has a single renderer-visible viewport. If the user
-             * selected a primary consumer output and a secondary monitor happens
-             * to register first, materializing the clone route here would let
-             * that secondary size create the web/CEF page. Some wallpapers cache
-             * window and canvas dimensions at load time, so wait until the
-             * configured primary appears before exposing any renderer contract.
-             */
-            g_debug("VividProducer: clone route waiting for configured "
-                    "primary-display-key=%s registered-outputs=%u declared-outputs=%u",
-                    producer->config.primary_display_key &&
-                        *producer->config.primary_display_key
-                        ? producer->config.primary_display_key
-                        : "(auto)",
-                    producer_registered_output_count(producer),
-                    producer_declared_output_count(producer));
-            return;
-        }
+    if (route)
+        vivid_route_attach(route, output);
+    else
+        vivid_route_detach(output);
+    output->needs_renderer_rebind = output->active;
+    output->needs_renderer_first_frame = FALSE;
+    output->next_renderer_retry_time_usec = 0;
+}
 
-        Output* primary = producer_primary_output(producer);
-        if (!primary)
-            return;
-
-        const gboolean clone_active = producer_output_has_wallpaper(producer, primary);
-        if (!clone_active) {
-            for (guint client_index = 0; client_index < producer->clients->len; client_index++) {
-                Client* client = g_ptr_array_index(producer->clients, client_index);
-                for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
-                    Output* output = g_ptr_array_index(client->outputs, output_index);
-                    if (!output)
-                        continue;
-                    output->active = FALSE;
-                    vivid_route_detach(output);
-                    output->needs_renderer_rebind = FALSE;
-                    output->needs_renderer_first_frame = FALSE;
-                }
-            }
-            producer_prune_unused_routes(producer);
-            return;
-        }
-
-        RenderRoute* route = producer_get_or_create_clone_route(producer);
-        g_autoptr(GArray) sizes = g_array_new(FALSE, FALSE, sizeof(VividRenderSize));
-        for (guint client_index = 0; client_index < producer->clients->len; client_index++) {
-            Client* client = g_ptr_array_index(producer->clients, client_index);
-            for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
-                Output* output = g_ptr_array_index(client->outputs, output_index);
-                if (!output)
-                    continue;
-                output->active = TRUE;
-                const VividRenderSize size = {
-                    .width = output->target_width,
-                    .height = output->target_height,
-                };
-                g_array_append_val(sizes, size);
-            }
-        }
-
-        const VividRenderSize route_size =
-            vivid_render_layout_clone_route_size((VividRenderSize) {
-                                                    .width = primary->target_width,
-                                                    .height = primary->target_height,
-                                                 },
-                                                 (const VividRenderSize*)sizes->data,
-                                                 sizes->len,
-                                                 OUTPUT_MAX_DIMENSION);
-        const gboolean route_changed =
-            route->width != route_size.width ||
-            route->height != route_size.height ||
-            route->scale != primary->scale;
-        route->width = route_size.width;
-        route->height = route_size.height;
-        route->scale = primary->scale;
+static void
+route_apply_layout(RenderRoute* route, const Output* reference)
+{
+    const gboolean resized = route->width != reference->target_width ||
+        route->height != reference->target_height || route->scale != reference->scale;
+    if (resized) {
+        route->width = reference->target_width;
+        route->height = reference->target_height;
+        route->scale = reference->scale;
         vivid_producer_renderer_set_target_extent(route->renderer,
                                                   route->width,
                                                   route->height,
                                                   route->scale);
+    }
 
-        for (guint client_index = 0; client_index < producer->clients->len; client_index++) {
-            Client* client = g_ptr_array_index(producer->clients, client_index);
-            for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
-                Output* output = g_ptr_array_index(client->outputs, output_index);
-                vivid_route_attach(route, output);
-                const gboolean output_changed = output_apply_layout(output, route);
-                if (route_changed || output_changed) {
-                    output->needs_renderer_rebind = TRUE;
-                    output->next_renderer_retry_time_usec = 0;
-                }
-            }
+    /* A new route or extent changes buffer ownership. Rotation, cropping and
+     * placement only affect SET_CONFIG and can reuse the current pool. */
+    for (guint i = 0; i < route->outputs->len; i++) {
+        Output* output = g_ptr_array_index(route->outputs, i);
+        output_apply_layout(output, route);
+        if (resized) {
+            output->needs_renderer_rebind = TRUE;
+            output->next_renderer_retry_time_usec = 0;
         }
+    }
+}
 
-        g_debug("VividProducer: clone route=%u primary-consumer=%u size=%ux%u "
-                "outputs=%u changed=%s",
-                route->route_id,
-                primary->consumer_output_id,
-                route->width,
-                route->height,
-                sizes->len,
-                route_changed ? "true" : "false");
-        producer_prune_unused_routes(producer);
-        producer_sync_route_frame_sources(producer);
+static void
+producer_relayout_outputs(Producer* producer)
+{
+    const gboolean clone = producer_uses_clone_routes(producer);
+    /* Wait for the selected primary before creating a worker. Some web
+     * wallpapers cache the initial viewport when the page loads. */
+    if (clone && producer_clone_route_waiting_for_primary(producer)) {
+        g_debug("VividProducer: clone route waiting for primary-display-key=%s "
+                "registered-outputs=%u declared-outputs=%u",
+                producer->config.primary_display_key,
+                producer_registered_output_count(producer),
+                producer_declared_output_count(producer));
         return;
     }
 
-    for (guint client_index = 0; client_index < producer->clients->len; client_index++) {
-        Client* client = g_ptr_array_index(producer->clients, client_index);
-        for (guint output_index = 0; client && output_index < client->outputs->len; output_index++) {
-            Output* output = g_ptr_array_index(client->outputs, output_index);
-            if (!producer_output_should_be_active(producer, output)) {
-                if (output->active || output->route) {
-                    g_message("VividProducer: independent output inactive "
-                              "output=%u consumer-output=%u display-key=%s "
-                              "old-route=%u has-wallpaper=%s",
-                              output->output_id,
-                              output->consumer_output_id,
-                              output->display_key && *output->display_key
-                                  ? output->display_key
-                                  : "(none)",
-                              output->route ? output->route->route_id : 0,
-                              producer_output_has_wallpaper(producer, output)
-                                  ? "true"
-                                  : "false");
-                }
-                output->active = FALSE;
-                vivid_route_detach(output);
-                output->needs_renderer_rebind = FALSE;
-                output->needs_renderer_first_frame = FALSE;
-                continue;
-            }
-            output->active = TRUE;
-            RenderRoute* previous_route = output->route;
-            RenderRoute* route = producer_independent_route_for_output(producer, output);
-            const gboolean route_changed =
-                route->width != output->target_width ||
-                route->height != output->target_height ||
-                route->scale != output->scale ||
-                route != previous_route;
-            route->width = output->target_width;
-            route->height = output->target_height;
-            route->scale = output->scale;
-            vivid_producer_renderer_set_target_extent(route->renderer,
-                                                      route->width,
-                                                      route->height,
-                                                      route->scale);
-            const gboolean output_changed = output_apply_layout(output, route);
-            if (route_changed || output_changed) {
-                output->needs_renderer_rebind = TRUE;
-                output->next_renderer_retry_time_usec = 0;
-                g_message("VividProducer: independent output relayout marked rebind "
-                          "output=%u consumer-output=%u display-key=%s route=%u "
-                          "route-changed=%s output-changed=%s target=%ux%u route=%ux%u "
-                          "scale=%.3f",
-                          output->output_id,
-                          output->consumer_output_id,
-                          output->display_key && *output->display_key
-                              ? output->display_key
-                              : "(none)",
-                          route->route_id,
-                          route_changed ? "true" : "false",
-                          output_changed ? "true" : "false",
-                          output->target_width,
-                          output->target_height,
-                          route->width,
-                          route->height,
-                          route->scale);
-            }
+    Output* primary = clone ? producer_primary_output(producer) : NULL;
+    RenderRoute* shared = primary && producer_output_has_wallpaper(producer, primary)
+        ? producer_get_or_create_clone_route(producer)
+        : NULL;
+    for (guint i = 0; i < producer->clients->len; i++) {
+        Client* client = g_ptr_array_index(producer->clients, i);
+        for (guint j = 0; j < client->outputs->len; j++) {
+            Output* output = g_ptr_array_index(client->outputs, j);
+            RenderRoute* route = shared;
+            if (!clone && producer_output_has_wallpaper(producer, output))
+                route = producer_independent_route_for_output(producer, output);
+            output_select_route(output, route);
         }
+    }
+
+    /* Set the extent once per worker. Multiple clients can subscribe to the
+     * same connector, each with its own destination rectangle. */
+    for (guint i = 0; i < producer->routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(producer->routes, i);
+        if (route->outputs->len == 0)
+            continue;
+        const Output* reference = route->clone_route
+            ? primary
+            : g_ptr_array_index(route->outputs, 0);
+        route_apply_layout(route, reference);
     }
     producer_prune_unused_routes(producer);
     producer_sync_route_frame_sources(producer);
@@ -5436,8 +5330,6 @@ handle_update_output(Client* client, const guint8* body, gsize body_len)
         producer_relayout_outputs(client->producer);
         producer_apply_config_to_renderers(client->producer);
         producer_apply_playback_policy(client->producer);
-        output->needs_renderer_rebind = TRUE;
-        output->next_renderer_retry_time_usec = 0;
         client_evaluate_window_policy(client);
     } else if (output->route && output->register_transform != previous_transform &&
                output_apply_layout(output, output->route)) {

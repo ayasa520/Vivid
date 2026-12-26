@@ -267,18 +267,3 @@ vivid_render_layout_display_point_to_texture(const VividRenderLayout* layout,
     *out_tex_x = src->x + CLAMP(nx, 0.0, 1.0) * src->width;
     *out_tex_y = src->y + CLAMP(ny, 0.0, 1.0) * src->height;
 }
-
-VividRenderSize
-vivid_render_layout_clone_route_size(VividRenderSize        primary,
-                                     const VividRenderSize* outputs,
-                                     guint                  n_outputs,
-                                     guint32                max_dimension)
-{
-    (void)outputs;
-    (void)n_outputs;
-
-    max_dimension = MAX(max_dimension, 1u);
-    primary.width = CLAMP(primary.width, 1u, max_dimension);
-    primary.height = CLAMP(primary.height, 1u, max_dimension);
-    return primary;
-}

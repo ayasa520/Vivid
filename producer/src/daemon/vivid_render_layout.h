@@ -57,9 +57,4 @@ void vivid_render_layout_display_point_to_texture(const VividRenderLayout* layou
                                                   gdouble*                 out_tex_x,
                                                   gdouble*                 out_tex_y);
 
-VividRenderSize vivid_render_layout_clone_route_size(VividRenderSize        primary,
-                                                     const VividRenderSize* outputs,
-                                                     guint                  n_outputs,
-                                                     guint32                max_dimension);
-
 #endif
