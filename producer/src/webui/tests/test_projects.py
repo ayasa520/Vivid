@@ -3,11 +3,90 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 import vivid_webui_server as webui
 
 
 class WallpaperSettingsTest(unittest.TestCase):
+    def test_snapshot_allows_next_edit_before_first_frame_error(self):
+        key = webui.J["CONTROL_ENVELOPE"]
+        applied = mock.Mock()
+
+        def response(opcode, request, **fields):
+            fields[key["requestId"]] = request
+            body = webui.encode_control_frame(opcode, fields)[webui.FRAME_HEADER_BYTES:]
+            return webui.EVT_CONTROL, body
+
+        def replies():
+            yield webui.EVT_WELCOME, b""
+            yield response(webui.CONTROL_STATE_SNAPSHOT, 7)
+            applied.assert_not_called()
+            yield response(webui.CONTROL_STATE_SNAPSHOT, 9)
+            applied.assert_called_once_with()
+            yield response(webui.CONTROL_ERROR, 8, **{key["message"]: "missing scene"})
+
+        with mock.patch.object(webui.socket, "socket") as connection, mock.patch.object(
+            webui.select, "select", return_value=([], [], [])
+        ), mock.patch.object(webui, "read_frame", side_effect=replies()):
+            with self.assertRaisesRegex(RuntimeError, "missing scene"):
+                webui.producer_control("unused", webui.CONTROL_SET_STATE,
+                                       {key["requestId"]: 8}, on_applied=applied)
+            connection.return_value.__enter__.return_value.sendall.assert_called_with(
+                webui.encode_control_frame(webui.CONTROL_GET_STATE, {key["requestId"]: 9}))
+
+    def test_mute_preserves_latest_selection_and_saved_properties(self):
+        key = webui.PER_OUTPUT_PROJECTS
+        original = {"project-path": "lake", "saved-projects": {"lake": {"speed": 3}}}
+        state = {"global": {key: {"panel": original}}, "outputs": [{"displayKey": "panel"}]}
+        patch = webui.wallpaper_update_patch("mute", {"displayKey": "panel", "mute": True}, state)
+        self.assertEqual(patch[key]["panel"], {**original, "mute": True})
+        self.assertNotIn("mute", original)
+
+    def test_selection_saves_pending_edit_for_its_own_output(self):
+        key = webui.PER_OUTPUT_PROJECTS
+        state = {"global": {key: {"panel": {"saved-projects": {"/old": {"meta": 7}}}}}}
+        edit = {"displayKey": "panel", "projectPath": "/old", "projectType": "scene",
+                "properties": {"rate": 2}}
+        for output, path in (("panel", "/new"), ("panel", "/old"), ("other", "/new")):
+            patch = webui.wallpaper_select_patch(state, output, path, "scene", {"rate": 4}, edit)
+            entry = patch[key][output]
+            self.assertEqual(entry["project-path"], path)
+            saved = entry["saved-projects"]
+            self.assertEqual(saved[path]["user-properties"], {"rate": 4})
+            if output == "other":
+                self.assertNotIn("/old", saved)
+            elif path == "/new":
+                self.assertEqual(saved["/old"]["user-properties"], {"rate": 2})
+                self.assertEqual(saved["/old"]["meta"], 7)
+        self.assertEqual(state["global"][key]["panel"]["saved-projects"]["/old"], {"meta": 7})
+
+    def test_renderer_error_reaches_wallpaper_selection(self):
+        def response(opcode, request, **fields):
+            fields[webui.J["CONTROL_ENVELOPE"]["requestId"]] = request
+            body = webui.encode_control_frame(opcode, fields)[webui.FRAME_HEADER_BYTES:]
+            return webui.EVT_CONTROL, body
+
+        hello = (webui.EVT_WELCOME, b"")
+        key = webui.J["CONTROL_ENVELOPE"]
+        request = {key["requestId"]: 8}
+        missing = "missing file: /assets/fonts/scene.ttf"
+        replies = [
+            hello,
+            response(webui.CONTROL_ERROR, 7, **{key["message"]: "unrelated"}),
+            response(webui.CONTROL_ACK, 8),
+            hello,
+            response(webui.CONTROL_ERROR, 8, **{key["message"]: missing}),
+        ]
+        with mock.patch.object(webui.socket, "socket"), mock.patch.object(
+            webui, "read_frame", side_effect=replies
+        ):
+            result = webui.producer_control("unused", webui.CONTROL_SET_STATE, request)
+            self.assertEqual(result["opcode"], webui.CONTROL_ACK)
+            with self.assertRaisesRegex(RuntimeError, "missing file: /assets/fonts/scene") as error:
+                webui.producer_control("unused", webui.CONTROL_SET_STATE, request)
+            self.assertIn(missing, str(error.exception))
+
     def test_edit_and_select_preserve_other_projects_and_outputs(self):
         key = webui.PER_OUTPUT_PROJECTS
         state = {"global": {key: {
@@ -48,6 +127,21 @@ class StandaloneLibraryTest(unittest.TestCase):
         (path / "scene.pkg").write_bytes(b"sample")
         return path
 
+    def test_scene_requires_a_document_or_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder).resolve()
+            manifest = root / "project.json"
+            manifest.write_text(json.dumps({"type": "scene"}))
+            self.assertEqual(webui.list_projects(root), [])
+            manifest.write_text(json.dumps({"type": "", "file": "scene.json"}))
+            self.assertEqual(webui.list_projects(root), [])
+            (root / "scene.pkg").write_bytes(b"sample")
+            self.assertEqual(webui.load_project(root)["entryPath"], str(root / "scene.pkg"))
+            (root / "scene.json").write_text("{}")
+            project = webui.load_project(root)
+            self.assertEqual(project["type"], "scene")
+            self.assertEqual(project["entryPath"], str(root / "scene.json"))
+
     def test_workshop_library_without_installed_assets(self):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder).resolve()
@@ -57,6 +151,20 @@ class StandaloneLibraryTest(unittest.TestCase):
             self.assertEqual(webui.wallpaper_engine_project_roots(root), [str(workshop)])
             for selection in (root, workshop, project):
                 self.assertEqual([p["path"] for p in webui.list_projects(selection)], [str(project)])
+
+    def test_project_and_collection_inside_a_steam_library(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder).resolve()
+            (root / "steamapps" / "common" / "wallpaper_engine").mkdir(parents=True)
+            workshop = root / "steamapps" / "workshop" / "content" / "431960"
+            project = self.make_scene(workshop / "42")
+            self.make_scene(workshop / "43")
+            loose = self.make_scene(root / "external" / "loose")
+            local = self.make_scene(root / "steamapps" / "local-scenes" / "sample")
+            for selection, expected in ((project, project), (loose, loose), (loose.parent, loose),
+                                        (local.parent, local)):
+                self.assertEqual([p["path"] for p in webui.list_projects(selection)], [str(expected)])
+            self.assertEqual(webui.normalize_library_root_path(workshop), str(root))
 
     def test_direct_project_hides_its_embedded_video(self):
         with tempfile.TemporaryDirectory() as folder:

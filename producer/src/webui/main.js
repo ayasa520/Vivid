@@ -46,11 +46,13 @@ const app = {
   projectByPath: new Map(),
   browserFilterState: null,
   selectedProject: null,
+  selectionRequest: 0,
   selectedOverrides: {},
   propertySections: [],
   settingControls: new Map(),
   configTimers: new Map(),
   propertyTimer: 0,
+  pendingPropertyEdit: null,
   projectCards: new Map(),
   projectRenderHandle: null,
   stateOutputDirty: true,
@@ -2195,15 +2197,28 @@ function setPrimaryDisplay(displayKey) {
   syncSelectedProjectFromState();
 }
 
-function togglePerOutputMute(displayKey) {
+async function togglePerOutputMute(displayKey) {
   if (!displayKey)
     return;
-  const projects = {...perOutputProjects()};
-  projects[displayKey] = {
-    ...perOutputEntryByKey(displayKey),
-    mute: !perOutputMuted(displayKey),
-  };
-  displayPatch({'per-output-projects': projects});
+  const previous = perOutputEntryByKey(displayKey);
+  const mute = !perOutputMuted(displayKey);
+  const entry = {...previous, mute};
+  app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: entry};
+  renderDisplayModal();
+  updateStateOutput();
+  try {
+    await requestJson('/api/wallpaper/mute', {
+      method: 'POST',
+      body: JSON.stringify({displayKey, mute}),
+    });
+  } catch (error) {
+    if (perOutputEntryByKey(displayKey) === entry) {
+      app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: previous};
+      renderDisplayModal();
+      updateStateOutput();
+      setStatus(error.message, 'error');
+    }
+  }
 }
 
 async function removeWallpaperForCurrentDisplay() {
@@ -2211,12 +2226,20 @@ async function removeWallpaperForCurrentDisplay() {
   if (!displayKey)
     return;
 
+  const request = ++app.selectionRequest;
+  if (app.pendingPropertyEdit?.displayKey === displayKey) {
+    window.clearTimeout(app.propertyTimer);
+    app.propertyTimer = 0;
+    app.pendingPropertyEdit = null;
+  }
   setLocalizedStatus('status.removingWallpaper', 'working');
   try {
     await requestJson('/api/wallpaper/remove', {
       method: 'POST',
       body: JSON.stringify({displayKey}),
     });
+    if (request !== app.selectionRequest)
+      return;
     const projects = {...perOutputProjects()};
     delete projects[displayKey];
     app.global['per-output-projects'] = projects;
@@ -2227,7 +2250,8 @@ async function removeWallpaperForCurrentDisplay() {
     syncSelectedProjectFromState();
     renderDisplayModal();
   } catch (error) {
-    setStatus(error.message, 'error');
+    if (request === app.selectionRequest)
+      setStatus(error.message, 'error');
   }
 }
 
@@ -2798,36 +2822,56 @@ function hexToColorString(hex, defaultValue) {
   return components.map(component => Number(component.toFixed(6))).join(' ');
 }
 
-async function sendWallpaperProperties() {
-  if (!app.selectedProject)
-    return;
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  const payload = buildUserPropertyPayload(app.selectedProject, app.selectedOverrides);
-  setStoredPayloadForProject(displayKey, app.selectedProject, payload);
-  setLocalizedStatus('status.applyingProperties', 'working');
+function ownsWallpaperSelection(request, displayKey, project) {
+  return request === app.selectionRequest && app.selectedProject?.path === project.path &&
+    displayKey === outputDisplayKey(wallpaperTargetOutput());
+}
+
+function wallpaperPropertyPayload(edit) {
+  const {displayKey, project, overrides} = edit;
+  const properties = buildUserPropertyPayload(project, overrides);
+  setStoredPayloadForProject(displayKey, project, properties);
+  return {displayKey, projectPath: project.path, wallpaperId: project.path, projectType: project.type, properties};
+}
+
+async function sendWallpaperProperties(edit) {
+  const isCurrent = () => app.pendingPropertyEdit === edit &&
+    ownsWallpaperSelection(edit.request, edit.displayKey, edit.project);
+  const payload = wallpaperPropertyPayload(edit);
+  if (isCurrent())
+    setLocalizedStatus('status.applyingProperties', 'working');
   try {
     await requestJson('/api/wallpaper/properties', {
       method: 'POST',
-      body: JSON.stringify({
-        projectPath: app.selectedProject.path,
-        wallpaperId: app.selectedProject.path,
-        projectType: app.selectedProject.type,
-        displayKey,
-        properties: payload,
-      }),
+      body: JSON.stringify(payload),
     });
-    setLocalizedStatus('status.propertiesApplied', 'ok');
+    if (isCurrent())
+      setLocalizedStatus('status.propertiesApplied', 'ok');
   } catch (error) {
-    setStatus(error.message, 'error');
+    if (isCurrent())
+      setStatus(error.message, 'error');
+  } finally {
+    if (app.pendingPropertyEdit === edit)
+      app.pendingPropertyEdit = null;
   }
 }
 
 function scheduleWallpaperPropertyUpdate() {
-  if (app.propertyTimer)
+  if (!app.selectedProject)
+    return;
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  if (app.propertyTimer) {
     window.clearTimeout(app.propertyTimer);
+    if (app.pendingPropertyEdit.displayKey !== displayKey)
+      sendWallpaperProperties(app.pendingPropertyEdit);
+  }
+  const edit = {
+    displayKey, project: app.selectedProject, overrides: app.selectedOverrides, request: app.selectionRequest,
+  };
+  app.pendingPropertyEdit = edit;
   app.propertyTimer = window.setTimeout(() => {
     app.propertyTimer = 0;
-    sendWallpaperProperties();
+    sendWallpaperProperties(edit);
   }, 140);
 }
 
@@ -3021,6 +3065,17 @@ function updateActiveProjectCard(projectPath = activeProjectPath()) {
 
 async function selectProject(project, {openInspector = false} = {}) {
   const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  const request = ++app.selectionRequest;
+  // An edit still in the debounce window belongs to the previous project.
+  // Save it in the selection patch so a second state change cannot interrupt
+  // the new renderer while it is preparing its first frame.
+  let previousEdit;
+  if (app.pendingPropertyEdit && app.pendingPropertyEdit.displayKey === displayKey) {
+    window.clearTimeout(app.propertyTimer);
+    app.propertyTimer = 0;
+    previousEdit = wallpaperPropertyPayload(app.pendingPropertyEdit);
+    app.pendingPropertyEdit = null;
+  }
 
   app.selectedProject = project;
   app.selectedOverrides = storedOverridesForProject(displayKey, project);
@@ -3043,12 +3098,18 @@ async function selectProject(project, {openInspector = false} = {}) {
         projectType: project.type,
         displayKey,
         properties: payload,
+        previousEdit,
       }),
     });
+    // A superseded load can fail after the next project's first frame.
+    // Only the current request owns the selection status and settings.
+    if (!ownsWallpaperSelection(request, displayKey, project))
+      return;
     setLocalizedStatus('status.wallpaperSelected', 'ok');
     populateSettings();
   } catch (error) {
-    setStatus(error.message, 'error');
+    if (ownsWallpaperSelection(request, displayKey, project))
+      setStatus(error.message, 'error');
   }
 }
 

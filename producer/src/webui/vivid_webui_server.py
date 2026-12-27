@@ -5,12 +5,15 @@ import json
 import mimetypes
 import os
 import pathlib
+import select
 import socket
 import struct
+import threading
 import time
 import urllib.parse
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from vivid_protocol_codec import pack_control_header
@@ -150,7 +153,7 @@ def decode_control(body):
     }
 
 
-def producer_control(socket_path, control_opcode, payload=None):
+def producer_control(socket_path, control_opcode, payload=None, *, on_applied=None):
     payload = dict(payload or {})
     request_id = int(payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0)
     if request_id <= 0:
@@ -173,10 +176,20 @@ def producer_control(socket_path, control_opcode, payload=None):
             raise RuntimeError(f"expected WELCOME, got opcode {opcode}")
 
         sock.sendall(encode_control_frame(control_opcode, payload))
+        snapshot_id = None
         if control_opcode == CONTROL_SET_STATE:
             # The producer waits for every renderer's first frame before replying.
             # Allow the three 60 s startup stages plus worker shutdown and HELLO.
             sock.settimeout(3 * 60 + 20)
+            if on_applied is not None and not select.select([sock], [], [], 0.01)[0]:
+                # Commands on one connection are applied in order. A snapshot
+                # after the write confirms that later editors can read its
+                # changes, even while the renderer is preparing its first frame.
+                # The original ACK/error still belongs to this HTTP request.
+                snapshot_id = request_id % 0xFFFFFFFFFFFFFFFF + 1
+                sock.sendall(encode_control_frame(CONTROL_GET_STATE, {
+                    J["CONTROL_ENVELOPE"]["requestId"]: snapshot_id,
+                }))
 
         for _ in range(32):
             opcode, body = read_frame(sock)
@@ -187,8 +200,15 @@ def producer_control(socket_path, control_opcode, payload=None):
             if control["opcode"] not in (CONTROL_STATE_SNAPSHOT, CONTROL_ACK, CONTROL_ERROR):
                 continue
             response_payload = control.get("payload") or {}
-            if int(response_payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0) not in (0, request_id):
+            response_id = int(response_payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0)
+            if response_id == snapshot_id and control["opcode"] == CONTROL_STATE_SNAPSHOT:
+                on_applied()
+                snapshot_id = None
                 continue
+            if response_id not in (0, request_id):
+                continue
+            if control["opcode"] == CONTROL_ERROR:
+                raise RuntimeError(producer_control_error_text(control))
             return control
 
         raise TimeoutError("producer did not return a control response")
@@ -348,13 +368,61 @@ def wallpaper_properties_patch(state, display_key, project_path, project_type, p
     return {PER_OUTPUT_PROJECTS: projects}
 
 
-def wallpaper_select_patch(state, display_key, project_path, project_type, properties):
+def wallpaper_select_patch(state, display_key, project_path, project_type, properties, previous_edit=None):
     patch = wallpaper_properties_patch(state, display_key, project_path, project_type, properties)
     entry = patch[PER_OUTPUT_PROJECTS][display_key]
+    edit = json_object(previous_edit)
+    previous_path = edit.get("projectPath")
+    if (edit.get("displayKey") == display_key and isinstance(previous_path, str)
+            and previous_path and previous_path != project_path):
+        # Preserve metadata in the same snapshot as the selection. Never let
+        # an older edit replace the properties of the newly selected project.
+        previous = json_object(entry[SAVED_PROJECTS].get(previous_path)).copy()
+        if edit.get("projectType"):
+            previous["project-type"] = edit["projectType"]
+        previous["user-properties"] = json_object(edit.get("properties"))
+        entry[SAVED_PROJECTS][previous_path] = previous
     entry["project-path"] = project_path
     if project_type:
         entry["project-type"] = project_type
     return patch
+
+
+def wallpaper_update_patch(action, request, state):
+    display_key = per_output_target_key(request, state)
+    if action == "remove":
+        return per_output_projects_remove_patch(state, display_key)
+    if action == "mute":
+        muted = request.get("mute")
+        if not isinstance(muted, bool):
+            raise ValueError("mute must be a boolean")
+        projects = per_output_projects(state).copy()
+        entry = json_object(projects.get(display_key)).copy()
+        entry["mute"] = muted
+        entry.pop("muted", None)
+        projects[display_key] = entry
+        return {PER_OUTPUT_PROJECTS: projects}
+
+    path = request.get("projectPath") or request.get("path") or ""
+    if not path:
+        raise ValueError("projectPath is required")
+    project_type = request.get("projectType") or request.get("type") or ""
+    properties = request.get("properties")
+    if action == "properties":
+        return wallpaper_properties_patch(state, display_key, path, project_type, properties)
+
+    if action != "select":
+        raise ValueError("Invalid wallpaper action")
+    if properties is None:
+        stored = stored_project_entry(state, display_key, path)
+        properties = stored.get("user-properties")
+        if properties is None:
+            properties = stored.get("userProperties")
+        if not project_type:
+            project_type = (stored.get("project-type") or stored.get("projectType")
+                            or stored.get("type") or "")
+    return wallpaper_select_patch(state, display_key, path, project_type, properties,
+                                  request.get("previousEdit"))
 
 
 def is_local_video(path):
@@ -378,13 +446,21 @@ def normalize_library_root_path(path):
     except OSError:
         current = current.absolute()
 
-    if is_local_video(current):
+    if is_local_video(current) or (current / "project.json").is_file():
         return str(current)
 
     probe = current
     while True:
         if has_wallpaper_engine_install(str(probe)):
-            return str(probe)
+            # Only a selection inside Steam's layout identifies its library.
+            # A separate project collection can live on the same drive.
+            parts = tuple(part.lower() for part in current.relative_to(probe).parts)
+            for layout in (("steamapps", "common", "wallpaper_engine"),
+                           ("steamapps", "workshop", "content", WALLPAPER_ENGINE_WORKSHOP_APP_ID)):
+                depth = min(len(parts), len(layout))
+                if parts[:depth] == layout[:depth]:
+                    return str(probe)
+            return str(current)
         if probe.parent == probe:
             break
         probe = probe.parent
@@ -668,7 +744,7 @@ def load_project(path):
     entry_path = resolve_regular_file(path, entry)
     if project_type == "scene" and not entry_path:
         entry_path = resolve_regular_file(path, "scene.pkg")
-    if entry and not entry_path and project_type != "scene":
+    if not entry_path and (entry or project_type == "scene"):
         return None
 
     return project_metadata(path, manifest, project_type, entry, entry_path,
@@ -754,6 +830,7 @@ def validate_remote_image_url(url):
 
 class VividWebUIHandler(BaseHTTPRequestHandler):
     server_version = "VividWebUI/0.1"
+    _wallpaper_lock = threading.Lock()
     # Reuse browser connections across a grid of previews. Keep short JSON
     # replies prompt and release each connection's worker after an idle period.
     protocol_version = "HTTP/1.1"
@@ -936,107 +1013,20 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
 
-        if request_path == "/api/wallpaper/select":
+        if request_path in ("/api/wallpaper/select", "/api/wallpaper/properties",
+                            "/api/wallpaper/remove", "/api/wallpaper/mute"):
             try:
                 request = self._read_json_body()
-                project_path = request.get("projectPath") or request.get("path") or ""
-                if not project_path:
-                    raise ValueError("projectPath is required")
-
-                _control, state = self._producer_state()
-                target_key = per_output_target_key(request, state)
-                if not target_key:
-                    raise ValueError("No display output is available for wallpaper selection")
-
-                project_type = request.get("projectType") or request.get("type") or ""
-                properties = request.get("properties")
-                properties_source = "request"
-                if properties is None:
-                    stored = stored_project_entry(state, target_key, project_path)
-                    properties = stored.get("user-properties")
-                    if properties is None:
-                        properties = stored.get("userProperties")
-                    if not project_type:
-                        project_type = (
-                            stored.get("project-type")
-                            or stored.get("projectType")
-                            or stored.get("type")
-                            or ""
-                        )
-                    properties_source = "saved-projects"
-                properties = json_object(properties)
-
-                print(
-                    "VividWebUI: wallpaper select "
-                    f"display={target_key} project={project_path} "
-                    f"properties-source={properties_source} "
-                    f"count={len(properties)}",
-                    flush=True,
-                )
-                control = producer_control(
-                    self.server.socket_path,
-                    CONTROL_SET_STATE,
-                    wallpaper_select_patch(
-                        state,
-                        target_key,
-                        project_path,
-                        project_type,
-                        properties,
-                    ),
-                )
-                self._send_json(200, {"ok": True, "control": control})
-            except Exception as error:
-                self._send_json(502, {"ok": False, "error": str(error)})
-            return
-
-        if request_path == "/api/wallpaper/remove":
-            try:
-                request = self._read_json_body()
-                _control, state = self._producer_state()
-                target_key = per_output_target_key(request, state)
-                if not target_key:
-                    raise ValueError("No display output is available for wallpaper removal")
-
-                control = producer_control(
-                    self.server.socket_path,
-                    CONTROL_SET_STATE,
-                    per_output_projects_remove_patch(state, target_key),
-                )
-                self._send_json(200, {"ok": True, "control": control})
-            except Exception as error:
-                self._send_json(502, {"ok": False, "error": str(error)})
-            return
-
-        if request_path == "/api/wallpaper/properties":
-            try:
-                request = self._read_json_body()
-                project_path = request.get("projectPath") or request.get("path") or ""
-                properties = json_object(request.get("properties"))
-                _control, state = self._producer_state()
-                target_key = per_output_target_key(request, state)
-                if not target_key:
-                    raise ValueError("No display output is available for wallpaper properties")
-
-                project_type = request.get("projectType") or request.get("type") or ""
-                if not project_path:
-                    raise ValueError("projectPath is required")
-                print(
-                    "VividWebUI: wallpaper properties "
-                    f"display={target_key} project={project_path} "
-                    f"count={len(properties)}",
-                    flush=True,
-                )
-                control = producer_control(
-                    self.server.socket_path,
-                    CONTROL_SET_STATE,
-                    wallpaper_properties_patch(
-                        state,
-                        target_key,
-                        project_path,
-                        project_type,
-                        properties,
-                    ),
-                )
+                action = request_path.rsplit("/", 1)[1]
+                # Each patch replaces the complete per-output table. Protect the
+                # snapshot and its write together, without holding the lock for a
+                # slow HTTP client or waiting for an unrelated first frame.
+                with ExitStack() as update:
+                    update.enter_context(self._wallpaper_lock)
+                    _control, state = self._producer_state()
+                    patch = wallpaper_update_patch(action, request, state)
+                    control = producer_control(self.server.socket_path, CONTROL_SET_STATE, patch,
+                                               on_applied=update.close)
                 self._send_json(200, {"ok": True, "control": control})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})

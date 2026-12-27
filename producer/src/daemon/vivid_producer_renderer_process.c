@@ -191,6 +191,7 @@ resolve_project_target(const gchar* project_path)
             const gchar* entry = json_object_has_member(object, "file")
                 ? json_object_get_string_member(object, "file")
                 : NULL;
+            const gboolean infer_type = !type || !*type;
             g_autofree gchar* entry_path = project_entry_path(project_path, entry);
             if (type && g_ascii_strcasecmp(type, "video") == 0 && entry_path) {
                 target.kind = VIVID_PROJECT_VIDEO;
@@ -199,10 +200,10 @@ resolve_project_target(const gchar* project_path)
                 target.kind = VIVID_PROJECT_WEB;
                 target.resource_path = g_strdup(project_path);
             } else if ((type && g_ascii_strcasecmp(type, "scene") == 0) ||
-                       (!type && entry_path && path_is_scene_entry(entry_path))) {
+                       (infer_type && entry_path && path_is_scene_entry(entry_path))) {
                 target.kind = VIVID_PROJECT_SCENE;
                 target.resource_path = g_strdup(project_path);
-            } else if (!type && entry_path && path_is_web_entry(entry_path)) {
+            } else if (infer_type && entry_path && path_is_web_entry(entry_path)) {
                 target.kind = VIVID_PROJECT_WEB;
                 target.resource_path = g_strdup(project_path);
             }
