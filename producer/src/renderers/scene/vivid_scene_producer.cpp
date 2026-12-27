@@ -70,7 +70,6 @@ struct SceneDmaBufRequest {
 
 struct _VividSceneProducer
 {
-    std::unique_ptr<wallpaper::SceneWallpaper> scene;
     SceneProject project;
     std::string project_dir;
     std::string user_properties_json;
@@ -124,6 +123,10 @@ struct _VividSceneProducer
     bool logged_waiting_for_swapchain { false };
     bool logged_swapchain_type_mismatch { false };
     bool logged_empty_swapchain_handles { false };
+
+    // Destroy the scene first so its workers finish while the borrowed GPU
+    // identifiers and the rest of the producer state are still alive.
+    std::unique_ptr<wallpaper::SceneWallpaper> scene;
 };
 
 namespace
