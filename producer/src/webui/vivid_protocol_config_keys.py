@@ -64,6 +64,15 @@ GFX_ANTIALIASING_CAMEL = "gfxAntialiasing"
 GFX_TEXTURE_RESOLUTION = "gfx-texture-resolution"
 GFX_TEXTURE_RESOLUTION_CAMEL = "gfxTextureResolution"
 
+VIDEO_UPSCALE = "video-upscale"
+VIDEO_UPSCALE_CAMEL = "videoUpscale"
+
+SCENE_VIDEO_UPSCALE = "scene-video-upscale"
+SCENE_VIDEO_UPSCALE_CAMEL = "sceneVideoUpscale"
+
+SCENE_IMAGE_UPSCALE = "scene-image-upscale"
+SCENE_IMAGE_UPSCALE_CAMEL = "sceneImageUpscale"
+
 SCENE_SHADER_SOURCE = "scene-shader-source"
 SCENE_SHADER_SOURCE_CAMEL = "sceneShaderSource"
 

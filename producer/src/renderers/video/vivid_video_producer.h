@@ -79,6 +79,7 @@ gboolean vivid_video_producer_configure(VividVideoProducer* self,
 void vivid_video_producer_set_audio_state(VividVideoProducer* self,
                                            gboolean             muted,
                                            gdouble              volume);
+void vivid_video_producer_set_upscale(VividVideoProducer* self, int mode);
 void vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing);
 void vivid_video_producer_set_looping(VividVideoProducer* self, gboolean looping);
 

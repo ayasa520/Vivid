@@ -109,6 +109,27 @@ class WallpaperSettingsTest(unittest.TestCase):
                 self.assertEqual(saved["/old"]["meta"], 7)
         self.assertEqual(state["global"][key]["panel"]["saved-projects"]["/old"], {"meta": 7})
 
+    def test_upscale_override_stays_with_its_display_and_project(self):
+        key = webui.PER_OUTPUT_PROJECTS
+        original = {"user-properties": {"speed": 3}, "scene-video-upscale": 1}
+        state = {"global": {key: {"panel": {"project-path": "/other",
+                                            "savedProjects": {"/lake": original}}}}}
+        state["outputs"] = [{"displayKey": "panel"}]
+        request = {"displayKey": "panel", "projectPath": "/lake", "projectType": "scene",
+                   "key": "scene-image-upscale", "value": 2}
+        patch = webui.wallpaper_update_patch("upscale", request, state)
+        self.assertEqual(patch[key]["panel"]["project-path"], "/other")
+        saved = patch[key]["panel"]["saved-projects"]["/lake"]
+        self.assertEqual(saved, {**original, "scene-image-upscale": 2})
+        request["value"] = None
+        reset = webui.wallpaper_update_patch("upscale", request, {**state, "global": patch})
+        self.assertEqual(reset[key]["panel"]["saved-projects"]["/lake"], original)
+        for value in (True, -1, 3, "S"):
+            with self.assertRaises(ValueError):
+                webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
+        with self.assertRaises(ValueError):
+            webui.wallpaper_update_patch("upscale", {**request, "key": "video-upscale"}, state)
+
     def test_renderer_error_reaches_wallpaper_selection(self):
         def response(opcode, request, **fields):
             fields[webui.J["CONTROL_ENVELOPE"]["requestId"]] = request

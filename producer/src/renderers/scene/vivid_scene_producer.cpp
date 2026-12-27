@@ -101,6 +101,8 @@ struct _VividSceneProducer
     int postprocessing { 1 };
     int antialiasing { 1 };
     int texture_resolution { 0 };
+    int video_upscale {};
+    int image_upscale {};
     bool use_library_shaders { false };
     bool active_library_shaders { false };
     std::optional<std::string> requested_assets_directory;
@@ -378,6 +380,20 @@ vivid_scene_producer_free(VividSceneProducer* self)
 }
 
 void
+vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image)
+{
+    g_return_if_fail(self != nullptr);
+    if (self->scene && self->scene_ready) {
+        if (self->video_upscale != video)
+            self->scene->setPropertyInt32(wallpaper::PROPERTY_VIDEO_UPSCALE, video);
+        if (self->image_upscale != image)
+            self->scene->setPropertyInt32(wallpaper::PROPERTY_IMAGE_UPSCALE, image);
+    }
+    self->video_upscale = video;
+    self->image_upscale = image;
+}
+
+void
 vivid_scene_producer_set_assets(VividSceneProducer* self,
                                 gboolean use_library_shaders,
                                 const gchar* assets_directory)
@@ -528,6 +544,8 @@ vivid_scene_producer_configure(VividSceneProducer* self,
         self->active_library_shaders = self->use_library_shaders;
         self->scene->setPropertyBool(wallpaper::PROPERTY_BUILTIN_SHADERS,
                                      !self->use_library_shaders);
+        self->scene->setPropertyInt32(wallpaper::PROPERTY_VIDEO_UPSCALE, self->video_upscale);
+        self->scene->setPropertyInt32(wallpaper::PROPERTY_IMAGE_UPSCALE, self->image_upscale);
         configure_scene_wallpaper(*self->scene,
                                   self->project,
                                   self->volume,

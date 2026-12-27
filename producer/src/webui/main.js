@@ -186,6 +186,14 @@ const TRANSLATIONS = {
     'setting.change-wallpaper-interval.note': 'Minutes',
     'setting.change-wallpaper-mode.name': 'Change Wallpaper Mode',
     'setting.change-wallpaper.name': 'Change Wallpaper Automatically',
+    'setting.video-upscale.name': 'Video upscaling',
+    'setting.scene-video-upscale.name': 'Scene video textures',
+    'setting.scene-image-upscale.name': 'Scene images (experimental)',
+    'setting.video-upscale.note': 'Enhance magnified content on the GPU. M uses more GPU time and memory.',
+    'settingOption.upscale.0': 'Off',
+    'upscale.title': 'Super resolution',
+    'upscale.inherit': 'Global',
+    'upscale.note': 'Applies above 1.2× magnification. Try S first on slower GPUs.',
     'setting.content-fit.name': 'Fit Mode',
     'setting.content-fit.note': 'Wallpaper scaling on the monitor',
     'setting.current-config-display-key.name': 'Configuring Display',
@@ -392,6 +400,14 @@ const TRANSLATIONS = {
     'setting.change-wallpaper-interval.note': '分钟',
     'setting.change-wallpaper-mode.name': '自动更换模式',
     'setting.change-wallpaper.name': '自动更换壁纸',
+    'setting.video-upscale.name': '视频壁纸超分',
+    'setting.scene-video-upscale.name': '场景视频纹理超分',
+    'setting.scene-image-upscale.name': '场景图片超分（实验性）',
+    'setting.video-upscale.note': '用 GPU 增强放大后的画面。M 模型需要更多算力和显存。',
+    'settingOption.upscale.0': '关闭',
+    'upscale.title': '超分辨率',
+    'upscale.inherit': '跟随全局',
+    'upscale.note': '仅对放大超过 20% 的兼容素材生效。建议先试 S，卡顿时关闭。',
     'setting.content-fit.name': '适配模式',
     'setting.content-fit.note': '壁纸在显示器上的缩放方式',
     'setting.current-config-display-key.name': '当前配置的显示器',
@@ -886,6 +902,16 @@ function applyGfxQualityPreset(name) {
   sendConfigPatch(bundle);
 }
 
+const UPSCALE_SETTINGS = [
+  {key: 'video-upscale', name: 'Video upscaling', note: 'M uses more GPU time and memory.'},
+  {key: 'scene-video-upscale', name: 'Scene video textures'},
+  {key: 'scene-image-upscale', name: 'Scene images (experimental)'},
+].map(setting => ({
+  ...setting, section: 'playback', type: 'select', valueType: 'integer', defaultValue: 0,
+  afterSave: renderInspector,
+  optionKey: 'upscale', options: [['0', 'Off'], ['1', 'Anime4K S ×2'], ['2', 'Anime4K M ×2']],
+}));
+
 const SETTINGS = [
   {
     section: 'general',
@@ -1081,6 +1107,7 @@ const SETTINGS = [
       ['library', 'Resource library'],
     ],
   },
+  ...UPSCALE_SETTINGS,
   {
     section: 'playback',
     key: 'playback-on-focus',
@@ -2300,7 +2327,10 @@ function setStoredPayloadForProject(displayKey, project, payload) {
     'project-type': project.type,
     'saved-projects': {
       ...savedProjectsForDisplay(displayKey),
-      [project.path]: {'project-type': project.type, 'user-properties': payload},
+      [project.path]: {
+        ...savedProjectsForDisplay(displayKey)[project.path],
+        'project-type': project.type, 'user-properties': payload,
+      },
     },
   };
   delete entry.savedProjects;
@@ -3226,6 +3256,83 @@ function updateInspectorPanelState() {
     dom.inspectorBackButton.style.display = '';
 }
 
+async function saveUpscaleOverride(displayKey, project, key, control) {
+  const request = app.selectionRequest;
+  const value = control.value === '' ? null : Number(control.value);
+  const current = () => ownsWallpaperSelection(request, displayKey, project);
+  control.disabled = true;
+  setLocalizedStatus('status.applyingProperties', 'working');
+  try {
+    await requestJson('/api/wallpaper/upscale', {
+      method: 'POST',
+      body: JSON.stringify({displayKey, projectPath: project.path, projectType: project.type, key, value}),
+    });
+    const entry = perOutputEntryByKey(displayKey);
+    const saved = savedProjectsForDisplay(displayKey);
+    const updated = {...saved[project.path]};
+    if (value === null)
+      delete updated[key];
+    else
+      updated[key] = value;
+    entry['saved-projects'] = {...saved, [project.path]: updated};
+    delete entry.savedProjects;
+    updateStateOutput();
+    if (current())
+      setLocalizedStatus('status.propertiesApplied', 'ok');
+  } catch (error) {
+    if (current()) {
+      renderInspector();
+      setStatus(error.message, 'error');
+    }
+  } finally {
+    control.disabled = false;
+  }
+}
+
+function appendUpscaleControls(project) {
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  if (!displayKey || !['scene', 'video'].includes(project.type))
+    return false;
+  const saved = savedProjectsForDisplay(displayKey)[project.path];
+  const group = document.createElement('section');
+  group.className = 'property-group';
+  const heading = document.createElement('div');
+  heading.className = 'property-group-title';
+  heading.textContent = t('upscale.title');
+  group.append(heading);
+  for (const setting of UPSCALE_SETTINGS) {
+    if (!setting.key.startsWith(project.type + '-'))
+      continue;
+    const row = document.createElement('div');
+    row.className = 'property-row';
+    const name = document.createElement('div');
+    name.className = 'property-label';
+    name.textContent = settingName(setting);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'property-control';
+    const control = document.createElement('select');
+    control.setAttribute('aria-label', name.textContent);
+    control.dataset.upscale = setting.key;
+    const options = settingOptions(setting);
+    const global = options.find(([v]) => Number(v) === (app.global[setting.key] ?? 0));
+    const inherited = (global ?? options[0])[1].replace('Anime4K ', '');
+    control.append(new Option(t('upscale.inherit') + ' · ' + inherited, ''));
+    for (const [value, label] of options)
+      control.append(new Option(label, value));
+    control.value = String(saved?.[setting.key] ?? '');
+    control.addEventListener('change', () => saveUpscaleOverride(displayKey, project, setting.key, control));
+    wrapper.append(control);
+    row.append(name, wrapper);
+    group.append(row);
+  }
+  const note = document.createElement('div');
+  note.className = 'property-note';
+  note.textContent = t('upscale.note');
+  group.append(note);
+  dom.inspectorProperties.append(group);
+  return true;
+}
+
 function renderInspector() {
   updateInspectorPanelState();
   dom.inspectorPreview.replaceChildren();
@@ -3245,7 +3352,12 @@ function renderInspector() {
     dom.inspectorPreview.append(image);
   }
 
+  const enhanced = appendUpscaleControls(project);
   const properties = project.sceneProperties ?? [];
+  if (properties.length === 0 && enhanced) {
+    enhanceAllSelects(dom.inspectorProperties);
+    return;
+  }
   if (properties.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'empty-state is-visible';
@@ -3974,7 +4086,7 @@ function enhanceSelect(nativeSelect) {
   }
 
   function open() {
-    if (isOpen) return;
+    if (isOpen || nativeSelect.disabled) return;
     isOpen = true;
     wrapper.classList.add('is-open');
     renderOptions();

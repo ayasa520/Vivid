@@ -4113,6 +4113,7 @@ producer_configure_renderer(Producer* producer,
         config.mute = vivid_json_get_boolean(prefs->project, "mute", config.mute);
     config.mute |= producer->policy_muted;
 
+    vivid_display_prefs_apply_upscale(prefs, &config);
     g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
     vivid_producer_renderer_apply_config(renderer, &config,
                                           vivid_display_prefs_project_path(prefs),

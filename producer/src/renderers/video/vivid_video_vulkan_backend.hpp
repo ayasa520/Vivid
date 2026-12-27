@@ -10,6 +10,7 @@
 #include "vivid_vulkan_dmabuf.h"
 #include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
+#include "Video/Upscale.hpp"
 #ifdef WP_VIDEO_HAS_CUDA
 #include "Video/CudaVulkanBuffer.hpp"
 #endif
@@ -202,6 +203,7 @@ struct VividVideoVulkanBackend
     std::optional<VividVideoVulkanImportedImage> pending_import;
 
     // Allocated only for software decoding, shared across export slots.
+    VkDeviceSize staging_size {};
     VkBuffer staging_buffer { VK_NULL_HANDLE };
     VkDeviceMemory staging_memory { VK_NULL_HANDLE };
     void* staging_mapped { nullptr };
@@ -269,6 +271,17 @@ struct VividVideoVulkanBackend
     // Success transfers ownership of the acquire SYNC_FD to the caller.
     // Synchronous uploads leave it at -1 for the worker's signaled fence.
     bool submit_upload(Upload& upload, bool from_cuda, int& acquire_fd);
+    int upscale_mode {};
+    struct UpscaleRequest {
+        uint32_t width, height;
+        VkFormat format;
+        int mode;
+        VideoFillMode fit;
+        bool operator==(const UpscaleRequest&) const = default;
+    } upscale_request {};
+    std::shared_ptr<wallpaper::video::Upscale> upscale;
+    void prepare_upscale(uint32_t width, uint32_t height, VkFormat format, VideoFillMode fit);
+    void blit_upscaled(VkCommandBuffer cmd);
     bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
     bool submit_software_frame(wallpaper::video::FrameFormat& format,
                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);

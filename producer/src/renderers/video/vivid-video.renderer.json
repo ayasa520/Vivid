@@ -12,6 +12,7 @@
   "identity-settings": ["hardware-decoder", "render-device", "target-extent"],
   "runtime-settings": [
     "content-fit",
+    "video-upscale",
     "fps",
     "loop",
     "muted",

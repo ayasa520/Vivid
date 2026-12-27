@@ -22,7 +22,7 @@ Scenario files (--scenario) pin the complete input vector as JSON; CLI flags ove
     "dt": 0.0333333, "seed": 1, "epoch": 1700000000,
     "content_fit": 1, "mute": true, "volume": 50,
     "reflections": true, "volumetrics": 2, "shadows": 2, "postprocessing": 1,
-    "antialiasing": 1, "texture_resolution": 0,
+    "antialiasing": 1, "texture_resolution": 0, "video_upscale": 0, "image_upscale": 0,
     "user_properties": {"schemecolor": "1 1 1"},
     "media_state": null,
     "pointer": [0.5, 0.5],
@@ -392,6 +392,8 @@ def load_producer_capture_settings(config_path, display_key, project):
         "postprocessing": "gfx-postprocessing",
         "antialiasing": "gfx-antialiasing",
         "texture_resolution": "gfx-texture-resolution",
+        "video_upscale": "scene-video-upscale",
+        "image_upscale": "scene-image-upscale",
         "shader_source": "scene-shader-source",
         "assets_directory": "scene-assets-directory",
     }
@@ -406,6 +408,10 @@ def load_producer_capture_settings(config_path, display_key, project):
         if key in display:
             settings[argument] = display[key]
     saved_project = display.get("saved-projects", {}).get(project, {})
+    for argument in ("video_upscale", "image_upscale"):
+        key = config_keys[argument]
+        if key in saved_project:
+            settings[argument] = saved_project[key]
     return settings, dict(saved_project.get("user-properties", {}))
 
 
@@ -537,6 +543,8 @@ SCENARIO_SETTING_KEYS = (
     "postprocessing",
     "antialiasing",
     "texture_resolution",
+    "video_upscale",
+    "image_upscale",
     "shader_source",
     "assets_directory",
 )
@@ -617,6 +625,8 @@ def build_parser():
     parser.add_argument("--shadows", type=int, choices=range(5), default=2)
     parser.add_argument("--postprocessing", type=int, choices=range(4), default=1)
     parser.add_argument("--antialiasing", type=int, choices=range(4), default=1)
+    parser.add_argument("--video-upscale", type=int, choices=range(3), default=0)
+    parser.add_argument("--image-upscale", type=int, choices=range(3), default=0)
     parser.add_argument("--texture-resolution", type=int, choices=range(3), default=0)
     parser.add_argument("--shader-source", choices=("builtin", "library"), default="builtin",
                         help="Select Vivid or resource library shaders after project overrides.")
@@ -1004,6 +1014,8 @@ def main():
         "postprocessing": args.postprocessing,
         "antialiasing": args.antialiasing,
         "texture_resolution": args.texture_resolution,
+        "video_upscale": args.video_upscale,
+        "image_upscale": args.image_upscale,
         "user_properties": saved_properties,
         "media_state": json.loads(args.media_state) if args.media_state else None,
         "pointer": [args.pointer_x, args.pointer_y],
@@ -1085,6 +1097,10 @@ def main():
     audio_fixture = args.audio
     manifest_frames = []
 
+    if args.video_upscale or args.image_upscale:
+        lib.vivid_scene_producer_set_upscale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.vivid_scene_producer_set_upscale.restype = None
+        lib.vivid_scene_producer_set_upscale(producer, args.video_upscale, args.image_upscale)
     if can_set_assets:
         lib.vivid_scene_producer_set_assets(
             producer, args.shader_source == "library",

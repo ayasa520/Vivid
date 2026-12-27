@@ -54,6 +54,20 @@ CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
 tries a software decoder, including on Jetson systems with only V4L2 decoding.
 Rendering still requires Vulkan and DMA-BUF support.
 
+### Super resolution
+
+Settings → Playback has separate defaults for video wallpapers, embedded scene
+videos and experimental scene images. The gear on a wallpaper card overrides
+each default for that display and wallpaper. Choose Global to remove the override.
+All three settings default to off.
+
+Vivid runs [Anime4K](https://github.com/bloc97/Anime4K) CNN ×2 on Vulkan when
+magnification exceeds 1.2× on both axes. Try S first. M requires more GPU time
+and memory. If allocation fails Vivid tries the smaller model or the original
+image. Scene enhancement targets recognized primary color textures on
+orthographic image layers. Text, particles and render targets keep their normal
+rendering paths. Reduced texture resolution disables static image enhancement.
+
 ### Flatpak producer
 
 Install the Flatpak bundle for the current user, then start Vivid from the
@@ -154,7 +168,7 @@ the update after publication. Vivid leaves driver and extension management to th
 
 ## Build
 
-Producer build artifacts are written under `producer/.build`.
+Producer build artifacts are written under `producer/.build`. Building the upscale shaders requires Python 3 and `glslangValidator` or `glslang`.
 
 ### AppImage
 

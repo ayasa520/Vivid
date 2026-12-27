@@ -92,6 +92,9 @@ struct _VividProducerConfig
     gint gfx_postprocessing;
     gint gfx_antialiasing;
     gint gfx_texture_resolution;
+    gint video_upscale;
+    gint scene_video_upscale;
+    gint scene_image_upscale;
     gboolean use_library_shaders;
     gchar* scene_assets_directory;
     gint startup_delay;
@@ -140,6 +143,7 @@ const VividDisplayPrefs* vivid_producer_config_display_prefs(
 
 const gchar* vivid_display_prefs_project_path(const VividDisplayPrefs* prefs);
 gint vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs);
+void vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerConfig* config);
 gchar* vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs);
 
 JsonNode* vivid_producer_config_snapshot(const VividProducerConfig* config);

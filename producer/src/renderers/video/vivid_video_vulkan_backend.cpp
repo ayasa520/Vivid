@@ -138,6 +138,33 @@ compute_video_blit_regions(VideoFillMode mode, uint32_t src_width, uint32_t src_
     };
 }
 
+void clear_bars(VkCommandBuffer command_buffer, const VividVideoVulkanExportImage& target,
+                const VideoBlitRegions& regions)
+{
+    // Only letterboxing leaves pixels outside the draw. Keep the
+    // transfer writes ordered even where the copy or blit overlaps the clear.
+    if (regions.draw_width != target.width || regions.draw_height != target.height) {
+        VkClearColorValue black {};
+        black.float32[3] = 1.0f;
+        vkCmdClearColorImage(command_buffer, target.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &kColorRange);
+        const VkImageMemoryBarrier cleared {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target.image,
+            .subresourceRange = kColorRange,
+        };
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &cleared);
+    }
+}
+
 } // namespace
 
 VividVideoVulkanExportImage::VividVideoVulkanExportImage(
@@ -258,6 +285,8 @@ VividVideoVulkanBackend::release_output()
     // releasing the resources whose size depends on the old output.
     if (device)
         (void)vkDeviceWaitIdle(device);
+    upscale.reset();
+    upscale_request = {};
     pending_import.reset();
     if (staging_mapped) vkUnmapMemory(device, staging_memory);
     if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);
@@ -1138,16 +1167,87 @@ VividVideoVulkanBackend::cuda_stream_signal_kernel_done(CUstream stream)
 }
 #endif
 
+void
+VividVideoVulkanBackend::prepare_upscale(uint32_t width, uint32_t height,
+                                         VkFormat format, VideoFillMode fit)
+{
+    const UpscaleRequest next { width, height, format, upscale_mode, fit };
+    if (next == upscale_request)
+        return;
+    // Cache both successful and declined requests. Only a changed source
+    // or preference may retire images referenced by earlier ring slots.
+    if (upscale) {
+        vkQueueWaitIdle(graphics_queue);
+        upscale.reset();
+    }
+    upscale_request = next;
+    if (!upscale_mode)
+        return;
+    using wallpaper::video::Upscale;
+    const auto& target = in_progress_image();
+    const auto r = compute_video_blit_regions(fit, width, height, target.width, target.height);
+    const bool needed = Upscale::Needed(r.src1.x - r.src0.x, r.src1.y - r.src0.y,
+                                        r.draw_width, r.draw_height);
+    if (needed && (target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        for (int mode = upscale_mode; mode && !upscale; --mode)
+            upscale = Upscale::Create(transfer.gpu, device, transfer.queue_family, mode,
+                                       { width, height }, format);
+    }
+    g_message("VividVideoProducer: upscale requested=%d active=%d src=%ux%u draw=%ux%u "
+              "needed=%d bytes=%zu", upscale_mode, upscale ? upscale->Mode() : 0,
+              width, height, r.draw_width, r.draw_height, needed,
+              static_cast<size_t>(upscale ? upscale->Bytes() : 0));
+}
+
+void
+VividVideoVulkanBackend::blit_upscaled(VkCommandBuffer cmd)
+{
+    const auto& target = in_progress_image();
+    auto r = compute_video_blit_regions(upscale_request.fit, upscale_request.width,
+                                        upscale_request.height, target.width, target.height);
+    upscale->Record(cmd);
+    clear_bars(cmd, target, r);
+    // Keep the original crop and letterbox rounding. Only the source
+    // coordinates are expressed in the doubled sampling image.
+    r.src0.x *= 2;
+    r.src0.y *= 2;
+    r.src1.x *= 2;
+    r.src1.y *= 2;
+    const VkImageBlit blit {
+        .srcSubresource = kColorLayer,
+        .srcOffsets = { r.src0, r.src1 },
+        .dstSubresource = kColorLayer,
+        .dstOffsets = { r.dst0, r.dst1 },
+    };
+    vkCmdBlitImage(cmd, upscale->Output(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+}
+
 bool
 VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& format,
                                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd)
 {
     using FrameFormat = wallpaper::video::FrameFormat;
     const auto& target = in_progress_image();
+    const auto& input = format.info();
+    prepare_upscale(input.width, input.height, target_format, mode);
+    const uint32_t width = upscale ? input.width : target.width;
+    const uint32_t height = upscale ? input.height : target.height;
+    const auto bytes = static_cast<VkDeviceSize>(width) * height * 4;
+    if (staging_buffer && bytes > staging_size) {
+        if (!uploads.front().wait(device)) return false;
+        vkUnmapMemory(device, staging_memory);
+        vkDestroyBuffer(device, staging_buffer, nullptr);
+        vkFreeMemory(device, staging_memory, nullptr);
+        staging_buffer = {};
+        staging_memory = {};
+        staging_mapped = nullptr;
+    }
     if (!staging_buffer) {
+        staging_size = bytes;
         VkBufferCreateInfo info {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = static_cast<VkDeviceSize>(target.width) * target.height * 4,
+            .size = bytes,
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
@@ -1171,15 +1271,13 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
             return false;
     }
 
-    const auto& input = format.info();
-    const auto regions = compute_video_blit_regions(mode, input.width, input.height,
-                                                   target.width, target.height);
+    const auto regions = compute_video_blit_regions(mode, input.width, input.height, width, height);
     const auto rect = [](VkOffset3D a, VkOffset3D b) {
         return FrameFormat::Rect { a.x, a.y, b.x - a.x, b.y - a.y };
     };
     const FrameFormat::Target output {
         target_format == VK_FORMAT_B8G8R8A8_UNORM ? GST_VIDEO_FORMAT_BGRA : GST_VIDEO_FORMAT_RGBA,
-        static_cast<int>(target.width), static_cast<int>(target.height),
+        static_cast<int>(width), static_cast<int>(height),
         rect(regions.src0, regions.src1), rect(regions.dst0, regions.dst1)
     };
     // Keep a single staging allocation even at 4K. The previous copy
@@ -1320,10 +1418,14 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_f
 
     const VkBufferImageCopy copy {
         .imageSubresource = kColorLayer,
-        .imageExtent = { target.width, target.height, 1 },
+        .imageExtent = { upscale ? upscale_request.width : target.width,
+                         upscale ? upscale_request.height : target.height, 1 },
     };
-    vkCmdCopyBufferToImage(command_buffer, rgba_buffer, target.image,
+    vkCmdCopyBufferToImage(command_buffer, rgba_buffer,
+                           upscale ? upscale->BeginUpload(command_buffer) : target.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (upscale)
+        blit_upscaled(command_buffer);
 
     const auto release = output.release();
     vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1410,8 +1512,10 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     const auto region_height = static_cast<uint32_t>(regions.src1.y - regions.src0.y);
     const bool direct_copy = source.format == target_format &&
         region_width == regions.draw_width && region_height == regions.draw_height;
-    if (!direct_copy && (!(source.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
-                         !(target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)))
+    prepare_upscale(source.width, source.height, source.format, fill_mode);
+    if (!upscale && !direct_copy &&
+        (!(source.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+         !(target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)))
         return false;
     const bool linear_filter = source.supports_linear_filter();
 
@@ -1430,30 +1534,22 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 2, acquisitions);
 
-    // Only letterboxing leaves pixels outside the draw. Keep the
-    // transfer writes ordered even where the copy or blit overlaps the clear.
-    if (regions.draw_width != target.width || regions.draw_height != target.height) {
-        VkClearColorValue black {};
-        black.float32[3] = 1.0f;
-        vkCmdClearColorImage(command_buffer, target.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &kColorRange);
-        const VkImageMemoryBarrier cleared {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = target.image,
-            .subresourceRange = kColorRange,
+    if (upscale) {
+        last_downsample_steps = 0;
+        const VkImageCopy copy {
+            .srcSubresource = kColorLayer,
+            .dstSubresource = kColorLayer,
+            .extent = { source.width, source.height, 1 },
         };
-        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                             0, nullptr, 0, nullptr, 1, &cleared);
+        vkCmdCopyImage(command_buffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       upscale->BeginUpload(command_buffer), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &copy);
+        blit_upscaled(command_buffer);
+    } else {
+        clear_bars(command_buffer, target, regions);
     }
 
-    if (direct_copy) {
+    if (!upscale && direct_copy) {
         last_downsample_steps = 0;
         const VkImageCopy copy {
             .srcSubresource = kColorLayer,
@@ -1464,7 +1560,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         };
         vkCmdCopyImage(command_buffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    } else {
+    } else if (!upscale) {
         std::span<const DownsampleImage> stages;
         if (linear_filter)
             stages = downsample_stages(*this, source.format, region_width, region_height,

@@ -72,6 +72,35 @@ test_display_project(void)
 }
 
 static void
+test_upscale_preferences(void)
+{
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, NULL);
+    g_assert_cmpint(config.video_upscale, ==, 0);
+    g_assert_cmpint(config.scene_video_upscale, ==, 0);
+    g_assert_cmpint(config.scene_image_upscale, ==, 0);
+    VividConfigChanges changes;
+    g_autoptr(JsonNode) patch = json_from_string(
+        "{\"videoUpscale\":1,\"scene-video-upscale\":2,\"scene-image-upscale\":1,"
+        "\"per-output-projects\":{\"DP-1\":{\"project-path\":\"one\",\"saved-projects\":{"
+        "\"one\":{\"scene-video-upscale\":0,\"scene-image-upscale\":2},"
+        "\"two\":{\"video-upscale\":0}}}}}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+    VividProducerConfig route = config;
+    vivid_display_prefs_apply_upscale(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
+    g_assert_cmpint(route.video_upscale, ==, 1);
+    g_assert_cmpint(route.scene_video_upscale, ==, 0);
+    g_assert_cmpint(route.scene_image_upscale, ==, 2);
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
+    JsonObject* global = json_object_get_object_member(json_node_get_object(snapshot), "global");
+    g_assert_cmpint(json_object_get_int_member(global, "video-upscale"), ==, 1);
+    g_assert_cmpint(json_object_get_int_member(global, "scene-video-upscale"), ==, 2);
+    g_assert_cmpint(json_object_get_int_member(global, "scene-image-upscale"), ==, 1);
+    vivid_producer_config_clear(&config);
+}
+
+static void
 test_scene_asset_sources(void)
 {
     g_autofree gchar* root = g_dir_make_tmp("vivid-scene-assets-XXXXXX", NULL);
@@ -193,6 +222,7 @@ main(int argc, char** argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
     g_test_add_func("/config/display-project", test_display_project);
+    g_test_add_func("/config/upscale-preferences", test_upscale_preferences);
     g_test_add_func("/config/scene-asset-sources", test_scene_asset_sources);
     g_test_add_func("/config/output-changes", test_output_changes);
     return g_test_run();

@@ -41,6 +41,9 @@ mkdir -p \
     "${VIVID_INSTALL_WEB_RENDERER_DIR}" \
     "${VIVID_FLATPAK_RENDERER_BUILD_ROOT}"
 
+install -Dm644 "${ROOT_DIR}/third_party/wallpaper-scene-renderer/src/Video/shaders/Anime4K-LICENSE.txt" \
+    "${VIVID_INSTALL_SHARE_DIR}/licenses/vivid-producer/Anime4K-LICENSE.txt"
+
 # Flatpak extracts the CEF archive through the manifest before this command
 # runs. The renderer CMake trees may be mounted from a stable host-side .build
 # cache by the Flatpak manifest; keeping those paths stable lets an interrupted

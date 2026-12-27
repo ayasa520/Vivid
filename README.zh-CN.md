@@ -50,6 +50,12 @@ VA-API 解码器。NVIDIA 硬解需要驱动提供 CUDA 和 `libnvcuvid.so.1`。
 硬件不支持当前视频格式、缺少硬解插件，或 Jetson 只提供 V4L2 解码接口时，
 Vivid 会尝试软件解码。渲染仍需设备支持 Vulkan 和 DMA-BUF。
 
+### 超分辨率
+
+在“设置 → 回放”中分别设置视频壁纸、场景视频纹理和场景图片。点击壁纸卡片的齿轮可以为当前显示器上的这张壁纸单独选择模型。“跟随全局”会清除该项覆盖。所有选项默认关闭。
+
+Vivid 在两个方向的放大倍率都超过 1.2 时用 Vulkan 运行 [Anime4K](https://github.com/bloc97/Anime4K) CNN ×2。建议先试 S。M 需要更多算力和显存。资源不足时会尝试较小的模型或保留原图。场景图片增强为实验功能，仅处理可识别的正交图层主颜色贴图。文字、粒子和渲染目标沿用原渲染路径。场景使用降分辨率纹理时跳过图片增强。
+
 ### Flatpak 渲染端
 
 为当前用户安装 Flatpak bundle，然后从应用菜单或命令行启动 Vivid：
@@ -136,7 +142,7 @@ flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
 
 ## 构建
 
-Producer 的构建产物位于 `producer/.build`。
+Producer 的构建产物位于 `producer/.build`。编译超分着色器需要 Python 3 和 `glslangValidator` 或 `glslang`。
 
 ### AppImage
 

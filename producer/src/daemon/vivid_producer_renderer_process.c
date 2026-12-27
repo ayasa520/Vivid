@@ -54,6 +54,9 @@ struct _VividProducerRenderer
     gint gfx_postprocessing;
     gint gfx_antialiasing;
     gint gfx_texture_resolution;
+    gint video_upscale;
+    gint scene_video_upscale;
+    gint scene_image_upscale;
     gboolean use_library_shaders;
     gchar* scene_assets_directory;
     gchar* scene_library_path;
@@ -333,6 +336,18 @@ settings_json(VividProducerRenderer* renderer,
                                                        "gfx-texture-resolution")) {
         json_builder_set_member_name(builder, "gfx-texture-resolution");
         json_builder_add_int_value(builder, renderer->gfx_texture_resolution);
+    }
+    if (vivid_renderer_descriptor_has_runtime_setting(renderer->descriptor, "video-upscale")) {
+        json_builder_set_member_name(builder, "video-upscale");
+        json_builder_add_int_value(builder, renderer->video_upscale);
+    }
+    if (vivid_renderer_descriptor_has_runtime_setting(renderer->descriptor, "scene-video-upscale")) {
+        json_builder_set_member_name(builder, "scene-video-upscale");
+        json_builder_add_int_value(builder, renderer->scene_video_upscale);
+    }
+    if (vivid_renderer_descriptor_has_runtime_setting(renderer->descriptor, "scene-image-upscale")) {
+        json_builder_set_member_name(builder, "scene-image-upscale");
+        json_builder_add_int_value(builder, renderer->scene_image_upscale);
     }
     if (include_identity &&
         vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-shader-source")) {
@@ -933,6 +948,15 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
         update_setting(&renderer->gfx_antialiasing, CLAMP(config->gfx_antialiasing, 0, 3));
     settings_changed |=
         update_setting(&renderer->gfx_texture_resolution, CLAMP(config->gfx_texture_resolution, 0, 2));
+    if (renderer->project_kind == VIVID_PROJECT_VIDEO)
+        settings_changed |= renderer->video_upscale != config->video_upscale;
+    renderer->video_upscale = config->video_upscale;
+    if (renderer->project_kind == VIVID_PROJECT_SCENE)
+        settings_changed |= renderer->scene_video_upscale != config->scene_video_upscale;
+    renderer->scene_video_upscale = config->scene_video_upscale;
+    if (renderer->project_kind == VIVID_PROJECT_SCENE)
+        settings_changed |= renderer->scene_image_upscale != config->scene_image_upscale;
+    renderer->scene_image_upscale = config->scene_image_upscale;
     if (g_strcmp0(renderer->user_properties_json, next_properties) != 0) {
         g_free(renderer->user_properties_json);
         renderer->user_properties_json = g_strdup(next_properties);

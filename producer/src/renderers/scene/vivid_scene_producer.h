@@ -84,6 +84,7 @@ void                 vivid_scene_producer_free(VividSceneProducer* self);
 
 /* Stage the library for the next project load. NULL enables discovery
  * from the project path, while an empty path disables shared files. */
+void vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image);
 void vivid_scene_producer_set_assets(VividSceneProducer* self,
                                      gboolean use_library_shaders,
                                      const gchar* assets_directory);

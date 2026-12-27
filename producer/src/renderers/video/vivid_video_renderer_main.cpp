@@ -27,6 +27,7 @@ struct VideoWorker {
     bool muted { false };
     double volume { 1.0 };
     double render_scale { 1.0 };
+    int upscale {};
     int content_fit { 1 };
     int fps { 30 };
 };
@@ -75,10 +76,12 @@ bool apply_settings_json(VideoWorker* worker, const char* json, GError** error)
         return false;
     }
     JsonObject* object = json_node_get_object(root);
+    int upscale = worker->upscale;
     int fps = worker->fps;
     int content_fit = worker->content_fit;
     bool looping = worker->looping;
     if (!json_int_member(object, "fps", fps) ||
+        !json_int_member(object, "video-upscale", upscale) || upscale < 0 || upscale > 2 ||
         !json_int_member(object, "content-fit", content_fit) ||
         !json_bool_member(object, "loop", looping) ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3) {
@@ -88,6 +91,7 @@ bool apply_settings_json(VideoWorker* worker, const char* json, GError** error)
                             "video runtime settings are outside their declared ranges");
         return false;
     }
+    worker->upscale = upscale;
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->looping = looping;
@@ -109,6 +113,7 @@ bool configure_video(VideoWorker* worker, const char* json, GError** error)
         worker->common.render_node,
         &worker->common.gpu);
     if (configured) {
+        vivid_video_producer_set_upscale(worker->producer, worker->upscale);
         vivid_video_producer_set_looping(worker->producer, worker->looping);
         vivid_video_producer_set_playing(worker->producer, worker->playing);
     }
