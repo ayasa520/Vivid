@@ -12,8 +12,8 @@ Two frame-loop modes:
                           the calendar clock is pinned. Each captured step is exactly one draw
                           (verified through the frame's render_sequence), events are applied
                           through a two-thread flush barrier before the step they belong to,
-                          and caches/localStorage live in a private directory. Two runs of the
-                          same scenario produce byte-identical frames.
+                          and caches/localStorage live in a private directory. Embedded video
+                          has its own clock. Use --hold-video-preroll for a fixed texture input.
 
 Scenario files (--scenario) pin the complete input vector as JSON; CLI flags override them:
 
@@ -167,6 +167,7 @@ class LockstepProtocolError(RuntimeError):
     """The renderer did not honor the one-step-one-draw contract."""
 
 
+LoadErrorCallback = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
 WaitReleaseCallback = ctypes.CFUNCTYPE(
     ctypes.c_int,
     ctypes.c_void_p,
@@ -250,6 +251,10 @@ def bind_abi(lib):
         ctypes.c_uint32,
     ]
     lib.vivid_scene_producer_set_audio_samples_f32.restype = None
+    lib.vivid_scene_producer_set_load_error_callback.argtypes = [
+        ctypes.c_void_p, LoadErrorCallback, ctypes.c_void_p,
+    ]
+    lib.vivid_scene_producer_set_load_error_callback.restype = None
 
     # The capture driver and producer share one ABI, including the stepped frame controls.
     for name, restype, argtypes in (
@@ -351,6 +356,18 @@ def choose_gpu(devices, render_node=None):
     return 0
 
 
+def steam_assets_path(library):
+    if not library:
+        return ""
+    root = pathlib.Path(library).expanduser().absolute()
+    for folder in (root, *root.parents):
+        for name in ("steamapps", "SteamApps", "Steamapps"):
+            assets = folder / name / "common" / "wallpaper_engine" / "assets"
+            if assets.is_dir():
+                return str(assets)
+    return ""
+
+
 def load_producer_capture_settings(config_path, display_key, project):
     """Resolve the scene inputs stored by the producer for one display/project."""
     root = json.loads(pathlib.Path(config_path).read_text())
@@ -375,6 +392,8 @@ def load_producer_capture_settings(config_path, display_key, project):
         "postprocessing": "gfx-postprocessing",
         "antialiasing": "gfx-antialiasing",
         "texture_resolution": "gfx-texture-resolution",
+        "shader_source": "scene-shader-source",
+        "assets_directory": "scene-assets-directory",
     }
     settings = {
         argument: global_config[key]
@@ -382,6 +401,7 @@ def load_producer_capture_settings(config_path, display_key, project):
         if key in global_config
     }
     settings["project"] = project
+    settings["steam_library"] = global_config.get("change-wallpaper-directory-path", "")
     for argument, key in (("content_fit", "content-fit"), ("mute", "mute")):
         if key in display:
             settings[argument] = display[key]
@@ -389,9 +409,15 @@ def load_producer_capture_settings(config_path, display_key, project):
     return settings, dict(saved_project.get("user-properties", {}))
 
 
-def wait_for_buffers(lib, producer, request, buffers, width, height):
+def check_load_errors(errors):
+    if errors:
+        raise RuntimeError(f"scene load failed: {errors[0]}")
+
+
+def wait_for_buffers(lib, producer, request, buffers, width, height, errors):
     deadline = time.monotonic() + 120.0
     while time.monotonic() < deadline:
+        check_load_errors(errors)
         if lib.vivid_scene_producer_prepare_buffers_with_request(
             producer,
             width,
@@ -405,10 +431,11 @@ def wait_for_buffers(lib, producer, request, buffers, width, height):
     raise RuntimeError("timed out while preparing the scene DMA-BUF set")
 
 
-def wait_for_frame(lib, producer, frame):
+def wait_for_frame(lib, producer, frame, errors):
     deadline = time.monotonic() + 30.0
     lib.vivid_scene_producer_request_frame(producer, b"python-capture")
     while time.monotonic() < deadline:
+        check_load_errors(errors)
         if lib.vivid_scene_producer_next_frame(producer, ctypes.byref(frame)):
             return
         time.sleep(0.01)
@@ -420,7 +447,7 @@ def lockstep_flush(lib, producer, timeout_ms=10_000):
         raise LockstepProtocolError("renderer flush barrier timed out")
 
 
-def lockstep_step(lib, producer, frame, expected_render_sequence):
+def lockstep_step(lib, producer, frame, expected_render_sequence, errors):
     """Post exactly one draw and return its frame, proving no draw was skipped or duplicated."""
     if not lib.vivid_scene_producer_step(producer):
         raise LockstepProtocolError(
@@ -428,6 +455,7 @@ def lockstep_step(lib, producer, frame, expected_render_sequence):
         )
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
+        check_load_errors(errors)
         if lib.vivid_scene_producer_next_frame(producer, ctypes.byref(frame)):
             if frame.render_sequence != expected_render_sequence:
                 raise LockstepProtocolError(
@@ -509,6 +537,8 @@ SCENARIO_SETTING_KEYS = (
     "postprocessing",
     "antialiasing",
     "texture_resolution",
+    "shader_source",
+    "assets_directory",
 )
 
 
@@ -588,6 +618,10 @@ def build_parser():
     parser.add_argument("--postprocessing", type=int, choices=range(4), default=1)
     parser.add_argument("--antialiasing", type=int, choices=range(4), default=1)
     parser.add_argument("--texture-resolution", type=int, choices=range(3), default=0)
+    parser.add_argument("--shader-source", choices=("builtin", "library"), default="builtin",
+                        help="Select Vivid or resource library shaders after project overrides.")
+    parser.add_argument("--assets-directory", default="",
+                        help="Resource library root. An empty value enables Steam discovery.")
     parser.add_argument("--pointer-x", type=float, default=0.5)
     parser.add_argument("--pointer-y", type=float, default=0.5)
     parser.add_argument(
@@ -684,6 +718,23 @@ def build_parser():
         help="Scene seconds per step in lockstep mode (default: 1/fps).",
     )
     lockstep.add_argument("--seed", type=int, default=None, help="Random seed (default: 1).")
+    asset_source = lockstep.add_mutually_exclusive_group()
+    asset_source.add_argument(
+        "--prefer-shared-assets", action="store_true",
+        help="Use library shaders in a lockstep reference run.",
+    )
+    asset_source.add_argument(
+        "--no-shared-assets", action="store_true",
+        help="Mount only the project, with built-in shaders enabled by default.",
+    )
+    lockstep.add_argument(
+        "--hold-video-preroll", action="store_true",
+        help="Hold embedded videos on their decoded first sample during lockstep comparisons.",
+    )
+    lockstep.add_argument(
+        "--trace-shared-assets", action="store_true",
+        help="Log successful reads from the shared directory during lockstep capture.",
+    )
     lockstep.add_argument(
         "--epoch",
         type=float,
@@ -757,6 +808,23 @@ def main():
         args = parser.parse_args()
     if not args.project:
         parser.error("provide --project, a scenario 'project', or --config with --display-key")
+    if args.shader_source not in ("builtin", "library") or not isinstance(args.assets_directory, str):
+        parser.error("invalid shader source or assets directory")
+    if args.prefer_shared_assets:
+        args.shader_source = "library"
+    assets_directory = args.assets_directory
+    if assets_directory:
+        directory = pathlib.Path(assets_directory).expanduser().absolute()
+        if not directory.is_dir():
+            parser.error(f"assets directory is unavailable: {directory}")
+        assets_directory = str(directory)
+    elif not os.environ.get("VIVID_SCENE_ASSETS_DIR"):
+        assets_directory = steam_assets_path(getattr(args, "steam_library", ""))
+    if args.no_shared_assets:
+        assets_directory = ""
+    if not args.lockstep and (args.prefer_shared_assets or args.no_shared_assets or
+                              args.hold_video_preroll or args.trace_shared_assets):
+        parser.error("asset comparison options require --lockstep")
 
     scenario_properties = scenario.get("user_properties", {})
     if not isinstance(scenario_properties, dict):
@@ -879,6 +947,14 @@ def main():
     temp_cache_dir = None
     if args.lockstep:
         os.environ["WESCENE_LOCKSTEP"] = "1"
+        if args.prefer_shared_assets:
+            os.environ["WESCENE_LOCKSTEP_ASSETS"] = "shared"
+        elif args.no_shared_assets:
+            os.environ["WESCENE_LOCKSTEP_ASSETS"] = "none"
+        if args.hold_video_preroll:
+            os.environ["WESCENE_LOCKSTEP_VIDEO"] = "preroll"
+        if args.trace_shared_assets:
+            os.environ["WESCENE_TRACE_SHARED_ASSETS"] = "1"
         os.environ["WESCENE_FIXED_DT"] = repr(fixed_dt)
         os.environ["WESCENE_RANDOM_SEED"] = str(seed)
         os.environ["WESCENE_FIXED_EPOCH"] = repr(epoch)
@@ -903,6 +979,13 @@ def main():
     if args.vk_validation:
         os.environ["WESCENE_VK_VALIDATION"] = "1"
 
+    # Resource selection is the variable under test in a paired capture.
+    # Record it independently of the hash of the common scene inputs.
+    resource_settings = {
+        "shader_source": args.shader_source,
+        "assets_directory": assets_directory or ("" if args.no_shared_assets else
+                                                  os.environ.get("VIVID_SCENE_ASSETS_DIR", "")),
+    }
     effective_scenario = {
         "project": args.project,
         "width": args.width,
@@ -944,6 +1027,7 @@ def main():
                 "scenario-file": args.scenario,
                 "lockstep": args.lockstep,
                 "render-device": args.render_node or "auto",
+                **resource_settings,
                 **effective_scenario,
             },
             ensure_ascii=False,
@@ -968,9 +1052,25 @@ def main():
     device_name = bytes(device.name).split(b"\0", 1)[0].decode(errors="replace")
     print(f"rendering on {os.fsdecode(render_node)} ({device_name})", flush=True)
 
+    # Older reference libraries can still run captures using their defaults.
+    can_set_assets = hasattr(lib, "vivid_scene_producer_set_assets")
+    if can_set_assets:
+        lib.vivid_scene_producer_set_assets.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
+        lib.vivid_scene_producer_set_assets.restype = None
+    elif assets_directory or (args.shader_source == "library" and not args.prefer_shared_assets):
+        parser.error("this renderer does not support resource library selection")
+
     producer = lib.vivid_scene_producer_new()
     if not producer:
         raise RuntimeError("failed to create VividSceneProducer")
+
+    # A first update can fail after the ready barrier. Copy the message on
+    # the callback thread and raise on the capture thread, which owns teardown.
+    load_errors = []
+
+    @LoadErrorCallback
+    def on_load_error(message, _user_data):
+        load_errors.append(message.decode(errors="replace"))
 
     @WaitReleaseCallback
     def release_ready(_user_data, _buffer_index, _timeout_ms):
@@ -984,6 +1084,12 @@ def main():
     pointer = [args.pointer_x, args.pointer_y]
     audio_fixture = args.audio
     manifest_frames = []
+
+    if can_set_assets:
+        lib.vivid_scene_producer_set_assets(
+            producer, args.shader_source == "library",
+            os.fsencode(assets_directory) if assets_directory else None,
+        )
 
     def configure_current_properties():
         # The same ABI configuration supplies initial playback and live property changes.
@@ -1067,7 +1173,7 @@ def main():
             new_width, new_height = int(payload[0]), int(payload[1])
             previous = buffers
             buffers = BufferSet()
-            wait_for_buffers(lib, producer, make_request(), buffers, new_width, new_height)
+            wait_for_buffers(lib, producer, make_request(), buffers, new_width, new_height, load_errors)
             if previous.n_buffers:
                 lib.vivid_scene_producer_buffer_set_clear(ctypes.byref(previous))
             output_size[0], output_size[1] = new_width, new_height
@@ -1089,6 +1195,7 @@ def main():
             raise RuntimeError(f"unknown event kind {kind}")
 
     try:
+        lib.vivid_scene_producer_set_load_error_callback(producer, on_load_error, None)
         lib.vivid_scene_producer_set_release_gate(producer, ctypes.byref(release_gate))
         configure_current_properties()
 
@@ -1099,13 +1206,14 @@ def main():
                 os.fsencode(args.media_state),
             )
 
-        wait_for_buffers(lib, producer, make_request(), buffers, args.width, args.height)
+        wait_for_buffers(lib, producer, make_request(), buffers, args.width, args.height, load_errors)
 
         if args.lockstep:
             # prepare_buffers only proves the swapchain exists. Wait for the parsed scene to be
             # installed so step 0 renders content at scene time dt and not an empty draw.
             if not lib.vivid_scene_producer_wait_scene_ready(producer, 180_000):
-                raise LockstepProtocolError("scene was not installed within 180s")
+                check_load_errors(load_errors)
+                raise LockstepProtocolError("scene loading failed or timed out, see renderer diagnostics")
             # Nothing may have been drawn yet: an implicit startup draw would shift every step's
             # scene time by one dt and leave an unread frame for the latest-wins ring to drop.
             probe = Frame()
@@ -1125,9 +1233,9 @@ def main():
             if args.lockstep:
                 # Everything applied above must reach both renderer threads before the draw.
                 lockstep_flush(lib, producer)
-                lockstep_step(lib, producer, frame, step + 1)
+                lockstep_step(lib, producer, frame, step + 1, load_errors)
             else:
-                wait_for_frame(lib, producer, frame)
+                wait_for_frame(lib, producer, frame, load_errors)
             wait_for_acquire_fence(frame)
             if step in snapshot_outputs and step != step_count - 1:
                 record_frame(step, frame, snapshot_outputs[step])
@@ -1158,6 +1266,10 @@ def main():
                     key: os.environ.get(key)
                     for key in (
                         "WESCENE_LOCKSTEP",
+                        "WESCENE_LOCKSTEP_ASSETS",
+                        "WESCENE_EFFECTS_PROFILE",
+                        "WESCENE_LOCKSTEP_VIDEO",
+                        "WESCENE_TRACE_SHARED_ASSETS",
                         "WESCENE_FIXED_DT",
                         "WESCENE_RANDOM_SEED",
                         "WESCENE_FIXED_EPOCH",
@@ -1170,6 +1282,7 @@ def main():
                     )
                 },
                 "fontconfig_sha256": fontconfig_fingerprint(),
+                "resources": resource_settings,
                 "scenario": effective_scenario,
                 "scenario_sha256": hashlib.sha256(
                     json.dumps(effective_scenario, sort_keys=True, ensure_ascii=False).encode()

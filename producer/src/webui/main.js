@@ -34,6 +34,15 @@ const dom = {
   inspectorType: document.querySelector('#inspectorType'),
   inspectorPreview: document.querySelector('#inspectorPreview'),
   inspectorProperties: document.querySelector('#inspectorProperties'),
+  sceneAssetsDirectory: document.querySelector('#sceneAssetsDirectory'),
+  sceneAssetsResolved: document.querySelector('#sceneAssetsResolved'),
+  sceneAssetsChoose: document.querySelector('#sceneAssetsChoose'),
+  sceneAssetsApply: document.querySelector('#sceneAssetsApply'),
+  sceneAssetsAuto: document.querySelector('#sceneAssetsAuto'),
+  errorDialog: document.querySelector('#errorDialog'),
+  errorDetails: document.querySelector('#errorDetails'),
+  errorHint: document.querySelector('#errorHint'),
+  errorSettings: document.querySelector('#errorSettings'),
   settingsForm: document.querySelector('#settingsForm'),
   stateDetails: document.querySelector('.state-details'),
   stateOutput: document.querySelector('#stateOutput'),
@@ -60,6 +69,10 @@ const app = {
   populatingSettings: false,
   inspectorOpen: false,
   displayModalOpen: false,
+  assetRequest: 0,
+  rendererErrors: new Set(),
+  statusRequestPending: false,
+  statusError: '',
   locale: 'en',
   themeMode: 'system',
   statusLocalization: null,
@@ -143,6 +156,28 @@ const TRANSLATIONS = {
     'section.producerState': 'Producer State',
     'section.reset': 'Reset',
     'section.scene': 'Scene Settings',
+    'section.sceneAssets': 'Scene resources',
+    'sceneAssets.help': 'Files in the wallpaper take priority. Other resources, including textures and fonts, come from one directory. Leave it blank to look for Wallpaper Engine assets in Steam.',
+    'setting.scene-shader-source.name': 'Shader source',
+    'settingOption.scene-shader-source.builtin': 'Built-in',
+    'settingOption.scene-shader-source.library': 'Resource library',
+    'sceneAssets.directory': 'Resource directory',
+    'sceneAssets.placeholder': 'Automatic or /path/to/assets',
+    'sceneAssets.choose': 'Choose directory',
+    'sceneAssets.choosing': 'Choosing…',
+    'sceneAssets.chooseError': 'Could not select the resource directory. Make sure a desktop file chooser is available, or enter a readable path manually. {error}',
+    'sceneAssets.apply': 'Apply directory',
+    'sceneAssets.auto': 'Use Steam',
+    'sceneAssets.detected': 'Found {path}',
+    'sceneAssets.selected': 'Using {path}',
+    'sceneAssets.missing': 'No shared directory found. Wallpapers that include all required files can still run.',
+    'sceneAssets.noLibrary': 'Library shaders are selected, but no resource directory was found. Set a Steam library or enter a resource directory.',
+    'error.title': 'Something went wrong',
+    'error.settings': 'Resource settings',
+    'error.directory': 'Choose a folder containing materials, fonts or shaders. In Flatpak, use “Choose directory” to grant access. Leave it blank to use Steam.',
+    'error.builtin': 'Vivid could not load a built-in shader. Try library shaders if your resource directory includes them.',
+    'error.library': 'Check that the resource directory includes the required shader and its dependencies, or try built-in shaders.',
+    'error.asset': 'Check the wallpaper files and the selected resource directory for the file below.',
     'section.web': 'Web Settings',
     'setting.change-wallpaper-directory-path.name': 'Wallpaper Library',
     'setting.change-wallpaper-directory-path.note': 'Path to a Steam library, local folder or video file (MP4, M4V, MOV, MKV, WebM)',
@@ -327,6 +362,28 @@ const TRANSLATIONS = {
     'section.producerState': 'Producer 状态',
     'section.reset': '恢复默认',
     'section.scene': '场景设置',
+    'section.sceneAssets': '场景资源',
+    'sceneAssets.help': '优先使用壁纸自带文件。其他纹理、字体、材质等统一从一个资源目录读取。留空时自动在 Steam 库查找 Wallpaper Engine 的 assets 目录。',
+    'setting.scene-shader-source.name': '着色器来源',
+    'settingOption.scene-shader-source.builtin': '内置',
+    'settingOption.scene-shader-source.library': '资源库',
+    'sceneAssets.directory': '资源目录',
+    'sceneAssets.placeholder': '留空自动查找，或填写资源目录的绝对路径',
+    'sceneAssets.choose': '选择目录',
+    'sceneAssets.choosing': '选择中…',
+    'sceneAssets.chooseError': '无法选择资源目录。请检查系统文件选择器是否可用，或手动输入可读路径。{error}',
+    'sceneAssets.apply': '应用目录',
+    'sceneAssets.auto': '恢复自动查找',
+    'sceneAssets.detected': '已自动找到 {path}',
+    'sceneAssets.selected': '正在使用 {path}',
+    'sceneAssets.missing': '未找到外部资源目录。自带所需文件的壁纸仍可运行。',
+    'sceneAssets.noLibrary': '已选择资源库着色器，但未找到资源目录。请设置 Steam 库或填写资源目录。',
+    'error.title': '操作遇到问题',
+    'error.settings': '打开资源设置',
+    'error.directory': '请选择包含 materials、fonts 或 shaders 等子目录的资源目录。Flatpak 用户可点击“选择目录”授权访问。留空可恢复自动查找。',
+    'error.builtin': '内置着色器加载失败。如果资源目录中有对应文件，可以切换到“资源库”。',
+    'error.library': '请检查资源目录中是否有对应的着色器和依赖文件，也可以切换到“内置”。',
+    'error.asset': '请检查壁纸文件和当前资源目录，确认下方文件存在且可读取。',
     'section.web': '网页设置',
     'setting.change-wallpaper-directory-path.name': '壁纸库',
     'setting.change-wallpaper-directory-path.note': '填写 Steam 库、本地文件夹或视频文件（MP4、M4V、MOV、MKV、WebM）的路径',
@@ -610,7 +667,75 @@ function localizeStaticDocument() {
   });
 }
 
+function issueKey(message) {
+  // The controller prefixes an error code on a failed write. The same
+  // renderer diagnostic can arrive again through the status snapshot.
+  return String(message).replace(/^[A-Z_]+:\s*/, '');
+}
+
+function showIssue(message) {
+  const key = issueKey(message);
+  if (!key || /^CONTROL_SUPERSEDED:/.test(message))
+    return;
+  if (dom.errorDialog.open && dom.errorDetails.textContent.split('\n\n').some(item => issueKey(item) === key))
+    return;
+  let hint = '';
+  if (/unresolved built-in scene shaders/i.test(key))
+    hint = 'error.builtin';
+  else if (/unresolved library scene shaders|\/shaders\/|\/[^ ]+\.(?:frag|vert|geom)\b/i.test(key))
+    hint = 'error.library';
+  else if (/assets directory/i.test(key))
+    hint = 'error.directory';
+  else if (/\/assets\/|missing file|invalid file|font|texture/i.test(key))
+    hint = 'error.asset';
+  if (hint || !dom.errorDialog.open) {
+    dom.errorHint.hidden = !hint;
+    dom.errorHint.textContent = hint ? t(hint) : '';
+    dom.errorSettings.hidden = !hint && key !== t('sceneAssets.noLibrary');
+  }
+  dom.errorDetails.textContent = dom.errorDialog.open
+    ? dom.errorDetails.textContent + '\n\n' + message
+    : message;
+  if (!dom.errorDialog.open)
+    dom.errorDialog.showModal();
+}
+
+function reportRendererErrors(errors = []) {
+  const active = new Set(errors.map(issueKey));
+  for (const error of active) {
+    if (!app.rendererErrors.has(error))
+      setStatus(error, 'error');
+  }
+  app.rendererErrors = active;
+}
+
+async function checkRendererStatus() {
+  if (document.hidden || app.statusRequestPending)
+    return;
+  app.statusRequestPending = true;
+  try {
+    const response = await requestJson('/api/renderer-status', {cache: 'no-store'});
+    reportRendererErrors(response.errors);
+    app.statusError = '';
+  } catch (error) {
+    if (app.statusError !== error.message)
+      setStatus(error.message, 'error');
+    app.statusError = error.message;
+  } finally {
+    app.statusRequestPending = false;
+  }
+}
+
 function setStatus(text, state = 'neutral') {
+  if (state === 'error') {
+    if (/^CONTROL_SUPERSEDED:/.test(text))
+      return;
+    const key = issueKey(text);
+    if (!key.startsWith('renderer route ') || !app.rendererErrors.has(key))
+      showIssue(text);
+    if (key.startsWith('renderer route '))
+      app.rendererErrors.add(key);
+  }
   app.statusLocalization = null;
   dom.statusText.title = text;
   dom.statusText.dataset.state = state;
@@ -935,6 +1060,17 @@ const SETTINGS = [
       ['0', 'High Quality'],
       ['1', 'High Performance'],
       ['2', 'Automatic'],
+    ],
+  },
+  {
+    section: 'sceneAssets',
+    key: 'scene-shader-source',
+    name: 'Shader source',
+    type: 'select',
+    defaultValue: 'builtin',
+    options: [
+      ['builtin', 'Built-in'],
+      ['library', 'Resource library'],
     ],
   },
   {
@@ -1693,7 +1829,7 @@ function applySettingControlValue(definition, value) {
       : Boolean(value);
     break;
   case 'select':
-    rebuildSelectOptions(definition, control, value);
+    rebuildSelectOptions(definition, control, value ?? definition.defaultValue);
     break;
   case 'list':
     control.value = Array.isArray(value) ? value.join(', ') : `${value ?? ''}`;
@@ -1709,7 +1845,88 @@ function applySettingControlValue(definition, value) {
     output.textContent = `${control.value || 0}`;
 }
 
+function showAssetDirectory(state) {
+  const path = state?.['resolved-scene-assets-directory'];
+  const custom = state?.global?.['scene-assets-directory'];
+  dom.sceneAssetsResolved.textContent = state?.['scene-assets-error'] || (path
+    ? t(custom ? 'sceneAssets.selected' : 'sceneAssets.detected', {path})
+    : t('sceneAssets.missing'));
+}
+
+function syncSceneAssets(state, updateInput, warnIfMissing = true) {
+  app.state['resolved-scene-assets-directory'] = state['resolved-scene-assets-directory'];
+  app.state['scene-assets-error'] = state['scene-assets-error'];
+  app.global['scene-assets-directory'] = state.global?.['scene-assets-directory'] ?? '';
+  app.global['scene-shader-source'] = state.global?.['scene-shader-source'] ?? 'builtin';
+  if (updateInput)
+    dom.sceneAssetsDirectory.value = app.global['scene-assets-directory'];
+  const source = app.settingControls.get('scene-shader-source').control;
+  if (source.value !== app.global['scene-shader-source'])
+    setSelectValue(source, app.global['scene-shader-source']);
+  showAssetDirectory(state);
+  reportRendererErrors(state['renderer-errors']);
+  if (state['scene-assets-error'])
+    setStatus(state['scene-assets-error'], 'error');
+  else if (warnIfMissing && app.global['scene-shader-source'] === 'library' &&
+           !state['resolved-scene-assets-directory'] && !state['renderer-errors']?.length)
+    showIssue(t('sceneAssets.noLibrary'));
+}
+
+async function refreshSceneAssets(request, updateInput, warnIfMissing = true) {
+  // Validation can reject a path before it is stored. A failed first frame,
+  // in contrast, leaves the requested configuration in effect. Read back
+  // the accepted settings in either case without rebuilding other controls.
+  try {
+    const state = controlPayload(await requestJson('/api/state'));
+    if (request !== app.assetRequest)
+      return;
+    syncSceneAssets(state, updateInput, warnIfMissing);
+    updateStateOutput();
+  } catch (error) {
+    setStatus(error.message, 'error');
+  }
+}
+
+function applyAssetsDirectory(automatic = false) {
+  const path = automatic ? '' : dom.sceneAssetsDirectory.value.trim();
+  dom.sceneAssetsDirectory.value = path;
+  return sendConfigPatch({'scene-assets-directory': path});
+}
+
+async function chooseAssetsDirectory() {
+  const button = dom.sceneAssetsChoose;
+  if (button.disabled)
+    return;
+  const controls = [button, dom.sceneAssetsDirectory, dom.sceneAssetsAuto, dom.sceneAssetsApply];
+  for (const control of controls)
+    control.disabled = true;
+  button.textContent = t('sceneAssets.choosing');
+  try {
+    const {path} = await requestJson('/api/scene-assets/choose-directory', {
+      method: 'POST',
+      body: JSON.stringify({locale: app.locale}),
+    });
+    if (path) {
+      dom.sceneAssetsDirectory.value = path;
+      await sendConfigPatch({'scene-assets-directory': path});
+    }
+  } catch (error) {
+    setStatus(t('sceneAssets.chooseError', {error: error.message}), 'error');
+  } finally {
+    for (const control of controls)
+      control.disabled = false;
+    button.textContent = t('sceneAssets.choose');
+  }
+}
+
 async function sendConfigPatch(patch, afterSave = null) {
+  const assets = ['scene-assets-directory', 'scene-shader-source', 'change-wallpaper-directory-path']
+    .some(key => Object.hasOwn(patch, key));
+  const request = assets ? ++app.assetRequest : 0;
+  const directory = patch['scene-assets-directory'];
+  let applied = false;
+  if (assets)
+    app.rendererErrors.clear();
   Object.assign(app.global, patch);
   if (GFX_QUALITY_BUNDLE_KEYS.some(key => Object.prototype.hasOwnProperty.call(patch, key)))
     syncGfxQualityControl();
@@ -1720,10 +1937,17 @@ async function sendConfigPatch(patch, afterSave = null) {
       method: 'POST',
       body: JSON.stringify(patch),
     });
-    setLocalizedStatus('status.saved', 'ok');
-    afterSave?.();
+    if (!assets || request === app.assetRequest) {
+      setLocalizedStatus('status.saved', 'ok');
+      applied = true;
+      await afterSave?.();
+    }
   } catch (error) {
-    setStatus(error.message, 'error');
+    if (!assets || request === app.assetRequest)
+      setStatus(error.message, 'error');
+  } finally {
+    if (assets && request === app.assetRequest)
+      await refreshSceneAssets(request, directory === dom.sceneAssetsDirectory.value, applied);
   }
 }
 
@@ -3089,6 +3313,7 @@ async function selectProject(project, {openInspector = false} = {}) {
   const payload = buildUserPropertyPayload(project, app.selectedOverrides);
   setStoredPayloadForProject(displayKey, project, payload);
   setLocalizedStatus('status.selectingWallpaper', 'working');
+  app.rendererErrors.clear();
   try {
     await requestJson('/api/wallpaper/select', {
       method: 'POST',
@@ -3107,6 +3332,8 @@ async function selectProject(project, {openInspector = false} = {}) {
       return;
     setLocalizedStatus('status.wallpaperSelected', 'ok');
     populateSettings();
+    if (!app.global['scene-assets-directory'])
+      await refreshSceneAssets(app.assetRequest, false, false);
   } catch (error) {
     if (ownsWallpaperSelection(request, displayKey, project))
       setStatus(error.message, 'error');
@@ -3452,8 +3679,12 @@ async function refreshState({projects = false} = {}) {
     const response = await requestJson('/api/state');
     app.state = controlPayload(response);
     app.global = app.state.global ?? {};
+    ++app.assetRequest;
     updateStateOutput();
     populateSettings();
+    syncSceneAssets(app.state, true);
+    if (!dom.gpuWarning.hidden)
+      showIssue(dom.gpuWarning.textContent);
     renderDisplayModal();
     if (!projects && app.projects.length > 0)
       syncSelectedProjectFromState();
@@ -3519,6 +3750,7 @@ function showView(viewId) {
 
 function refreshLocalizedUi() {
   localizeStaticDocument();
+  showAssetDirectory(app.state);
   renderGpuWarning();
   selectViews.get(dom.projectSort)?.();
   if (dom.languageSelect)
@@ -3544,6 +3776,25 @@ function setLocale(locale, {persist = true} = {}) {
 }
 
 function installEventHandlers() {
+  dom.sceneAssetsChoose.addEventListener('click', chooseAssetsDirectory);
+  dom.sceneAssetsApply.addEventListener('click', () => applyAssetsDirectory());
+  dom.sceneAssetsAuto.addEventListener('click', () => applyAssetsDirectory(true));
+  dom.sceneAssetsDirectory.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      applyAssetsDirectory();
+    }
+  });
+  dom.errorSettings.addEventListener('click', () => {
+    dom.errorDialog.close();
+    if (app.displayModalOpen)
+      closeDisplayModal();
+    showView('settingsView');
+    dom.sceneAssetsDirectory.focus();
+    dom.sceneAssetsDirectory.scrollIntoView({block: 'center'});
+  });
+  document.addEventListener('visibilitychange', checkRendererStatus);
+  window.setInterval(checkRendererStatus, 5000);
   dom.themeButton?.addEventListener('click', cycleThemeMode);
   dom.languageSelect?.addEventListener('change', () => setLocale(dom.languageSelect.value));
   systemThemeQuery.addEventListener('change', () => {
@@ -3614,7 +3865,7 @@ function installEventHandlers() {
     }
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && app.displayModalOpen)
+    if (event.key === 'Escape' && app.displayModalOpen && !dom.errorDialog.open)
       closeDisplayModal();
   });
   dom.settingsForm.addEventListener('submit', event => event.preventDefault());

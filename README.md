@@ -8,6 +8,9 @@
 
 Vivid is an open-source reimplementation of Wallpaper Engine for Linux.
 
+Vivid includes a shader implementation for scene wallpapers. For other shared
+resources, select a Steam library or a [resource directory](#scene-resources).
+
 **THIS PROJECT USES VIBE CODING.**
 
 ## Install a release
@@ -100,6 +103,25 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 Start the producer first, then run `vivid-layer-shell-consumer`. See the
 [layer-shell consumer guide](consumer/layer-shell/README.md) for compositor
 autostart configuration.
+
+## Scene resources
+
+In **Settings → Scene resources**, choose **Built-in** (the default) or
+**Resource library** for shaders. Files supplied by the wallpaper take
+priority. Textures, fonts, materials, effects, models and particles come
+from the wallpaper or one external directory.
+
+Leave **Resource directory** blank to discover Wallpaper Engine's assets
+from the Steam library selected under **Wallpaper Library** or the
+wallpaper's own Steam location. Click **Choose directory** to select a
+folder containing subfolders like `materials/`, `fonts/` or `shaders/`. The
+selection takes effect immediately. In Flatpak the system picker can grant
+access to a folder outside the sandbox. You can also enter a readable
+absolute path and click **Apply directory**. Click **Use Steam** to return
+to automatic discovery. The settings page shows the resolved path.
+
+If loading fails, the controller displays a dialog with the diagnostic.
+See [scene resources and compatibility checks](docs/scene-assets.md).
 
 ## Use local video wallpapers
 

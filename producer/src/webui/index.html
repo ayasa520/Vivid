@@ -137,6 +137,22 @@
           <div class="setting-list" data-section="scene"></div>
         </section>
         <section class="settings-section">
+          <h2 data-i18n="section.sceneAssets">Scene resources</h2>
+          <p class="settings-description" data-i18n="sceneAssets.help"></p>
+          <div class="setting-list" data-section="sceneAssets"></div>
+          <div class="assets-directory">
+            <label for="sceneAssetsDirectory" class="setting-name" data-i18n="sceneAssets.directory">Resource directory</label>
+            <input id="sceneAssetsDirectory" type="text" autocomplete="off" spellcheck="false"
+                   data-i18n-placeholder="sceneAssets.placeholder" aria-describedby="sceneAssetsResolved">
+            <span class="setting-note" id="sceneAssetsResolved" role="status"></span>
+            <div class="assets-directory-actions">
+              <button id="sceneAssetsChoose" type="button" class="secondary-button" data-i18n="sceneAssets.choose">Choose directory</button>
+              <button id="sceneAssetsAuto" type="button" class="secondary-button" data-i18n="sceneAssets.auto">Use Steam</button>
+              <button id="sceneAssetsApply" type="button" class="primary-button" data-i18n="sceneAssets.apply">Apply directory</button>
+            </div>
+          </div>
+        </section>
+        <section class="settings-section">
           <h2 data-i18n="section.playback">Playback</h2>
           <div class="setting-list" data-section="playback"></div>
         </section>
@@ -193,6 +209,16 @@
       </div>
     </section>
   </main>
+
+  <dialog id="errorDialog" class="error-dialog" aria-labelledby="errorTitle" aria-describedby="errorHint errorDetails">
+    <h2 id="errorTitle" data-i18n="error.title">Something went wrong</h2>
+    <p id="errorHint" hidden></p>
+    <pre id="errorDetails"></pre>
+    <form method="dialog" class="error-actions">
+      <button type="button" id="errorSettings" class="secondary-button" data-i18n="error.settings" hidden>Resource settings</button>
+      <button type="submit" class="primary-button" data-i18n="action.close" autofocus>Close</button>
+    </form>
+  </dialog>
 
   <script src="./main.js" type="module"></script>
 </body>

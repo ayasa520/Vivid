@@ -1461,6 +1461,81 @@ h2 {
   margin-bottom: 12px;
 }
 
+.settings-description {
+  margin: 0 0 14px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.assets-directory {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.assets-directory input {
+  min-width: 0;
+  width: 100%;
+}
+
+.assets-directory .setting-note {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.assets-directory-actions,
+.error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.error-dialog {
+  width: min(490px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  color: var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--elevated-solid);
+  box-shadow: var(--shadow-4);
+  padding: 20px;
+}
+
+.error-dialog::backdrop {
+  background: rgb(0 0 0 / 42%);
+}
+
+.error-dialog [hidden] {
+  display: none;
+}
+
+.error-dialog h2 {
+  font-size: 18px;
+  margin: 0 0 12px;
+}
+
+.error-dialog p {
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.error-dialog pre {
+  max-height: 40dvh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--fill-1);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 14px 0 18px;
+}
+
 .reset-section {
   display: grid;
   align-content: start;

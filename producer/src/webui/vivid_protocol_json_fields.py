@@ -66,6 +66,7 @@ J = {
         "ok": "ok",
         "requestId": "requestId",
         "requestOpcode": "requestOpcode",
+        "statusOnly": "statusOnly",
     },
     "DMABUF_CAPS": {
         "backend": "backend",

@@ -453,6 +453,7 @@ code = "code"
 message = "message"
 requestOpcode = "requestOpcode"
 configSaved = "configSaved"
+statusOnly = "statusOnly"
 
 [[config-keys.members]]
 kebab = "reset-defaults"
@@ -561,6 +562,16 @@ type = "int"
 kebab = "gfx-texture-resolution"
 camel = "gfxTextureResolution"
 type = "int"
+
+[[config-keys.members]]
+kebab = "scene-shader-source"
+camel = "sceneShaderSource"
+type = "string"
+
+[[config-keys.members]]
+kebab = "scene-assets-directory"
+camel = "sceneAssetsDirectory"
+type = "string"
 
 [[config-keys.members]]
 kebab = "startup-delay"

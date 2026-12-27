@@ -82,6 +82,12 @@ typedef struct
 VividSceneProducer* vivid_scene_producer_new(void);
 void                 vivid_scene_producer_free(VividSceneProducer* self);
 
+/* Stage the library for the next project load. NULL enables discovery
+ * from the project path, while an empty path disables shared files. */
+void vivid_scene_producer_set_assets(VividSceneProducer* self,
+                                     gboolean use_library_shaders,
+                                     const gchar* assets_directory);
+
 gboolean vivid_scene_producer_configure(VividSceneProducer* self,
                                          const gchar*         project_dir,
                                          const gchar*         user_properties_json,

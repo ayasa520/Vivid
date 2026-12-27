@@ -815,11 +815,63 @@ build_outputs_json_array(Producer* producer)
     return array;
 }
 
-static gchar*
-build_control_state_json(Producer* producer)
+static void
+add_renderer_errors(Producer* producer, JsonObject* object)
 {
+    JsonArray* errors = json_array_new();
+    for (guint i = 0; producer->routes && i < producer->routes->len; ++i) {
+        RenderRoute* route = g_ptr_array_index(producer->routes, i);
+        if (!route || !route->renderer || !route->outputs->len ||
+            !vivid_producer_renderer_requires_worker(route->renderer))
+            continue;
+        const gchar* startup = vivid_producer_renderer_startup_error(route->renderer);
+        const gchar* runtime = vivid_producer_renderer_runtime_error(route->renderer);
+        if (startup || runtime) {
+            g_autofree gchar* message = g_strdup_printf(
+                startup ? "renderer route %u failed to start: %s" : "renderer route %u failed: %s",
+                route->route_id, startup ? startup : runtime);
+            json_array_add_string_element(errors, message);
+            continue;
+        }
+        const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
+        for (guint j = 0; details && j < details->len && json_array_get_length(errors) < 8; ++j) {
+            g_autofree gchar* message = g_strdup_printf(
+                "renderer route %u: %s", route->route_id, (const gchar*)g_ptr_array_index(details, j));
+            json_array_add_string_element(errors, message);
+        }
+    }
+    json_object_set_array_member(object, "renderer-errors", errors);
+}
+
+static gchar*
+build_control_state_json(Producer* producer, gboolean status_only)
+{
+    /* A visible controller can check for a delayed backend failure without
+     * serializing every project's saved properties, probing the filesystem
+     * or enumerating GPUs on each request. */
+    if (status_only) {
+        g_autoptr(JsonObject) status = json_object_new();
+        add_renderer_errors(producer, status);
+        g_autoptr(JsonNode) node = json_node_init_object(json_node_alloc(), status);
+        return json_to_string(node, FALSE);
+    }
     g_autoptr(JsonNode) root = vivid_producer_config_snapshot(&producer->config);
     JsonObject* object = json_node_get_object(root);
+    add_renderer_errors(producer, object);
+    const VividProducerConfig* config = &producer->config;
+    const VividDisplayPrefs* prefs = vivid_producer_config_display_prefs(
+        config, config->current_config_display_key);
+    const gchar* project = vivid_display_prefs_project_path(prefs);
+    if (!*project)
+        project = vivid_producer_renderer_project_path(producer->renderer);
+    g_autofree gchar* directory = vivid_scene_resolve_assets_directory(
+        config->scene_assets_directory, config->change_wallpaper_directory_path, project);
+    json_object_set_string_member(object, "resolved-scene-assets-directory", directory);
+    if (*config->scene_assets_directory && !vivid_scene_is_assets_directory(directory)) {
+        g_autofree gchar* error = g_strdup_printf("Scene assets directory is unavailable: %s",
+                                                 config->scene_assets_directory);
+        json_object_set_string_member(object, "scene-assets-error", error);
+    }
 
     /*
      * Config is the user's requested render-device value. The resolved fields
@@ -4247,7 +4299,8 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     if (header.opcode == VIVID_DISPLAY_CONTROL_GET_STATE) {
         /* JSON-GLib only stores signed integers. Keep the full unsigned
          * request ID on the wire when extending the snapshot object. */
-        g_autofree gchar* state = build_control_state_json(client->producer);
+        g_autofree gchar* state = build_control_state_json(
+            client->producer, vivid_json_get_boolean(payload, VIVID_JSON_CONTROL_ENVELOPE_STATUS_ONLY, FALSE));
         g_autofree gchar* json =
             g_strdup_printf("{\"requestId\":%" G_GUINT64_FORMAT ",%s",
                             request_id,

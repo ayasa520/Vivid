@@ -35,7 +35,7 @@ Usage:
   # Requires a prior `tools/vivid.sh build direct-run`, which also builds the
   # test executables.
 
-  tools/vivid.sh golden {probe|init|run|promote|packet|bisect-run|status} ...
+  tools/vivid.sh golden {probe|init|assets|run|promote|packet|bisect-run|status} ...
   # Deterministic golden-frame regression harness for the scene renderer
   # (tools/producer/golden/golden.py). `run --tier quick` is the pre-commit gate
   # for renderer changes; `run --tier full` and `--tier fixtures` before commit.

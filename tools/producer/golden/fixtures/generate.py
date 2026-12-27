@@ -38,6 +38,9 @@ from text_row_limit import make_fixture as make_text_row_limit_fixture
 from model_morph import make_fixture as make_model_morph_fixture
 from sprite_autosize import make_fixture as make_sprite_autosize_fixture
 from sprite_clock import make_fixture as make_sprite_clock_fixture
+from image_coverage import make_fixture as make_image_coverage_fixture
+from sprite_occlusion import make_fixture as make_sprite_occlusion_fixture
+from animation_layers import make_fixture as make_animation_layers_fixture
 from script_source import make_fixture as make_script_source_fixture
 from camera_path_pose import make_fixture as make_camera_path_pose_fixture
 from general_zoom import make_fixture as make_general_zoom_fixture
@@ -413,6 +416,12 @@ def expand_spec(spec, assets_dir):
     """Materialize generated fixture families (one per official effect) into concrete entries."""
     fixtures = dict(spec.get("fixtures", {}))
     for family in spec.get("families", []):
+        if family["kind"] == "image-coverage":
+            fixtures["image-coverage"] = make_image_coverage_fixture()
+        if family["kind"] == "sprite-occlusion":
+            fixtures["sprite-occlusion"] = make_sprite_occlusion_fixture()
+        if family["kind"] == "animation-layers":
+            fixtures["animation-layers"] = make_animation_layers_fixture()
         if family["kind"] == "model-depth-volumetrics":
             fixtures["model-depth-volumetrics"] = make_model_depth_volumetrics_fixture(
                 fixtures["material-pass-scene-reflection"])
@@ -450,6 +459,9 @@ def expand_spec(spec, assets_dir):
             fixtures["text-row-limit"] = make_text_row_limit_fixture()
         if family["kind"] == "model-morph":
             fixtures["model-morph"] = make_model_morph_fixture(assets_dir)
+            morph_header = Path(assets_dir) / "shaders/base/morph_vertex_v1.h"
+            if morph_header.is_file() and "MORPH_BUFFER_REGISTER" in morph_header.read_text():
+                fixtures["model-morph-buffer"] = make_model_morph_fixture(assets_dir, buffered=True)
         if family["kind"] == "sprite-autosize":
             fixtures["sprite-autosize"] = make_sprite_autosize_fixture(assets_dir)
         if family["kind"] == "sprite-clock":
@@ -485,13 +497,46 @@ def expand_spec(spec, assets_dir):
     return fixtures
 
 
+class SharedEffectFixture(FixtureBuilder):
+    """Leave the descriptor, materials and programs outside the generated project."""
+
+    def import_effect(self, effect_file):
+        return effect_file
+
+
+def generate_effect_checks(assets, output, names):
+    """Expose both shader choices to the same unmodified resource library."""
+    assets = assets.resolve()
+    for name in names:
+        if not name or Path(name).name != name or name in {".", ".."}:
+            sys.exit(f"invalid effect name {name!r}")
+        effect = assets / "effects" / name
+        descriptor = Path("effects") / name / "effect.json"
+        fixture = SharedEffectFixture(
+            f"effect-{name}", output / "projects",
+            {"layers": [{"size": [1280, 720], "effects": [{"file": str(descriptor)}]}]},
+            assets)
+        fixture.build()
+        # Use the same project-owned procedural input for effects that
+        # expect the author to provide a normal or flow map.
+        for item in (effect / "materials" / "effects").glob("*.png"):
+            write_tex(fixture.dir / item.relative_to(effect).with_suffix(".tex"),
+                      procedural_image("gradient", (64, 64)), clamp=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--assets", required=True, help="Wallpaper Engine assets directory")
     parser.add_argument("--only", help="comma-separated fixture names")
+    parser.add_argument("--reference-effects", nargs="+",
+                        help="generate named shared effect checks in a fresh run directory")
     parser.add_argument("--list", action="store_true", help="print fixture names and docs, generate nothing")
     args = parser.parse_args()
+
+    if args.reference_effects:
+        generate_effect_checks(Path(args.assets), Path(args.output), args.reference_effects)
+        return
 
     spec = json.loads(SPEC_PATH.read_text())
     fixtures = expand_spec(spec, args.assets)

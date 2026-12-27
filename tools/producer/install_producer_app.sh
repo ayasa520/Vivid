@@ -81,7 +81,7 @@ PY
 "${CMAKE_BIN}" --build "${DAEMON_BUILD_DIR}" \
     --parallel "${BUILD_JOBS}" \
     --verbose \
-    --target vivid-producer
+    --target vivid-producer vivid-choose-directory
 
 "${CMAKE_BIN}" --install "${DAEMON_BUILD_DIR}" --component producer_daemon
 install -Dm755 "${ROOT_DIR}/packaging/flatpak/vivid-launcher" "${VIVID_INSTALL_BIN_DIR}/${VIVID_PRODUCER_LAUNCHER_NAME}"

@@ -54,6 +54,10 @@ struct _VividProducerRenderer
     gint gfx_postprocessing;
     gint gfx_antialiasing;
     gint gfx_texture_resolution;
+    gboolean use_library_shaders;
+    gchar* scene_assets_directory;
+    gchar* scene_library_path;
+    gchar* resolved_assets_directory;
     gboolean playback_paused;
     gboolean playback_stopped;
     guint32 target_width;
@@ -62,6 +66,8 @@ struct _VividProducerRenderer
 
     gchar* desired_identity_hash;
     gchar* startup_error;
+    gchar* runtime_error;
+    GPtrArray* scene_errors;
     guint64 generation;
     gboolean waiting_for_unbind;
     gboolean process_was_active;
@@ -328,6 +334,16 @@ settings_json(VividProducerRenderer* renderer,
         json_builder_set_member_name(builder, "gfx-texture-resolution");
         json_builder_add_int_value(builder, renderer->gfx_texture_resolution);
     }
+    if (include_identity &&
+        vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-shader-source")) {
+        json_builder_set_member_name(builder, "scene-shader-source");
+        json_builder_add_string_value(builder, vivid_scene_shader_source(renderer->use_library_shaders));
+    }
+    if (include_identity &&
+        vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-assets-directory")) {
+        json_builder_set_member_name(builder, "scene-assets-directory");
+        json_builder_add_string_value(builder, renderer->resolved_assets_directory);
+    }
     if (include_properties &&
         vivid_renderer_descriptor_has_runtime_setting(renderer->descriptor,
                                                        "user-properties")) {
@@ -372,6 +388,10 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
     g_checksum_update(checksum, (const guchar*)(value), strlen(value) + 1)
     HASH_TEXT(vivid_renderer_descriptor_id(renderer->descriptor));
     HASH_TEXT(renderer->resource_path);
+    if (vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-shader-source"))
+        HASH_TEXT(vivid_scene_shader_source(renderer->use_library_shaders));
+    if (vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-assets-directory"))
+        HASH_TEXT(renderer->resolved_assets_directory);
     HASH_TEXT(renderer->resolved_gpu.render_node);
     g_checksum_update(checksum,
                       renderer->resolved_gpu.uuid,
@@ -542,15 +562,45 @@ renderer_process_state_changed(VividRendererProcess* process,
     }
     if ((new_state == VIVID_RENDERER_PROCESS_FAILED ||
          new_state == VIVID_RENDERER_PROCESS_CRASHED) &&
-        !renderer->process_was_active &&
         !renderer->process_stop_requested) {
-        g_free(renderer->startup_error);
-        renderer->startup_error = g_strdup(
-            vivid_renderer_process_last_error(process)
-                ? vivid_renderer_process_last_error(process)
-                : "renderer worker exited before publishing its first frame");
+        /* A post-start failure should be visible to a controller that
+         * connects after the crash. Do not block automatic recovery by
+         * treating it as a failed first frame. */
+        const gchar* message = vivid_renderer_process_last_error(process);
+        if (renderer->process_was_active) {
+            g_free(renderer->runtime_error);
+            renderer->runtime_error = g_strdup(message ? message : "renderer worker exited unexpectedly");
+        } else {
+            g_free(renderer->startup_error);
+            renderer->startup_error = g_strdup(
+                message ? message : "renderer worker exited before publishing its first frame");
+        }
     }
     renderer_notify_progress(renderer);
+}
+
+static void
+renderer_process_log_line(VividRendererProcess* process,
+                          const gchar* line,
+                          gpointer user_data)
+{
+    VividProducerRenderer* renderer = user_data;
+    if (renderer->process != process || renderer->process_stop_requested ||
+        renderer->project_kind != VIVID_PROJECT_SCENE || !g_str_has_prefix(line, "ERROR "))
+        return;
+
+    /* Script and deferred resource failures can leave the animation running.
+     * Keep a bounded sample of distinct diagnostics for late controllers.
+     * A broken per-frame script must not fill the control channel or trigger
+     * a worker restart. Startup failures have their own structured message. */
+    if (!renderer->scene_errors)
+        renderer->scene_errors = g_ptr_array_new_with_free_func(g_free);
+    const gchar* detail = line + strlen("ERROR ");
+    if (renderer->scene_errors->len >= 6 ||
+        g_ptr_array_find_with_equal_func(renderer->scene_errors, detail, g_str_equal, NULL))
+        return;
+    g_autofree gchar* limited = g_strndup(detail, 768);
+    g_ptr_array_add(renderer->scene_errors, g_utf8_make_valid(limited, -1));
 }
 
 static void
@@ -619,6 +669,7 @@ renderer_reset_process_contract(VividProducerRenderer* renderer)
     renderer->process_width = renderer->target_width;
     renderer->process_height = renderer->target_height;
     renderer->process_was_active = FALSE;
+    g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
     renderer->process_pool_published = FALSE;
     renderer->process_stop_requested = FALSE;
     g_mutex_lock(&renderer->release_lock);
@@ -758,6 +809,7 @@ renderer_new_internal(const VividRendererRegistry* registry,
     const VividRendererProcessObserver observer = {
         .state_changed = renderer_process_state_changed,
         .packet_received = renderer_process_packet,
+        .log_line = renderer_process_log_line,
         .reaped = renderer_process_reaped,
     };
     g_autoptr(GError) error = NULL;
@@ -812,9 +864,14 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer->desired_identity_hash);
     g_free(renderer->startup_error);
     g_free(renderer->render_device);
+    g_free(renderer->runtime_error);
+    g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
     g_free(renderer->media_state_json);
     g_free(renderer->user_properties_json);
     g_free(renderer->resource_path);
+    g_free(renderer->scene_assets_directory);
+    g_free(renderer->scene_library_path);
+    g_free(renderer->resolved_assets_directory);
     g_free(renderer->project_path);
     g_free(renderer->route_id);
     g_free(renderer);
@@ -843,9 +900,24 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
     const gchar* next_render_device = config->render_device && *config->render_device
         ? config->render_device
         : "auto";
+    /* Resolve one library per scene, never on a running worker's playback
+     * or property updates. A new worker gets a fresh lookup so a remounted
+     * library can also recover after a failed start. */
+    const gboolean project_changed = g_strcmp0(renderer->project_path, next_project) != 0;
+    const gboolean library_changed =
+        g_strcmp0(renderer->scene_assets_directory, config->scene_assets_directory) != 0 ||
+        g_strcmp0(renderer->scene_library_path, config->change_wallpaper_directory_path) != 0;
     const gboolean identity_input_changed =
-        g_strcmp0(renderer->project_path, next_project) != 0 ||
-        g_strcmp0(renderer->render_device, next_render_device) != 0;
+        project_changed || g_strcmp0(renderer->render_device, next_render_device) != 0 ||
+        (renderer->project_kind == VIVID_PROJECT_SCENE &&
+         (library_changed || renderer->use_library_shaders != config->use_library_shaders));
+    renderer->use_library_shaders = config->use_library_shaders;
+    if (library_changed) {
+        g_free(renderer->scene_assets_directory);
+        g_free(renderer->scene_library_path);
+        renderer->scene_assets_directory = g_strdup(config->scene_assets_directory);
+        renderer->scene_library_path = g_strdup(config->change_wallpaper_directory_path);
+    }
 
     gboolean playback_changed = update_setting(&renderer->muted, config->mute);
     playback_changed |= update_setting(&renderer->volume, CLAMP(config->volume, 0, 100));
@@ -882,6 +954,7 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
 
     if (identity_input_changed) {
         g_clear_pointer(&renderer->startup_error, g_free);
+        g_clear_pointer(&renderer->runtime_error, g_free);
         g_free(renderer->project_path);
         renderer->project_path = g_strdup(next_project);
         g_free(renderer->render_device);
@@ -906,6 +979,11 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
                   next_project,
                   project_kind_name(target.kind),
                   renderer->resource_path ? renderer->resource_path : "(none)");
+    }
+    if (renderer->project_kind == VIVID_PROJECT_SCENE) {
+        g_free(renderer->resolved_assets_directory);
+        renderer->resolved_assets_directory = vivid_scene_resolve_assets_directory(
+            renderer->scene_assets_directory, renderer->scene_library_path, next_project);
     }
     renderer_reconcile(renderer,
                        identity_input_changed ? "identity-config" : "runtime-config");
@@ -1497,11 +1575,26 @@ vivid_producer_renderer_startup_error(VividProducerRenderer* renderer)
     return NULL;
 }
 
+const gchar*
+vivid_producer_renderer_runtime_error(VividProducerRenderer* renderer)
+{
+    return renderer ? renderer->runtime_error : NULL;
+}
+
+const GPtrArray*
+vivid_producer_renderer_scene_errors(VividProducerRenderer* renderer)
+{
+    return renderer && renderer->process_was_active && !renderer->process_stop_requested
+        ? renderer->scene_errors : NULL;
+}
+
 void
 vivid_producer_renderer_clear_startup_error(VividProducerRenderer* renderer)
 {
-    if (renderer)
+    if (renderer) {
         g_clear_pointer(&renderer->startup_error, g_free);
+        g_clear_pointer(&renderer->runtime_error, g_free);
+    }
 }
 
 gboolean

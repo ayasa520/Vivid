@@ -64,6 +64,12 @@ GFX_ANTIALIASING_CAMEL = "gfxAntialiasing"
 GFX_TEXTURE_RESOLUTION = "gfx-texture-resolution"
 GFX_TEXTURE_RESOLUTION_CAMEL = "gfxTextureResolution"
 
+SCENE_SHADER_SOURCE = "scene-shader-source"
+SCENE_SHADER_SOURCE_CAMEL = "sceneShaderSource"
+
+SCENE_ASSETS_DIRECTORY = "scene-assets-directory"
+SCENE_ASSETS_DIRECTORY_CAMEL = "sceneAssetsDirectory"
+
 STARTUP_DELAY = "startup-delay"
 STARTUP_DELAY_CAMEL = "startupDelay"
 

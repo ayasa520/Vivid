@@ -16,6 +16,7 @@ WEBUI_ROOT="${VIVID_WEBUI_ROOT:-${VIVID_WEBUI_SOURCE_DIR}}"
 mkdir -p "$(dirname "${SOCKET}")"
 
 export VIVID_DISPLAY_SOCKET="${SOCKET}"
+export VIVID_DIRECTORY_CHOOSER="${VIVID_DIRECTORY_CHOOSER:-${VIVID_DIRECT_RUN_DAEMON_BUILD_DIR}/vivid-choose-directory}"
 
 exec "${PYTHON_BIN}" "${WEBUI_SERVER}" \
   --host "${HOST}" \

@@ -8,6 +8,7 @@ import pathlib
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -828,9 +829,23 @@ def validate_remote_image_url(url):
     return parsed
 
 
+def choose_scene_directory(locale):
+    title = "选择场景资源目录" if locale == "zh-CN" else "Choose scene resource directory"
+    chooser = os.environ.get("VIVID_DIRECTORY_CHOOSER", "vivid-choose-directory")
+    result = subprocess.run(
+        [chooser, title], capture_output=True, timeout=200,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "Directory chooser failed")
+    # The helper emits the exact path without a trailing newline. An empty
+    # response means the user cancelled. It must never reset the library.
+    return result.stdout.decode("utf-8") or None
+
+
 class VividWebUIHandler(BaseHTTPRequestHandler):
     server_version = "VividWebUI/0.1"
     _wallpaper_lock = threading.Lock()
+    _chooser_lock = threading.Lock()
     # Reuse browser connections across a grid of previews. Keep short JSON
     # replies prompt and release each connection's worker after an idle period.
     protocol_version = "HTTP/1.1"
@@ -953,6 +968,16 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         request_path, query = parse_query(self.path)
 
+        if request_path == "/api/renderer-status":
+            try:
+                control = producer_control(self.server.socket_path, CONTROL_GET_STATE,
+                                           {J["CONTROL_ENVELOPE"]["statusOnly"]: True})
+                errors = response_payload(control).get("renderer-errors", [])
+                self._send_json(200, {"ok": True, "errors": errors})
+            except Exception as error:
+                self._send_json(502, {"ok": False, "error": str(error)})
+            return
+
         if request_path == "/api/state":
             try:
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE)
@@ -1001,8 +1026,38 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
         self._serve_static(request_path)
 
+    def _choose_scene_directory(self):
+        # Opening a native dialog is only available to the local WebUI.
+        host = self.headers.get("Host", "")
+        if (self.client_address[0] != "127.0.0.1"
+                or host.split(":")[0] not in ("127.0.0.1", "localhost")
+                or self.headers.get("Origin") != f"http://{host}"
+                or self.headers.get_content_type() != "application/json"):
+            self.close_connection = True
+            self._send_json(403, {"ok": False, "error": "Open the chooser from the local WebUI"})
+            return
+        try:
+            request = self._read_json_body()
+            if not isinstance(request, dict):
+                self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
+                return
+            if not self._chooser_lock.acquire(blocking=False):
+                self._send_json(409, {"ok": False, "error": "A directory chooser is already open"})
+                return
+            try:
+                path = choose_scene_directory(request.get("locale"))
+            finally:
+                self._chooser_lock.release()
+            self._send_json(200, {"ok": True, "path": path})
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self._send_json(502, {"ok": False, "error": str(error)})
+
     def do_POST(self):
         request_path, _query = parse_query(self.path)
+
+        if request_path == "/api/scene-assets/choose-directory":
+            self._choose_scene_directory()
+            return
 
         if request_path == "/api/config":
             try:

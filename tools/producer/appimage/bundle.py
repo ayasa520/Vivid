@@ -57,7 +57,7 @@ def assemble(app, stage, tools, arch, app_id, nvcodec):
     (app / ".DirIcon").symlink_to(f"{app_id}.svg")
 
     gst = Path("/usr/lib/gstreamer-1.0")
-    programs = [stage / "bin/vivid-producer", gst / "gst-plugin-scanner"]
+    programs = [stage / "bin/vivid-producer", stage / "bin/vivid-choose-directory", gst / "gst-plugin-scanner"]
     programs.extend(Path("/usr/bin") / name for name in ("bash", "setsid", "sleep", "python3"))
     for program in programs:
         shutil.copy(program, payload)

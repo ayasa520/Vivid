@@ -6,7 +6,7 @@
   "executable": "scene/vivid-scene-renderer",
   "spawn-version": 1,
   "setting-defaults": {},
-  "identity-settings": ["render-device", "target-extent"],
+  "identity-settings": ["render-device", "target-extent", "scene-shader-source", "scene-assets-directory"],
   "runtime-settings": [
     "content-fit",
     "fps",

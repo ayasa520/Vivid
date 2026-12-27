@@ -14,7 +14,9 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <json-glib/json-glib.h>
 
+#include "../../renderer_api/vivid_scene_asset_sources.h"
 #include "SceneWallpaper.hpp"
+#include "Utils/AssetComparison.h"
 #include "Utils/Logging.h"
 #include "Utils/Platform.hpp"
 #include "WPSceneScriptMedia.hpp"
@@ -337,31 +339,17 @@ inline bool entry_file_is_legacy_scene_project(const std::string& entry_file) {
         g_ascii_strcasecmp(extension.c_str(), ".pkg") == 0;
 }
 
-inline std::string resolve_assets_path(const std::string& project_dir) {
-    /*
-     * Projects outside a Steam library (golden-test fixture scenes generated
-     * into the build tree) cannot reach the shared Wallpaper Engine assets by
-     * walking up their own path. The environment names that directory
-     * explicitly; it is only consulted when set and existing.
-     */
-    if (const char* override_dir = g_getenv("VIVID_SCENE_ASSETS_DIR");
-        override_dir && *override_dir && std::filesystem::is_directory(override_dir)) {
-        return override_dir;
-    }
-    auto dir = std::filesystem::path(project_dir);
-    for (auto current = dir; current.has_parent_path(); current = current.parent_path()) {
-        auto assets = current / "steamapps" / "common" / "wallpaper_engine" / "assets";
-        if (std::filesystem::is_directory(assets))
-            return assets.string();
-
-        if (current == current.root_path())
-            break;
-    }
-
-    return {};
+inline std::string resolve_assets_path(const std::string& project_dir, const char* selected_assets) {
+    if (wallpaper::diagnostics::IgnoreSharedAssets() ||
+        g_strcmp0(g_getenv("VIVID_SCENE_SHARED_ASSETS"), "0") == 0)
+        return {};
+    if (selected_assets) return selected_assets;
+    g_autofree gchar* path = vivid_scene_resolve_assets_directory(nullptr, nullptr, project_dir.c_str());
+    return path;
 }
 
-inline bool load_scene_project(const char* project_dir, SceneProject& project, const char* log_context) {
+inline bool load_scene_project(const char* project_dir, SceneProject& project,
+                               const char* log_context, const char* selected_assets = nullptr) {
     auto manifest_path = std::filesystem::path(project_dir) / "project.json";
     if (!std::filesystem::is_regular_file(manifest_path)) {
         g_warning("VividScene(%s): project manifest not found: %s", log_context, manifest_path.c_str());
@@ -410,14 +398,6 @@ inline bool load_scene_project(const char* project_dir, SceneProject& project, c
         return false;
     }
 
-    std::string assets_path = resolve_assets_path(project_dir);
-    if (assets_path.empty()) {
-        g_warning("VividScene(%s): failed to resolve Wallpaper Engine assets for %s",
-                  log_context,
-                  project_dir);
-        return false;
-    }
-
     project = {};
 
     if (json_object_has_member(object, "general")) {
@@ -448,16 +428,19 @@ inline bool load_scene_project(const char* project_dir, SceneProject& project, c
 
     project.project_dir = project_dir;
     project.scene_path = std::move(scene_path);
-    project.assets_path = std::move(assets_path);
+    // Project files and built-in image materials can satisfy a scene without
+    // a shared asset tree. Let the renderer report concrete missing dependencies.
+    project.assets_path = resolve_assets_path(project_dir, selected_assets);
     return true;
 }
 
 inline bool load_scene_project_with_overrides(const char* project_dir,
                                               const char* user_properties_json,
                                               SceneProject& project,
-                                              const char* log_context) {
+                                              const char* log_context,
+                                              const char* selected_assets = nullptr) {
     if (project_dir && *project_dir &&
-        !load_scene_project(project_dir, project, log_context)) {
+        !load_scene_project(project_dir, project, log_context, selected_assets)) {
         return false;
     }
 

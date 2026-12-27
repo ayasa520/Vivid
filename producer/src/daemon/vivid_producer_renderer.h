@@ -233,6 +233,10 @@ gboolean vivid_producer_renderer_has_live_worker(
     VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_startup_error(
     VividProducerRenderer* renderer);
+const gchar* vivid_producer_renderer_runtime_error(
+    VividProducerRenderer* renderer);
+const GPtrArray* vivid_producer_renderer_scene_errors(
+    VividProducerRenderer* renderer);
 void vivid_producer_renderer_clear_startup_error(
     VividProducerRenderer* renderer);
 gboolean vivid_producer_renderer_request_dmabuf_frame(VividProducerRenderer* renderer,

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <typeinfo>
 #include <vector>
@@ -101,6 +102,9 @@ struct _VividSceneProducer
     int postprocessing { 1 };
     int antialiasing { 1 };
     int texture_resolution { 0 };
+    bool use_library_shaders { false };
+    bool active_library_shaders { false };
+    std::optional<std::string> requested_assets_directory;
     guint32 width { 0 };
     guint32 height { 0 };
     double render_scale { 1.0 };
@@ -370,6 +374,19 @@ vivid_scene_producer_free(VividSceneProducer* self)
     delete self;
 }
 
+void
+vivid_scene_producer_set_assets(VividSceneProducer* self,
+                                gboolean use_library_shaders,
+                                const gchar* assets_directory)
+{
+    g_return_if_fail(self != nullptr);
+    self->use_library_shaders = !!use_library_shaders;
+    if (assets_directory)
+        self->requested_assets_directory = assets_directory;
+    else
+        self->requested_assets_directory.reset();
+}
+
 gboolean
 vivid_scene_producer_configure(VividSceneProducer* self,
                                 const gchar*         project_dir,
@@ -393,13 +410,17 @@ vivid_scene_producer_configure(VividSceneProducer* self,
     if (!load_scene_project_with_overrides(project_dir,
                                            user_properties_json,
                                            project,
-                                           "producer")) {
+                                           "producer",
+                                           self->requested_assets_directory
+                                               ? self->requested_assets_directory->c_str()
+                                               : nullptr)) {
         g_warning("VividSceneProducer: rejected project reload because project load failed: %s",
                   project_dir ? project_dir : "(null)");
         return FALSE;
     }
 
     const bool project_changed =
+        self->active_library_shaders != self->use_library_shaders ||
         self->project.scene_path != project.scene_path ||
         self->project.assets_path != project.assets_path ||
         self->project_dir != (project_dir ? project_dir : "");
@@ -499,6 +520,11 @@ vivid_scene_producer_configure(VividSceneProducer* self,
             self->scene->setPropertyObject(wallpaper::PROPERTY_LOAD_ERROR_CALLBACK,
                                            self->load_error_callback);
         }
+        // Stage the selection with the project before PROPERTY_SOURCE
+        // triggers the single reparse on the existing render device.
+        self->active_library_shaders = self->use_library_shaders;
+        self->scene->setPropertyBool(wallpaper::PROPERTY_BUILTIN_SHADERS,
+                                     !self->use_library_shaders);
         configure_scene_wallpaper(*self->scene,
                                   self->project,
                                   self->volume,
@@ -513,7 +539,9 @@ vivid_scene_producer_configure(VividSceneProducer* self,
                                   self->texture_resolution);
         self->scene_ready = true;
     } else {
-        if (user_properties_changed)
+        // A failed live import leaves the previous binding in use. An explicit
+        // configure with the same selection can retry once the file is available.
+        if (user_properties_changed || self->scene->userTextureRetryPending())
             sync_scene_user_properties(*self->scene, self->project);
         if (runtime_properties_changed)
             apply_scene_runtime_properties(*self->scene,
@@ -615,8 +643,19 @@ vivid_scene_producer_wait_scene_ready(VividSceneProducer* self, guint timeout_ms
      */
     const gint64 deadline = g_get_monotonic_time() + static_cast<gint64>(timeout_ms) * 1000;
     for (;;) {
-        if (self->scene->sceneLoaded()) {
-            return self->scene->flush(std::chrono::milliseconds(timeout_ms)) ? TRUE : FALSE;
+        if (self->scene->sceneLoaded() || self->scene->sceneLoadFailed()) {
+            // A second configure may already be queued while the load state
+            // still describes its predecessor. Cross both queues before
+            // interpreting a terminal state, then wait again if the new
+            // source is still being installed.
+            const gint64 remaining = deadline - g_get_monotonic_time();
+            if (remaining <= 0 ||
+                !self->scene->flush(std::chrono::milliseconds((remaining + 999) / 1000)))
+                return FALSE;
+            if (self->scene->sceneLoaded())
+                return TRUE;
+            if (self->scene->sceneLoadFailed())
+                return FALSE;
         }
         if (g_get_monotonic_time() >= deadline)
             return FALSE;

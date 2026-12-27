@@ -656,6 +656,24 @@ validate_set_state_payload(JsonObject* payload, GError** error)
         }
     }
     g_list_free(members);
+
+    if (json_object_has_member(payload, "scene-shader-source") &&
+        !vivid_scene_valid_shader_source(json_object_get_string_member(payload, "scene-shader-source"))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "scene-shader-source must be builtin or library");
+        return FALSE;
+    }
+    if (json_object_has_member(payload, "scene-assets-directory")) {
+        const gchar* path = json_object_get_string_member(payload, "scene-assets-directory");
+        g_autofree gchar* directory = vivid_scene_custom_assets_path(path);
+        if (!directory) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "Invalid scene assets directory: %s. Select a readable absolute path "
+                        "containing materials, shaders, fonts or another resource folder.", path);
+            return FALSE;
+        }
+        json_object_set_string_member(payload, "scene-assets-directory", directory);
+    }
     return TRUE;
 }
 
@@ -728,6 +746,8 @@ vivid_producer_config_reset_defaults(VividProducerConfig* config)
     config->gfx_postprocessing = 1;
     config->gfx_antialiasing = 1;
     config->gfx_texture_resolution = 0;
+    config->use_library_shaders = FALSE;
+    replace_string(&config->scene_assets_directory, "");
     config->startup_delay = 1000;
     config->show_panel_menu = TRUE;
     replace_string(&config->project_browser_filter_state, "");
@@ -746,6 +766,20 @@ load_string_member(JsonObject* object, const gchar* member, gchar** target)
         return;
 
     replace_string(target, json_object_get_string_member(object, member));
+}
+
+static void
+load_scene_assets(VividProducerConfig* config, JsonObject* object)
+{
+    if (json_object_has_member(object, "scene-shader-source")) {
+        const gchar* source = vivid_json_get_string(object, "scene-shader-source", "builtin");
+        config->use_library_shaders = g_strcmp0(source, "library") == 0;
+    }
+    if (json_object_has_member(object, "scene-assets-directory")) {
+        const gchar* path = vivid_json_get_string(object, "scene-assets-directory", "");
+        g_autofree gchar* directory = vivid_scene_custom_assets_path(path);
+        replace_string(&config->scene_assets_directory, directory ? directory : path);
+    }
 }
 
 static void
@@ -867,6 +901,7 @@ vivid_producer_config_clear(VividProducerConfig* config)
 
     g_free(config->config_path);
     g_free(config->change_wallpaper_directory_path);
+    g_free(config->scene_assets_directory);
     g_free(config->render_device);
     g_free(config->project_browser_filter_state);
     g_free(config->project_browser_sort_key);
@@ -972,6 +1007,7 @@ vivid_producer_config_load(VividProducerConfig* config)
         json_get_int_clamped(global, "gfx-antialiasing", config->gfx_antialiasing, 0, 3);
     config->gfx_texture_resolution =
         json_get_int_clamped(global, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
+    load_scene_assets(config, global);
     config->startup_delay = json_get_int_clamped(global, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
     load_string_member(global, "project-browser-filter-state", &config->project_browser_filter_state);
@@ -1077,6 +1113,8 @@ builder_add_config_global(JsonBuilder* builder, const VividProducerConfig* confi
     ADD_INT("gfx-postprocessing", config->gfx_postprocessing);
     ADD_INT("gfx-antialiasing", config->gfx_antialiasing);
     ADD_INT("gfx-texture-resolution", config->gfx_texture_resolution);
+    ADD_STRING("scene-shader-source", vivid_scene_shader_source(config->use_library_shaders));
+    ADD_STRING("scene-assets-directory", config->scene_assets_directory);
     ADD_INT("startup-delay", config->startup_delay);
     ADD_BOOL("show-panel-menu", config->show_panel_menu);
     ADD_STRING("project-browser-filter-state", config->project_browser_filter_state);
@@ -1211,6 +1249,7 @@ apply_set_state_payload(VividProducerConfig* config,
         json_get_int_clamped(payload, "gfx-antialiasing", config->gfx_antialiasing, 0, 3);
     config->gfx_texture_resolution =
         json_get_int_clamped(payload, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
+    load_scene_assets(config, payload);
     config->startup_delay = json_get_int_clamped(payload, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);
     load_string_member(payload, "project-browser-filter-state", &config->project_browser_filter_state);

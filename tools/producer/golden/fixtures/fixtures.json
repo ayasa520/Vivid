@@ -2,6 +2,15 @@
   "_comment": "Feature-isolated fixture scenes for golden.py --tier fixtures. 'families' expand into one fixture per official asset (effects). Each entry names the official documentation pages it covers (relative to docs/en/); COVERAGE-MATRIX.md is derived from these lists plus the workshop probe report. Optional 'scenario' selects a scenarios/*.json for the fixture.",
   "families": [
     {
+      "kind": "image-coverage"
+    },
+    {
+      "kind": "sprite-occlusion"
+    },
+    {
+      "kind": "animation-layers"
+    },
+    {
       "kind": "model-depth-volumetrics"
     },
     {
@@ -12156,6 +12165,132 @@
         }
       ]
     },
+    "material-tube-light": {
+      "description": "Three material generations share a long, tilted tube light. The first image keeps its fixed legacy light slots. The other two receive light along the segment.",
+      "docs": ["scene/first/assets.md"],
+      "scenario": "fixture-projected-light",
+      "properties": {
+        "lamp": {"type": "bool", "value": true}
+      },
+      "layers": [
+        {
+          "origin": [384, 540, 0],
+          "shader": "genericimage2",
+          "material": {"combos": {"LIGHTING": 1}}
+        },
+        {
+          "origin": [960, 540, 0],
+          "shader": "genericimage3",
+          "material": {"combos": {"LIGHTING": 1}}
+        },
+        {
+          "origin": [1536, 540, 0],
+          "shader": "genericimage4",
+          "material": {"combos": {"LIGHTING": 1}}
+        }
+      ],
+      "objects": [
+        {
+          "id": 10,
+          "light": "ltube",
+          "name": "strip",
+          "origin": "280 392 280",
+          "angles": "0 0 0.22",
+          "scale": "700 1 1",
+          "radius": 620,
+          "intensity": 2,
+          "color": "0.9 0.45 0.2",
+          "exponent": 1,
+          "visible": {"value": true, "user": "lamp"}
+        }
+      ]
+    },
+    "material-projected-light": {
+      "description": "A rolled spot projects a gradient onto a rotated normal map. Disabling the lamp leaves the ambient color, and enabling it restores the same bounded projection.",
+      "docs": ["scene/first/assets.md"],
+      "scenario": "fixture-projected-light",
+      "properties": {
+        "lamp": {"type": "bool", "value": true}
+      },
+      "texture_assets": {
+        "surface": {"kind": "checker"},
+        "normal": {"kind": "noise", "size": [128, 128], "seed": 174},
+        "projection": {"kind": "gradient"}
+      },
+      "layers": [
+        {
+          "name": "receiver",
+          "texture_key": "surface",
+          "size": [1024, 576],
+          "angles": [0, 0, 0.4],
+          "shader": "genericimage4",
+          "material": {
+            "textures": ["surface", "normal"],
+            "combos": {"LIGHTING": 1}
+          }
+        }
+      ],
+      "objects": [
+        {
+          "id": 991,
+          "name": "projector",
+          "light": "lspot",
+          "angles": "0.64 1.5707963 0",
+          "origin": "960 540 350",
+          "scale": "1 1 1",
+          "radius": 1000,
+          "intensity": 4,
+          "color": "0.8 0.2 0.9",
+          "innercone": 20,
+          "outercone": 45,
+          "exponent": 1,
+          "castshadow": false,
+          "usecookie": true,
+          "cookie": "projection",
+          "visible": {"value": true, "user": "lamp"}
+        }
+      ]
+    },
+    "material-optional-texture": {
+      "description": "Selecting the first overlay enables a sampler, replacing it changes only its image, and clearing the selection restores the base shader.",
+      "docs": ["scene/userproperties/texturevariant.md"],
+      "scenario": "fixture-optional-texture",
+      "properties": {
+        "selection": {"type": "file", "value": ""}
+      },
+      "texture_assets": {
+        "base": {"kind": "checker"},
+        "overlay-a": {"kind": "gradient", "size": [96, 64]},
+        "overlay-b": {"kind": "rings", "size": [64, 96]}
+      },
+      "asset_files": [
+        "shaders/golden/optional-texture.vert",
+        "shaders/golden/optional-texture.frag"
+      ],
+      "files": {
+        "models/overlay.json": {
+          "width": 960,
+          "height": 720,
+          "material": "materials/overlay.json"
+        },
+        "materials/overlay.json": {
+          "passes": [
+            {
+              "shader": "golden/optional-texture",
+              "blending": "translucent",
+              "cullmode": "nocull",
+              "depthtest": "disabled",
+              "depthwrite": "disabled",
+              "textures": ["base", ""],
+              "usertextures": [{}, {"name": "selection"}]
+            }
+          ]
+        }
+      },
+      "layers": [
+        {"name": "overlay", "model": "models/overlay.json", "size": [960, 720]}
+      ]
+    },
     "material-texture-retirement": {
       "description": "Two live material texture bindings cycle through otherwise unreferenced inputs while a hidden peer retains the authored texture; trace resource counts expose retired image storage",
       "docs": [
@@ -12697,6 +12832,123 @@
             2.5,
             2.5
           ]
+        }
+      ]
+    },
+    "script-imported-model": {
+      "description": "Two dynamic layers import the same project model. Both the explicit handle and the nested handle take priority over a shared solid layer of the same name.",
+      "docs": ["scene/first/assets.md"],
+      "files": {
+        "models/workshop/42/util/solidlayer.json": {
+          "width": 320,
+          "height": 320,
+          "material": "materials/imported.json",
+          "autosize": false
+        },
+        "materials/imported.json": {
+          "passes": [{
+            "shader": "genericimage2",
+            "blending": "translucent",
+            "cullmode": "nocull",
+            "depthtest": "disabled",
+            "depthwrite": "disabled",
+            "textures": ["imported"]
+          }]
+        }
+      },
+      "texture_assets": {"imported": {"kind": "gradient"}},
+      "layers": [{
+        "visible_binding": {
+          "value": true,
+          "script": "'use strict';\nconst __workshopId = '42';\nlet started = false;\nexport function update(value) {\n    if (started) return value;\n    started = true;\n    const file = 'models/util/solidlayer.json';\n    const cards = [thisScene.createLayer({file, workshopId: '42'}), thisScene.createLayer({image: {file}, size: '320 320', name: 'nested'})];\n    for (let i = 0; i < 2; i++) {\n        const card = cards[i];\n        if (!card || thisScene.getInitialLayerConfig(card).image !== 'models/workshop/42/util/solidlayer.json') throw new Error('model scope ' + i);\n        card.origin = new Vec3(416 + i * 1088, 540, 0);\n        card.size = new Vec2(320, 320);\n    }\n    return value;\n}"
+        }
+      }]
+    },
+    "text-hidden-font": {
+      "description": "A hidden group follows its label in scene order. Updating the label and briefly toggling the group within one update must not require the invisible font.",
+      "docs": ["scene/first/assets.md"],
+      "layers": [{
+        "visible_binding": {
+          "value": true,
+          "script": "'use strict';\nlet updated = false;\nexport function update(value) {\n    if (!updated) {\n        updated = true;\n        const group = thisScene.getLayer('group');\n        group.visible = true;\n        thisScene.getLayer('label').text = 'Later';\n        group.visible = false;\n    }\n    return value;\n}"
+        }
+      }],
+      "objects": [
+        {
+          "id": 8,
+          "name": "label",
+          "parent": 9,
+          "origin": "960 540 0",
+          "angles": "0 0 0",
+          "scale": "1 1 1",
+          "size": "640 240",
+          "text": "Hidden",
+          "pointsize": 32,
+          "font": "fonts/kust.ttf",
+          "visible": true
+        },
+        {
+          "id": 9,
+          "name": "group",
+          "origin": "0 0 0",
+          "angles": "0 0 0",
+          "scale": "1 1 1",
+          "visible": false
+        }
+      ]
+    },
+    "animation-lookup": {
+      "description": "A script starts a named timeline on a second layer. Missing local, scene and skeletal names must return null. The right checker fades while the left one stays opaque.",
+      "docs": [
+        "scene/timeline/introduction.md"
+      ],
+      "layers": [
+        {
+          "name": "controller",
+          "origin": [560, 540, 0],
+          "visible_binding": {
+            "value": true,
+            "script": "'use strict';\nlet checked = false;\nexport function update(value) {\n  if (!checked) {\n    checked = true;\n    if (thisScene.getLayer() !== undefined || thisScene.getLayer(undefined) !== null || thisScene.getLayer(-1) !== null || thisScene.getLayer('missing') !== null || thisScene.getLayer(thisScene.getLayerCount()) !== null) throw new Error('unexpected layer');\n    if (thisLayer.getParent() !== null || thisLayer.getVideoTexture() !== null || thisLayer.getTextureAnimation() !== null || thisLayer.getAttachmentIndex('missing') >= 0 || thisScene.getInitialLayerConfig('missing') !== null) throw new Error('unexpected resource');\n    if (thisLayer.getAnimation('fade') !== null || thisScene.getAnimation('missing') !== null || thisLayer.getAnimationLayer('missing') !== null) throw new Error('unexpected animation');\n    const target = thisScene.getLayer('target');\n    if (!target.getAnimation('fade') || !target.getAnimation('alpha')) throw new Error('missing timeline');\n    thisScene.getAnimation('fade').play();\n  }\n  return value;\n}"
+          }
+        },
+        {
+          "name": "target",
+          "origin": [1360, 540, 0],
+          "alpha_binding": {
+            "value": 1,
+            "animation": {
+              "options": {
+                "name": "fade",
+                "fps": 30,
+                "length": 16,
+                "mode": "single",
+                "startpaused": true
+              },
+              "c0": [
+                {"frame": 0, "value": 1},
+                {"frame": 15, "value": 0.25}
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "cursor-dispatch": {
+      "description": "An invisible full-height strip listens for enter, move, down, up and click. A complete gesture fades the visible checker on the right.",
+      "layers": [
+        {
+          "name": "sensor",
+          "origin": [384, 540, 0],
+          "size": [240, 1080],
+          "visible": false,
+          "alpha_binding": {
+            "value": 1,
+            "script": "'use strict';\nlet events = 0;\nexport function cursorEnter() { events |= 1; }\nexport function cursorMove() { events |= 2; }\nexport function cursorDown() { events |= 4; }\nexport function cursorUp() { events |= 8; }\nexport function cursorClick() {\n  if (events !== 15) throw new Error('missing cursor event ' + events);\n  thisScene.getLayer('indicator').alpha = 0.25;\n}"
+          }
+        },
+        {
+          "name": "indicator",
+          "origin": [1360, 540, 0]
         }
       ]
     },

@@ -8,6 +8,8 @@
 
 Vivid 是 Wallpaper Engine 的 Linux 开源重实现。
 
+Vivid 为场景壁纸提供内置着色器。其他共享资源可以从 Steam 库或[自定义资源目录](#场景资源)加载。
+
 **本项目使用 VIBE CODING 开发。**
 
 ## 安装发行版
@@ -93,6 +95,18 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 
 先启动 producer，再运行 `vivid-layer-shell-consumer`。合成器的自启动配置见
 [layer-shell consumer 指南](consumer/layer-shell/README.md)。
+
+## 场景资源
+
+在“设置 → 场景资源”中，着色器来源可选“内置”（默认）或“资源库”。优先使用壁纸自带文件。
+纹理、字体、材质、效果、模型和粒子等由壁纸或同一个外部资源目录提供。
+
+- 使用 Steam 时，在“壁纸库”填写 Steam 库路径，“资源目录”留空。Vivid 会在这个库和壁纸所在的 Steam 库中查找 Wallpaper Engine 的 `assets` 目录。
+- 使用自己的资源时，点击“选择目录”，选中包含 `materials/`、`fonts/` 或 `shaders/` 等子目录的文件夹。确认后立即生效。也可以手动填写绝对路径，点击“应用目录”。自定义目录生效后，缺失文件不会从 Steam 补齐。
+- Flatpak 无法直接访问某个目录时，请通过“选择目录”授权。设置里可能显示系统提供的 `/run/flatpak/doc/…` 等路径。保留该路径即可。
+- “恢复自动查找”会清空自定义路径。设置页会显示实际使用的目录。
+
+加载失败时，WebUI 会弹窗提示原因。详见[场景资源与兼容性检查](docs/scene-assets.md)。
 
 ## 使用本地视频壁纸
 

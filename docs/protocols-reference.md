@@ -344,6 +344,7 @@ Variable-length binary body.
 | `ok` | `ok` |
 | `requestId` | `requestId` |
 | `requestOpcode` | `requestOpcode` |
+| `statusOnly` | `statusOnly` |
 
 ### `DMABUF_CAPS`
 
@@ -528,6 +529,8 @@ Variable-length binary body.
 | `gfx-postprocessing` | `gfxPostprocessing` | int |
 | `gfx-antialiasing` | `gfxAntialiasing` | int |
 | `gfx-texture-resolution` | `gfxTextureResolution` | int |
+| `scene-shader-source` | `sceneShaderSource` | string |
+| `scene-assets-directory` | `sceneAssetsDirectory` | string |
 | `startup-delay` | `startupDelay` | int |
 | `show-panel-menu` | `showPanelMenu` | bool |
 | `project-browser-filter-state` | `projectBrowserFilterState` | string |

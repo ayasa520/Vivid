@@ -1,0 +1,18 @@
+{
+  "_comment": "Sample the same lamp before and after a visibility cycle. The first and last frames have identical lighting.",
+  "width": 960,
+  "height": 540,
+  "fps": 30,
+  "steps": 14,
+  "seed": 1,
+  "epoch": 1700000000,
+  "content_fit": 1,
+  "mute": true,
+  "user_properties": {"lamp": true},
+  "events": [
+    {"step": 4, "properties": {"lamp": false}},
+    {"step": 9, "properties": {"lamp": true}}
+  ],
+  "snapshots": [3, 8, 13],
+  "trace_steps": [3, 8, 13]
+}

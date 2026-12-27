@@ -1,3 +1,4 @@
+#include <gio/gio.h>
 #include "../vivid_producer_config.h"
 #include "../../protocol/vivid_display_protocol.h"
 
@@ -71,6 +72,88 @@ test_display_project(void)
 }
 
 static void
+test_scene_asset_sources(void)
+{
+    g_autofree gchar* root = g_dir_make_tmp("vivid-scene-assets-XXXXXX", NULL);
+    g_assert_nonnull(root);
+    g_autofree gchar* config_path = g_build_filename(root, "config.json", NULL);
+    g_autofree gchar* pack = g_build_filename(root, "my pack", NULL);
+    g_autofree gchar* materials = g_build_filename(pack, "materials", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(materials, 0700), ==, 0);
+    VividProducerConfig config;
+    VividConfigChanges changes;
+    vivid_producer_config_init(&config, config_path);
+    g_assert_false(config.use_library_shaders);
+    g_assert_cmpstr(config.scene_assets_directory, ==, "");
+
+    g_autoptr(JsonObject) patch = json_object_new();
+    json_object_set_string_member(patch, "sceneShaderSource", "library");
+    json_object_set_string_member(patch, "sceneAssetsDirectory", pack);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, patch, &changes, NULL));
+    g_assert_false(changes.rebind_outputs);
+    g_assert_true(config.use_library_shaders);
+    g_assert_cmpstr(config.scene_assets_directory, ==, pack);
+    g_assert_true(vivid_producer_config_save(&config));
+    vivid_producer_config_reset_defaults(&config);
+    g_assert_true(vivid_producer_config_load(&config));
+    g_assert_true(config.use_library_shaders);
+    g_assert_cmpstr(config.scene_assets_directory, ==, pack);
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
+    JsonObject* global = json_object_get_object_member(json_node_get_object(snapshot), "global");
+    g_assert_cmpstr(json_object_get_string_member(global, "scene-shader-source"), ==, "library");
+    g_assert_cmpstr(json_object_get_string_member(global, "scene-assets-directory"), ==, pack);
+    g_assert_false(json_object_has_member(global, "scene-texture-source"));
+
+    g_autoptr(GError) error = NULL;
+    json_object_set_string_member(patch, "scene-shader-source", "auto");
+    g_assert_false(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, patch, &changes, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error(&error);
+    json_object_set_string_member(patch, "scene-shader-source", "builtin");
+    json_object_set_string_member(patch, "scene-assets-directory", root);
+    g_assert_false(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, patch, &changes, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, root));
+    g_assert_true(config.use_library_shaders);
+    g_assert_cmpstr(config.scene_assets_directory, ==, pack);
+
+    g_autoptr(JsonNode) reset = json_from_string("{\"resetDefaults\":true}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(reset), &changes, NULL));
+    g_assert_false(config.use_library_shaders);
+    g_assert_cmpstr(config.scene_assets_directory, ==, "");
+    vivid_producer_config_clear(&config);
+
+    g_autofree gchar* apps = g_build_filename(root, "steamapps", NULL);
+    g_autofree gchar* common = g_build_filename(apps, "common", NULL);
+    g_autofree gchar* install = g_build_filename(common, "wallpaper_engine", NULL);
+    g_autofree gchar* assets = g_build_filename(install, "assets", NULL);
+    g_autofree gchar* fonts = g_build_filename(assets, "fonts", NULL);
+    g_autofree gchar* project = g_build_filename(apps, "workshop", "content", "431960", "1", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(fonts, 0700), ==, 0);
+    g_autofree gchar* sibling = g_build_filename(install, "shaders", NULL);
+    g_assert_cmpint(g_mkdir(sibling, 0700), ==, 0);
+    g_autofree gchar* detected = vivid_scene_steam_assets_path(project);
+    g_autofree gchar* selected = vivid_scene_steam_assets_path(root);
+    g_autofree gchar* nested = vivid_scene_custom_assets_path(install);
+    g_assert_cmpstr(detected, ==, assets);
+    g_assert_cmpstr(selected, ==, assets);
+    g_assert_cmpstr(nested, ==, assets);
+    if (g_strcmp0(g_getenv("VIVID_SCENE_SHARED_ASSETS"), "0") != 0) {
+        g_autofree gchar* custom = vivid_scene_resolve_assets_directory(pack, root, project);
+        g_assert_cmpstr(custom, ==, pack);
+    }
+
+    g_assert_cmpint(g_remove(config_path), ==, 0);
+    const gchar* folders[] = {fonts, assets, sibling, install, common, apps, materials, pack, root};
+    for (guint i = 0; i < G_N_ELEMENTS(folders); ++i)
+        g_assert_cmpint(g_rmdir(folders[i]), ==, 0);
+}
+
+static void
 test_output_changes(void)
 {
     VividProducerConfig config;
@@ -110,6 +193,7 @@ main(int argc, char** argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
     g_test_add_func("/config/display-project", test_display_project);
+    g_test_add_func("/config/scene-asset-sources", test_scene_asset_sources);
     g_test_add_func("/config/output-changes", test_output_changes);
     return g_test_run();
 }

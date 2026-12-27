@@ -1,0 +1,20 @@
+{
+  "_comment": "The two base frames and both visits to overlay-a must match each other within each pair. The three selected images are distinct.",
+  "width": 960,
+  "height": 540,
+  "fps": 30,
+  "steps": 24,
+  "seed": 1,
+  "epoch": 1700000000,
+  "content_fit": 1,
+  "mute": true,
+  "user_properties": {"selection": ""},
+  "events": [
+    {"step": 4, "properties": {"selection": "overlay-a"}},
+    {"step": 9, "properties": {"selection": "overlay-b"}},
+    {"step": 14, "properties": {"selection": ""}},
+    {"step": 19, "properties": {"selection": "overlay-a"}}
+  ],
+  "snapshots": [3, 8, 13, 18, 23],
+  "trace_steps": [3, 8, 13, 18, 23]
+}

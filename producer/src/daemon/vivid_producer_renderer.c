@@ -118,6 +118,7 @@ typedef struct
 {
     void* module;
     VividSceneProducer* instance;
+    void (*set_assets_func)(VividSceneProducer*, gboolean, const gchar*);
 
     VividSceneProducer* (*new_func)(void);
     void (*free_func)(VividSceneProducer* self);
@@ -245,6 +246,8 @@ struct _VividProducerRenderer
     gint     gfx_postprocessing;
     gint     gfx_antialiasing;
     gint     gfx_texture_resolution;
+    gboolean use_library_shaders;
+    gchar* resolved_assets_directory;
     gboolean playback_paused;
     gboolean playback_stopped;
     guint64  generation;
@@ -703,6 +706,7 @@ vivid_producer_scene_load(VividProducerRenderer* renderer)
     LOAD_SCENE_SYMBOL(new_func, "vivid_scene_producer_new");
     LOAD_SCENE_SYMBOL(free_func, "vivid_scene_producer_free");
     LOAD_SCENE_SYMBOL(configure_func, "vivid_scene_producer_configure");
+    LOAD_SCENE_SYMBOL(set_assets_func, "vivid_scene_producer_set_assets");
     LOAD_SCENE_SYMBOL(set_playing_func, "vivid_scene_producer_set_playing");
     LOAD_SCENE_SYMBOL(set_pointer_motion_func, "vivid_scene_producer_set_pointer_motion");
     LOAD_SCENE_SYMBOL(set_pointer_button_func, "vivid_scene_producer_set_pointer_button");
@@ -1112,6 +1116,9 @@ vivid_producer_scene_start(VividProducerRenderer* renderer,
         return FALSE;
 
     const gdouble volume = CLAMP((gdouble)renderer->volume / 100.0, 0.0, 1.0);
+    renderer->scene.set_assets_func(renderer->scene.instance,
+                                    renderer->use_library_shaders,
+                                    renderer->resolved_assets_directory);
     if (!renderer->scene.configure_func(renderer->scene.instance,
                                         project_path,
                                         renderer->user_properties_json,
@@ -1157,6 +1164,9 @@ vivid_producer_video_apply_audio_state(VividProducerRenderer* renderer)
     if (renderer->mode == VIVID_PRODUCER_RENDERER_MODE_SCENE_PENDING &&
         renderer->scene.instance &&
         renderer->scene.configure_func) {
+        renderer->scene.set_assets_func(renderer->scene.instance,
+                                        renderer->use_library_shaders,
+                                        renderer->resolved_assets_directory);
         renderer->scene.configure_func(renderer->scene.instance,
                                        renderer->project_path,
                                        renderer->user_properties_json,
@@ -1506,6 +1516,9 @@ vivid_producer_scene_refresh_config(VividProducerRenderer* renderer)
         return FALSE;
 
     const gdouble volume = CLAMP((gdouble)renderer->volume / 100.0, 0.0, 1.0);
+    renderer->scene.set_assets_func(renderer->scene.instance,
+                                    renderer->use_library_shaders,
+                                    renderer->resolved_assets_directory);
     const gboolean ok = renderer->scene.configure_func(renderer->scene.instance,
                                                        renderer->project_path,
                                                        renderer->user_properties_json,
@@ -1595,6 +1608,7 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     vivid_producer_scene_unload(renderer);
     vivid_producer_web_unload(renderer);
     g_clear_pointer(&renderer->project_path, g_free);
+    g_clear_pointer(&renderer->resolved_assets_directory, g_free);
     g_clear_pointer(&renderer->user_properties_json, g_free);
     g_clear_pointer(&renderer->media_state_json, g_free);
     g_clear_pointer(&renderer->audio_samples, g_variant_unref);
@@ -1645,7 +1659,11 @@ vivid_producer_renderer_apply_config(VividProducerRenderer*     renderer,
         render_device_changed;
     const gboolean user_properties_changed =
         g_strcmp0(renderer->user_properties_json, next_user_properties) != 0;
+    g_autofree gchar* directory = vivid_scene_resolve_assets_directory(
+        config->scene_assets_directory, config->change_wallpaper_directory_path, next_project_path);
     const gboolean scene_config_changed =
+        renderer->use_library_shaders != config->use_library_shaders ||
+        g_strcmp0(renderer->resolved_assets_directory, directory) != 0 ||
         video_config_changed ||
         user_properties_changed;
 
@@ -1659,6 +1677,9 @@ vivid_producer_renderer_apply_config(VividProducerRenderer*     renderer,
     renderer->gfx_postprocessing = next_gfx_postprocessing;
     renderer->gfx_antialiasing = next_gfx_antialiasing;
     renderer->gfx_texture_resolution = next_gfx_texture_resolution;
+    renderer->use_library_shaders = config->use_library_shaders;
+    g_free(renderer->resolved_assets_directory);
+    renderer->resolved_assets_directory = g_steal_pointer(&directory);
     g_free(renderer->user_properties_json);
     renderer->user_properties_json = g_strdup(next_user_properties);
     g_free(renderer->render_device);

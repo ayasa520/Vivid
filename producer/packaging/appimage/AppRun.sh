@@ -5,6 +5,7 @@ set -eu
 # groups and signal handling identical to the Flatpak build.
 unset LD_PRELOAD PYTHONPATH GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0
 export VIVID_PRODUCER_COMMAND="$APPDIR/bin/vivid-producer"
+export VIVID_DIRECTORY_CHOOSER="$APPDIR/bin/vivid-choose-directory"
 export VIVID_RENDERER_REGISTRY="$APPDIR/renderers"
 export VIVID_WEBUI_ROOT="$APPDIR/share/vivid-producer/webui"
 export VIVID_PYTHON="$APPDIR/bin/python3"

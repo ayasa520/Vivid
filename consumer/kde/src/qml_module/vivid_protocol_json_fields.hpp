@@ -76,6 +76,7 @@ struct CONTROL_ENVELOPE {
     static inline const QString ok{QStringLiteral("ok")};
     static inline const QString requestId{QStringLiteral("requestId")};
     static inline const QString requestOpcode{QStringLiteral("requestOpcode")};
+    static inline const QString statusOnly{QStringLiteral("statusOnly")};
 };
 
 struct DMABUF_CAPS {

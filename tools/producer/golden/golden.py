@@ -18,6 +18,7 @@ Layout
 Commands
   probe     capture each wallpaper briefly and record which renderer mechanisms it exercises
   init      determinism self-check: capture N times, require identical hashes, classify
+  assets    compare shared and built-in resources with fixed video input and exact pixels
   run       capture the tier, compare with the baseline, write a report; exit 1 on failure
   promote   accept candidate frames of a run as the new baseline (records the reason)
   packet    build a bounded review packet (composite + crops + trace diff) for one failure
@@ -30,6 +31,7 @@ Workshop wallpapers. Fixture captures may instead use VIVID_SCENE_ASSETS_DIR dir
 """
 
 import argparse
+from collections import Counter
 import datetime as dt
 import json
 import os
@@ -212,7 +214,8 @@ def tolerance_for(wallpaper_id, tiers, config):
     return tolerance, entry.get("mask")
 
 
-def run_capture(project, scenario_path, out_dir, *, extra=(), size=None, steps=None):
+def run_capture(project, scenario_path, out_dir, *, extra=(), size=None, steps=None,
+                shared_assets=None):
     """Capture one scenario into out_dir; returns (ok, log_path)."""
     if not LIBRARY.exists():
         sys.exit(f"error: {LIBRARY} not found; run `tools/vivid.sh build direct-run` first")
@@ -243,7 +246,12 @@ def run_capture(project, scenario_path, out_dir, *, extra=(), size=None, steps=N
     cmd += list(extra)
     log_path = out_dir / "capture.log"
     env = dict(os.environ)
-    env.setdefault("VIVID_SCENE_ASSETS_DIR", str(assets_dir()))
+    if "--trace-shared-assets" in extra:
+        # The two runs choose their own mount policy, independent of shell overrides.
+        env.pop("WESCENE_LOCKSTEP_ASSETS", None)
+        env.pop("VIVID_SCENE_SHARED_ASSETS", None)
+    if "--no-shared-assets" not in extra:
+        env["VIVID_SCENE_ASSETS_DIR"] = str(shared_assets or assets_dir())
     with open(log_path, "w") as log:
         result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
     ok = result.returncode == 0 and (out_dir / "manifest.json").exists()
@@ -456,6 +464,126 @@ def cmd_probe(args):
         print(f"{wallpaper_id}: " + (", ".join(f"{k}={v}" for k, v in markers.items()) or "(none)"))
     save_json(RUNS_ROOT / "probe" / "probe-report.json", report)
     print(f"report written to {RUNS_ROOT / 'probe' / 'probe-report.json'}")
+
+
+def summarize_asset_reads(results, target):
+    """Index remaining shared inputs across the projects actually captured."""
+    files = {}
+    independent = []
+    failed = []
+    for project, result in results.items():
+        reads = result["reads"][target]
+        if result["status"] != "PASS":
+            failed.append(project)
+        elif not reads:
+            independent.append(project)
+        for name, count in reads.items():
+            files.setdefault(name, {})[project] = count
+    return {
+        "source": target,
+        "passed_without_shared_reads": sorted(independent),
+        "failed": sorted(failed),
+        "files": {name: files[name] for name in sorted(files)},
+    }
+
+
+def cmd_assets(args):
+    """Compare the same renderer, device and inputs with two different asset sources."""
+    candidate = args.candidate_assets_dir
+    if candidate is not None:
+        candidate = candidate.expanduser().resolve()
+        if not candidate.is_dir():
+            sys.exit(f"error: candidate assets directory does not exist: {candidate}")
+    tiers = load_tiers()
+    if args.effects:
+        if args.ids or args.tier:
+            sys.exit("error: choose --effects, --ids or --tier")
+        installed = {p.parent.name for p in (assets_dir() / "effects").glob("*/effect.json")}
+        names = installed if args.effects == "all" else set(args.effects.split(","))
+        if names - installed:
+            sys.exit(f"error: unavailable effects: {', '.join(sorted(names - installed))}")
+        ids = [f"effect-{name}" for name in sorted(names)]
+    else:
+        ids = resolve_ids(args, tiers)
+    if not ids:
+        sys.exit("No scene projects selected")
+    RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=f"assets-{now_id()}-", dir=RUNS_ROOT))
+    if args.effects:
+        subprocess.run([sys.executable, str(FIXTURE_GENERATOR), "--assets", str(assets_dir()),
+                        "--output", str(run), "--reference-effects", *sorted(names)], check=True)
+    common = ["--hold-video-preroll", "--trace-shared-assets", "--vk-validation"]
+    if args.render_node:
+        common.extend(["--render-node", args.render_node])
+    target = "standalone" if args.standalone else "builtin"
+    variants = {
+        "library": ["--shader-source", "library"],
+        target: ["--shader-source", "builtin"] + (["--no-shared-assets"] if args.standalone else []),
+    }
+    results = {}
+    for wid in ids:
+        project = run / "projects" / wid if args.effects else project_dir(wid)
+        # Fixture-specific scenarios supply the inputs needed to reach their
+        # assertions. Workshop and effect comparisons use the shorter sweep.
+        override = args.scenario or (None if wid.startswith("fixture:") else "selfcheck")
+        scenario, path = scenario_for(wid, tiers, override=override)
+        out = run / wid.replace(":", "_")
+        result = {"scenario": scenario, "reads": {}, "frames": {}, "errors": []}
+        if candidate is not None:
+            result["candidate_assets_dir"] = str(candidate)
+        results[wid] = result
+        captures = {}
+        for mode, flags in variants.items():
+            ok, log = run_capture(project, path, out / mode, extra=common + flags,
+                                  shared_assets=candidate if mode == target else None)
+            text = log.read_text(errors="replace")
+            files = Counter(re.findall(r"^INFO SceneSharedAsset: /(.+)$", text, re.M))
+            result["reads"][mode] = dict(files)
+            if not ok:
+                reason = re.search(r"^RuntimeError: scene load failed: (.+)$", text, re.M)
+                detail = f" ({reason[1]})" if reason else ""
+                result["errors"].append(f"{mode} capture failed{detail}, see {log}")
+                continue
+            if f"SceneAssetSource: {mode}" not in text:
+                result["errors"].append(f"{mode} asset source unconfirmed, see {log}")
+                continue
+            if re.search(r"^ERROR |^validation layer: |VUID-", text, re.M):
+                result["errors"].append(f"{mode} renderer diagnostics in {log}")
+            if mode == "standalone" and files:
+                result["errors"].append("standalone capture opened shared files")
+            if mode == target and args.require_local_shaders:
+                shaders = sorted(p for p in files if "shaders" in Path(p.casefold()).parts[:-1])
+                if shaders:
+                    result["errors"].append("shared shaders opened: " + ", ".join(shaders))
+            captures[mode] = load_json(out / mode / "manifest.json")
+        if len(captures) == 2:
+            a, b = captures["library"], captures[target]
+            for key in ("library", "gpu", "scenario_sha256", "fontconfig_sha256"):
+                if a[key] != b[key]:
+                    result["errors"].append(f"{key} changed between captures")
+            left, right = ({f["step"]: f for f in c["frames"]} for c in (a, b))
+            if not left or left.keys() != right.keys():
+                result["errors"].append("missing or unmatched capture steps")
+            for step in sorted(left.keys() & right.keys()):
+                verdict = {"status": "PASS", "changed_pixels": 0, "max_channel_delta": 0}
+                if left[step]["sha256"] != right[step]["sha256"]:
+                    verdict = compare_images(left[step]["path"], right[step]["path"], DEFAULT_TOLERANCE)
+                result["frames"][step] = verdict
+                if verdict["status"] != "PASS":
+                    result["errors"].append(f"pixel mismatch at step {step}")
+        result["status"] = "FAIL" if result["errors"] else "PASS"
+        print(wid, result["status"], "shared files",
+              len(result["reads"]["library"]), "->", len(result["reads"][target]),
+              ", ".join(result["errors"]), flush=True)
+        save_json(run / "assets.json", results)
+    dependencies = summarize_asset_reads(results, target)
+    save_json(run / "dependencies.json", dependencies)
+    print(f"{len(dependencies['passed_without_shared_reads'])}/{len(results)} projects passed "
+          f"without shared reads, {len(dependencies['files'])} distinct shared files opened, "
+          f"{len(dependencies['failed'])} failed")
+    print(f"Report saved to {run / 'assets.json'}")
+    if any(entry["errors"] for entry in results.values()):
+        raise SystemExit(1)
 
 
 def cmd_init(args):
@@ -832,6 +960,18 @@ def main():
     p = sub.add_parser("probe", help="scan wallpapers for mechanism coverage")
     selection(p)
     p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("assets", help="compare built-in and library shaders, and report shared file reads")
+    selection(p)
+    p.add_argument("--effects", help="probe shared effects by name (comma-separated names or all)")
+    p.add_argument("--render-node", help="DRM render node for both captures")
+    sources = p.add_mutually_exclusive_group()
+    sources.add_argument("--standalone", action="store_true", help="disable shared resources in the second run")
+    sources.add_argument("--candidate-assets-dir", type=Path,
+                         help="use a separate resource directory only for the second run")
+    p.add_argument("--require-local-shaders", action="store_true",
+                   help="fail if the second capture opens any shader or include from the shared directory")
+    p.set_defaults(func=cmd_assets)
 
     p = sub.add_parser("init", help="determinism self-check and classification")
     selection(p)

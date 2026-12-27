@@ -1,3 +1,4 @@
+from email.message import Message
 import io
 import json
 import pathlib
@@ -6,6 +7,53 @@ import unittest
 from unittest import mock
 
 import vivid_webui_server as webui
+
+
+class ResourceDirectoryTest(unittest.TestCase):
+    def setUp(self):
+        handler = webui.VividWebUIHandler
+        self.handler = handler.__new__(handler)
+        self.handler.client_address = ("127.0.0.1", 49152)
+        self.handler.headers = Message()
+        self.handler.headers["Host"] = "127.0.0.1:8765"
+        self.handler.headers["Origin"] = "http://127.0.0.1:8765"
+        self.handler.headers["Content-Type"] = "application/json"
+        self.handler.path = "/api/scene-assets/choose-directory"
+        self.handler._read_json_body = mock.Mock(return_value={"locale": "zh-CN"})
+        self.handler._send_json = mock.Mock()
+
+    @mock.patch.object(webui.subprocess, "run")
+    def test_preserves_portal_path_and_handles_cancel(self, run):
+        path = "/run/flatpak/doc/1234/测试 素材 "
+        run.return_value.returncode = 0
+        for selection in (path, ""):
+            run.return_value.stdout = selection.encode("utf-8")
+            self.handler.do_POST()
+            self.handler._send_json.assert_called_with(200, {"ok": True, "path": selection or None})
+        self.assertEqual(run.call_args.args[0][1], "选择场景资源目录")
+
+    @mock.patch.object(webui, "choose_scene_directory")
+    def test_picker_is_local_and_same_origin(self, choose):
+        self.handler.headers.replace_header("Origin", "http://localhost:1234")
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(403, mock.ANY)
+        self.handler.headers.replace_header("Origin", "http://127.0.0.1:8765")
+        self.handler.client_address = ("192.0.2.1", 49152)
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(403, mock.ANY)
+        choose.assert_not_called()
+
+    @mock.patch.object(webui, "choose_scene_directory")
+    def test_busy_and_failed_picker_can_be_retried(self, choose):
+        with self.handler._chooser_lock:
+            self.handler.do_POST()
+            self.handler._send_json.assert_called_with(409, mock.ANY)
+            choose.assert_not_called()
+        choose.side_effect = [RuntimeError("missing portal"), None]
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(502, {"ok": False, "error": "missing portal"})
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(200, {"ok": True, "path": None})
 
 
 class WallpaperSettingsTest(unittest.TestCase):

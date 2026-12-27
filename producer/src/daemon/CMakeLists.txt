@@ -9,7 +9,7 @@ pkg_check_modules(GBM REQUIRED gbm)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(VULKAN REQUIRED vulkan)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
-pkg_check_modules(GIO REQUIRED gio-2.0)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 pkg_check_modules(GIO_UNIX REQUIRED gio-unix-2.0)
 pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 
@@ -135,8 +135,13 @@ add_custom_command(
 add_custom_target(vivid_protocol_check DEPENDS ${VIVID_PROTOCOL_CHECK_STAMP})
 add_dependencies(vivid-producer vivid_protocol_check)
 
+# The WebUI starts the chooser only on user request. It must run in the
+# producer's sandbox so that the portal grants access to the right app.
+add_executable(vivid-choose-directory ../webui/vivid_choose_directory.c)
+target_link_libraries(vivid-choose-directory PRIVATE PkgConfig::GIO)
+
 install(
-  TARGETS vivid-producer
+  TARGETS vivid-producer vivid-choose-directory
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT producer_daemon
 )

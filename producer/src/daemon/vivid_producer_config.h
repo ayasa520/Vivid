@@ -3,6 +3,7 @@
 
 #include <glib.h>
 #include <json-glib/json-glib.h>
+#include "../renderer_api/vivid_scene_asset_sources.h"
 
 typedef struct _VividProducerConfig VividProducerConfig;
 typedef struct _VividDisplayPrefs VividDisplayPrefs;
@@ -91,6 +92,8 @@ struct _VividProducerConfig
     gint gfx_postprocessing;
     gint gfx_antialiasing;
     gint gfx_texture_resolution;
+    gboolean use_library_shaders;
+    gchar* scene_assets_directory;
     gint startup_delay;
     gboolean show_panel_menu;
     gchar* project_browser_filter_state;

@@ -1,4 +1,5 @@
 #include "vivid_scene_producer.h"
+#include "../../renderer_api/vivid_scene_asset_sources.h"
 
 #include "vivid_renderer_frame_pump.h"
 #include "vivid_renderer_host.h"
@@ -11,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
+#include <string>
 
 namespace {
 
@@ -34,6 +37,8 @@ struct SceneWorker {
     int gfx_postprocessing { 1 };
     int gfx_antialiasing { 1 };
     int gfx_texture_resolution { 0 };
+    bool use_library_shaders { false };
+    std::optional<std::string> assets_directory;
 };
 
 void scene_frame_event(gpointer user_data);
@@ -91,6 +96,23 @@ bool apply_settings_json(SceneWorker* worker,
     int gfx_postprocessing = worker->gfx_postprocessing;
     int gfx_antialiasing = worker->gfx_antialiasing;
     int gfx_texture_resolution = worker->gfx_texture_resolution;
+    auto* source = json_object_get_member(object, "scene-shader-source");
+    auto* directory = json_object_get_member(object, "scene-assets-directory");
+    if (source && (!JSON_NODE_HOLDS_VALUE(source) ||
+                   json_node_get_value_type(source) != G_TYPE_STRING ||
+                   !vivid_scene_valid_shader_source(json_node_get_string(source)))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "scene-shader-source must be builtin or library");
+        return false;
+    }
+    if (directory && (!JSON_NODE_HOLDS_VALUE(directory) ||
+                      json_node_get_value_type(directory) != G_TYPE_STRING ||
+                      (*json_node_get_string(directory) &&
+                       !g_path_is_absolute(json_node_get_string(directory))))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "scene-assets-directory must be empty or an absolute path");
+        return false;
+    }
     if (!json_int_member(object, "fps", fps) ||
         !json_int_member(object, "content-fit", content_fit) ||
         !json_bool_member(object, "gfx-reflections", gfx_reflections) ||
@@ -119,6 +141,10 @@ bool apply_settings_json(SceneWorker* worker,
     worker->gfx_postprocessing = gfx_postprocessing;
     worker->gfx_antialiasing = gfx_antialiasing;
     worker->gfx_texture_resolution = gfx_texture_resolution;
+    if (source)
+        worker->use_library_shaders = g_strcmp0(json_node_get_string(source), "library") == 0;
+    if (directory)
+        worker->assets_directory = json_node_get_string(directory);
     if (allow_properties && json_object_has_member(object, "user-properties")) {
         JsonNode* properties = json_object_get_member(object, "user-properties");
         g_autofree gchar* serialized = json_to_string(properties, FALSE);
@@ -131,6 +157,9 @@ bool apply_settings_json(SceneWorker* worker,
 bool configure_scene(SceneWorker* worker, GError** error)
 {
     g_mutex_lock(&worker->backend_lock);
+    vivid_scene_producer_set_assets(worker->producer, worker->use_library_shaders,
+                                    worker->assets_directory ? worker->assets_directory->c_str()
+                                                             : nullptr);
     const gboolean configured = vivid_scene_producer_configure(
         worker->producer,
         worker->common.project_path,
