@@ -56,6 +56,7 @@ const app = {
   browserFilterState: null,
   selectedProject: null,
   selectionRequest: 0,
+  settledSelectionRequest: 0,
   selectedOverrides: {},
   propertySections: [],
   settingControls: new Map(),
@@ -700,7 +701,11 @@ function showIssue(message) {
     dom.errorDialog.showModal();
 }
 
-function reportRendererErrors(errors = []) {
+function reportRendererErrors(selection, errors = []) {
+  // A snapshot requested before or during a wallpaper change may still
+  // describe the outgoing renderer, even after the new first frame arrives.
+  if (selection !== app.selectionRequest)
+    return;
   const active = new Set(errors.map(issueKey));
   for (const error of active) {
     if (!app.rendererErrors.has(error))
@@ -710,14 +715,17 @@ function reportRendererErrors(errors = []) {
 }
 
 async function checkRendererStatus() {
-  if (document.hidden || app.statusRequestPending)
+  const selection = app.settledSelectionRequest;
+  if (document.hidden || app.statusRequestPending || selection !== app.selectionRequest)
     return;
   app.statusRequestPending = true;
   try {
     const response = await requestJson('/api/renderer-status', {cache: 'no-store'});
-    reportRendererErrors(response.errors);
+    reportRendererErrors(selection, response.errors);
     app.statusError = '';
   } catch (error) {
+    if (selection !== app.selectionRequest)
+      return;
     if (app.statusError !== error.message)
       setStatus(error.message, 'error');
     app.statusError = error.message;
@@ -1853,7 +1861,7 @@ function showAssetDirectory(state) {
     : t('sceneAssets.missing'));
 }
 
-function syncSceneAssets(state, updateInput, warnIfMissing = true) {
+function syncSceneAssets(state, selection, updateInput, warnIfMissing = true) {
   app.state['resolved-scene-assets-directory'] = state['resolved-scene-assets-directory'];
   app.state['scene-assets-error'] = state['scene-assets-error'];
   app.global['scene-assets-directory'] = state.global?.['scene-assets-directory'] ?? '';
@@ -1864,7 +1872,7 @@ function syncSceneAssets(state, updateInput, warnIfMissing = true) {
   if (source.value !== app.global['scene-shader-source'])
     setSelectValue(source, app.global['scene-shader-source']);
   showAssetDirectory(state);
-  reportRendererErrors(state['renderer-errors']);
+  reportRendererErrors(selection, state['renderer-errors']);
   if (state['scene-assets-error'])
     setStatus(state['scene-assets-error'], 'error');
   else if (warnIfMissing && app.global['scene-shader-source'] === 'library' &&
@@ -1876,11 +1884,12 @@ async function refreshSceneAssets(request, updateInput, warnIfMissing = true) {
   // Validation can reject a path before it is stored. A failed first frame,
   // in contrast, leaves the requested configuration in effect. Read back
   // the accepted settings in either case without rebuilding other controls.
+  const selection = app.settledSelectionRequest;
   try {
     const state = controlPayload(await requestJson('/api/state'));
     if (request !== app.assetRequest)
       return;
-    syncSceneAssets(state, updateInput, warnIfMissing);
+    syncSceneAssets(state, selection, updateInput, warnIfMissing);
     updateStateOutput();
   } catch (error) {
     setStatus(error.message, 'error');
@@ -2445,6 +2454,18 @@ async function togglePerOutputMute(displayKey) {
   }
 }
 
+async function sendWallpaperChange(request, path, payload) {
+  try {
+    await requestJson(path, {method: 'POST', body: JSON.stringify(payload)});
+    if (request === app.selectionRequest)
+      app.rendererErrors.clear();
+  } finally {
+    // A superseded request must never restart polling for a newer change.
+    if (request === app.selectionRequest)
+      app.settledSelectionRequest = request;
+  }
+}
+
 async function removeWallpaperForCurrentDisplay() {
   const displayKey = outputDisplayKey(wallpaperTargetOutput());
   if (!displayKey)
@@ -2458,10 +2479,7 @@ async function removeWallpaperForCurrentDisplay() {
   }
   setLocalizedStatus('status.removingWallpaper', 'working');
   try {
-    await requestJson('/api/wallpaper/remove', {
-      method: 'POST',
-      body: JSON.stringify({displayKey}),
-    });
+    await sendWallpaperChange(request, '/api/wallpaper/remove', {displayKey});
     if (request !== app.selectionRequest)
       return;
     const projects = {...perOutputProjects()};
@@ -3313,18 +3331,14 @@ async function selectProject(project, {openInspector = false} = {}) {
   const payload = buildUserPropertyPayload(project, app.selectedOverrides);
   setStoredPayloadForProject(displayKey, project, payload);
   setLocalizedStatus('status.selectingWallpaper', 'working');
-  app.rendererErrors.clear();
   try {
-    await requestJson('/api/wallpaper/select', {
-      method: 'POST',
-      body: JSON.stringify({
-        projectPath: project.path,
-        wallpaperId: project.path,
-        projectType: project.type,
-        displayKey,
-        properties: payload,
-        previousEdit,
-      }),
+    await sendWallpaperChange(request, '/api/wallpaper/select', {
+      projectPath: project.path,
+      wallpaperId: project.path,
+      projectType: project.type,
+      displayKey,
+      properties: payload,
+      previousEdit,
     });
     // A superseded load can fail after the next project's first frame.
     // Only the current request owns the selection status and settings.
@@ -3675,6 +3689,7 @@ function handleProjectGridClick(event) {
 
 async function refreshState({projects = false} = {}) {
   setLocalizedStatus('status.connecting', 'working');
+  const selection = app.settledSelectionRequest;
   try {
     const response = await requestJson('/api/state');
     app.state = controlPayload(response);
@@ -3682,7 +3697,7 @@ async function refreshState({projects = false} = {}) {
     ++app.assetRequest;
     updateStateOutput();
     populateSettings();
-    syncSceneAssets(app.state, true);
+    syncSceneAssets(app.state, selection, true);
     if (!dom.gpuWarning.hidden)
       showIssue(dom.gpuWarning.textContent);
     renderDisplayModal();

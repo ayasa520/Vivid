@@ -834,9 +834,14 @@ add_renderer_errors(Producer* producer, JsonObject* object)
             continue;
         }
         const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
-        for (guint j = 0; details && j < details->len && json_array_get_length(errors) < 8; ++j) {
+        if (!details || !details->len)
+            continue;
+        const gchar* project = vivid_producer_renderer_project_path(route->renderer);
+        g_autofree gchar* name = project && *project ? g_path_get_basename(project) : NULL;
+        for (guint j = 0; j < details->len && json_array_get_length(errors) < 8; ++j) {
             g_autofree gchar* message = g_strdup_printf(
-                "renderer route %u: %s", route->route_id, (const gchar*)g_ptr_array_index(details, j));
+                "renderer route %u: %s%s%s", route->route_id, name ? name : "", name ? " · " : "",
+                (const gchar*)g_ptr_array_index(details, j));
             json_array_add_string_element(errors, message);
         }
     }
