@@ -748,8 +748,8 @@ process_accept_packet(VividRendererProcess* process, VividRendererPacket* packet
          * QUIESCED, rather than the outgoing QUIESCE request, closes the frame
          * stream. Frames already queued by the worker remain owned by this
          * process and keep the same pool, sequence, fence and release checks.
-         * complete_unbind() releases the highest accepted point even when a
-         * retiring owner never forwards those frames to a display consumer.
+         * complete_unbind() can release the unpublished tail only once all
+         * previously forwarded frames have been released by their consumers.
          */
         if ((process->state != VIVID_RENDERER_PROCESS_WAIT_FIRST_FRAME &&
              process->state != VIVID_RENDERER_PROCESS_ACTIVE &&
@@ -1682,6 +1682,12 @@ const VividRendererProcessFormatCaps*
 vivid_renderer_process_format_caps(const VividRendererProcess* process)
 {
     return process && process->format_caps_seen ? &process->format_caps : NULL;
+}
+
+const VividRendererProcessPool*
+vivid_renderer_process_pool(const VividRendererProcess* process)
+{
+    return process && process->pool.generation ? &process->pool : NULL;
 }
 
 gboolean

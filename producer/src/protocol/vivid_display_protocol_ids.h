@@ -43,6 +43,10 @@
 #define VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE "sync-file-release"
 #define VIVID_DISPLAY_SYNC_MODE_SYNCOBJ "explicit-sync-fd+drm-syncobj-release"
 #define VIVID_DISPLAY_SYNC_MODE_SYNC_FILE "explicit-sync-fd+sync-file-release"
+#define VIVID_DISPLAY_RELAY_CAP_SHADOW "shadow-copy-v1"
+#define VIVID_DISPLAY_RELAY_CAP_DIRECT "direct-import-v1"
+#define VIVID_DISPLAY_PRESENTATION_SHADOW "shadow-copy"
+#define VIVID_DISPLAY_PRESENTATION_DIRECT "direct-import"
 #define VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT 128u
 #define VIVID_DISPLAY_CODEC_FRAME_DONE 1
 #define VIVID_DISPLAY_CODEC_FRAME_NEED_IO 2

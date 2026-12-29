@@ -6,6 +6,7 @@
  */
 
 #include "vivid_dmabuf_negotiation.h"
+#include "../protocol/vivid_display_protocol_ids.h"
 
 #include <drm_fourcc.h>
 #include <string.h>
@@ -31,6 +32,16 @@ drm_render_identity_is_known(const VividDmaBufDeviceIdentity* identity)
         (identity->drm_render_major != 0 || identity->drm_render_minor != 0);
 }
 
+static VividDmaBufSyncCap
+pick_release(guint32 common)
+{
+    if (common & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
+        return VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    if (common & VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE)
+        return VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    return 0;
+}
+
 gboolean
 vivid_frame_sync_negotiate(guint32 producer, guint32 consumer, VividFrameSync* sync)
 {
@@ -45,10 +56,7 @@ vivid_frame_sync_negotiate(guint32 producer, guint32 consumer, VividFrameSync* s
     if (!sync->acquire_ready && !(producer & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY))
         return FALSE;
 
-    if (common & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
-        sync->release = VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
-    else if (common & VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE)
-        sync->release = VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    sync->release = pick_release(common);
     return sync->release != 0;
 }
 
@@ -118,7 +126,9 @@ vivid_dmabuf_relay_mode_name(guint32 relay_mode)
 {
     switch (relay_mode) {
     case VIVID_DMABUF_RELAY_MODE_SHADOW_COPY:
-        return "shadow-copy";
+        return VIVID_DISPLAY_PRESENTATION_SHADOW;
+    case VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT:
+        return VIVID_DISPLAY_PRESENTATION_DIRECT;
     default:
         return "unknown";
     }
@@ -243,18 +253,14 @@ pick_cross_device_fourcc(const VividDmaBufPeerCaps* producer,
 static gboolean
 pick_same_device_format(const VividDmaBufPeerCaps* producer,
                         const VividDmaBufPeerCaps* consumer,
+                        gboolean                   allow_direct,
                         VividDmaBufModifierCap*    out_cap)
 {
-    gboolean have_linear = FALSE;
-    VividDmaBufModifierCap linear = {0};
-
-    /*
-     * This mirrors waywallen's picker boundary: exact modifier and plane-count
-     * intersection for same-device paths, with non-LINEAR preferred. The
-     * producer order is preserved so renderers can advertise their currently
-     * pinned tuple first and avoid a bind_failed bounce through less desirable
-     * modifiers.
-     */
+    /* Keep native tiling ahead of the host-visible compatibility path.
+     * Within each class prefer a verified compositor import, preserving
+     * renderer order on ties. Never extrapolate between modifiers. */
+    gboolean found = FALSE;
+    gboolean best_native = FALSE;
     for (guint32 producer_i = 0;
          producer_i < producer->formats.n_modifiers;
          producer_i++) {
@@ -282,20 +288,20 @@ pick_same_device_format(const VividDmaBufPeerCaps* producer,
                 continue;
             }
 
-            if (!vivid_dmabuf_modifier_is_linear(producer_cap->modifier)) {
-                *out_cap = *producer_cap;
+            const gboolean native = !vivid_dmabuf_modifier_is_linear(producer_cap->modifier);
+            const gboolean direct = allow_direct && consumer_cap->direct;
+            if (found && (native < best_native ||
+                          (native == best_native && direct <= out_cap->direct)))
+                continue;
+            *out_cap = *producer_cap;
+            out_cap->direct = direct;
+            best_native = native;
+            found = TRUE;
+            if (native && (direct || !allow_direct))
                 return TRUE;
-            }
-            if (!have_linear) {
-                linear = *producer_cap;
-                have_linear = TRUE;
-            }
         }
     }
-
-    if (have_linear)
-        *out_cap = linear;
-    return have_linear;
+    return found;
 }
 
 gboolean
@@ -326,24 +332,27 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
         return FALSE;
     }
 
+    /* Consumers must also be able to copy if the compositor rejects a
+     * buffer or the output layout cannot be represented directly. */
+    if ((consumer->relay_modes & VIVID_DMABUF_RELAY_MODE_SHADOW_COPY) == 0) {
+        if (out_error)
+            *out_error = VIVID_DMABUF_NEGOTIATE_ERROR_NO_RELAY_MODE;
+        return FALSE;
+    }
+
     if (same_device) {
+        /* A Wayland compositor signals a DRM timeline, while a native
+         * texture can also return a sync_file on replacement. Restrict the
+         * release transport only if a direct-capable tuple actually wins. */
+        const VividDmaBufSyncCap direct_release = pick_release(
+            producer->sync_caps & consumer->sync_caps &
+            producer->direct_release_caps & consumer->direct_release_caps);
+        const gboolean allow_direct = direct_release &&
+            (producer->relay_modes & consumer->relay_modes & VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT);
         VividDmaBufModifierCap cap = {0};
-        if (!pick_same_device_format(producer, consumer, &cap)) {
+        if (!pick_same_device_format(producer, consumer, allow_direct, &cap)) {
             if (out_error)
                 *out_error = VIVID_DMABUF_NEGOTIATE_ERROR_NO_FORMAT_INTERSECTION;
-            return FALSE;
-        }
-
-        /*
-         * All desktop consumers use a waywallen-style shadow endpoint. KDE
-         * copies into a toolkit-owned texture, while GNOME's Vulkan relay
-         * exposes a separate LINEAR shadow DMA-BUF to GDK. The relay imports
-         * the producer buffer itself, so same-device non-LINEAR modifiers
-         * remain the best producer-side allocation.
-         */
-        if ((consumer->relay_modes & VIVID_DMABUF_RELAY_MODE_SHADOW_COPY) == 0) {
-            if (out_error)
-                *out_error = VIVID_DMABUF_NEGOTIATE_ERROR_NO_RELAY_MODE;
             return FALSE;
         }
 
@@ -353,7 +362,10 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
             : cap.modifier;
         out_scheme->plane_count = cap.plane_count;
         out_scheme->same_device = TRUE;
-        out_scheme->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
+        if (cap.direct)
+            out_scheme->sync.release = direct_release;
+        out_scheme->relay_mode = cap.direct ? VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT
+                                            : VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
         out_scheme->memory_hint =
             pick_memory_hint_same_device(producer->memory_hints,
                                          consumer->memory_hints);
@@ -365,12 +377,6 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
             out_scheme->memory_source = VIVID_DMABUF_MEMORY_SOURCE_GPU_NATIVE;
         }
         return TRUE;
-    }
-
-    if ((consumer->relay_modes & VIVID_DMABUF_RELAY_MODE_SHADOW_COPY) == 0) {
-        if (out_error)
-            *out_error = VIVID_DMABUF_NEGOTIATE_ERROR_NO_RELAY_MODE;
-        return FALSE;
     }
 
     guint32 fourcc = 0;

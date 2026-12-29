@@ -5,7 +5,9 @@
 
 #include <drm.h>
 #include <errno.h>
+#include <glib-unix.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -17,9 +19,14 @@ struct _VividFrameQueue
     gint         render_fd;
     gint         ready_fd;
     guint32      sync_caps;
+    guint32      direct_release_caps;
     GAsyncQueue* pending;
     GThread*     thread;
     gint         stopping;
+    /* Only the producer main context mutates the set of displayed frames.
+     * A paused monitor must never stall the blocking copy-fence reaper. */
+    GList*       displayed;
+    GHashTable*  direct_failures;
 };
 
 typedef struct
@@ -38,8 +45,21 @@ struct _VividFrameDelivery
     VividProducerRendererFrame frame;
     guint                      capacity;
     guint                      count;
+    guint                      copies;
+    gint                       pending;
+    gint                       failed;
+    gint                       retired;
     ConsumerRelease            releases[];
 };
+
+typedef struct
+{
+    VividFrameDelivery* delivery;
+    ConsumerRelease     release;
+    GSource*            source;
+    gint                completion_fd;
+    gboolean            detached;
+} DisplayedFrame;
 
 static VividFrameDelivery shutdown_marker;
 
@@ -199,13 +219,20 @@ vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame*
 static void
 complete_delivery(VividFrameDelivery* delivery, gboolean released)
 {
+    /* Each directly displayed recipient owns a reference, as does the batch
+     * of ordinary copies. The last completion advances the shared slot once. */
+    if (!released)
+        g_atomic_int_set(&delivery->failed, TRUE);
+    if (!g_atomic_int_dec_and_test(&delivery->pending))
+        return;
     if (delivery->renderer) {
         /* A timeout or a malformed reply does not prove GPU completion.
          * Withhold the ordered point until the renderer's unbind barrier
          * retires this pool. Never let a failed consumer race a new writer. */
-        if (released)
+        if (!g_atomic_int_get(&delivery->failed))
             complete_worker_frame(delivery->renderer, &delivery->frame);
-        else if (!g_atomic_int_get(&delivery->queue->stopping))
+        else if (!g_atomic_int_get(&delivery->retired) &&
+                 !g_atomic_int_get(&delivery->queue->stopping))
             vivid_producer_renderer_fail_frame_release(delivery->renderer,
                                                         delivery->frame.renderer_instance_id,
                                                         delivery->frame.release_point);
@@ -226,10 +253,191 @@ reap_frames(gpointer data)
         /* All consumers of this worker frame share one timeline point. Only
          * successful sends have a release fence, one per recipient. */
         gboolean released = TRUE;
-        for (guint i = 0; i < delivery->count; i++)
+        for (guint i = 0; i < delivery->copies; i++)
             released &= wait_for_release(delivery, &delivery->releases[i]);
         complete_delivery(delivery, released);
     }
+}
+
+/* Syncobj eventfd is optional even on devices with timeline support. Probe
+ * the actual ioctl on this DRM file and build against older libdrm headers. */
+static gint
+watch_syncobj(gint fd, guint32 handle)
+{
+#ifdef DRM_IOCTL_SYNCOBJ_EVENTFD
+    gint event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (event_fd >= 0) {
+        struct drm_syncobj_eventfd args = { .handle = handle, .fd = event_fd };
+        if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &args) == 0)
+            return event_fd;
+        close(event_fd);
+    }
+#else
+    (void)fd;
+    (void)handle;
+#endif
+    return -1;
+}
+
+static gboolean
+supports_syncobj_notifications(gint fd)
+{
+    guint64 timeline = 0;
+    guint32 handle = 0;
+    if (drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) || !timeline ||
+        drmSyncobjCreate(fd, 0, &handle))
+        return FALSE;
+    gint event_fd = watch_syncobj(fd, handle);
+    eventfd_t value;
+    const gboolean usable = event_fd >= 0 && !drmSyncobjSignal(fd, &handle, 1) &&
+        !eventfd_read(event_fd, &value);
+    if (event_fd >= 0)
+        close(event_fd);
+    destroy_syncobj(fd, handle);
+    return usable;
+}
+
+static void
+finish_displayed(DisplayedFrame* displayed, gboolean released)
+{
+    VividFrameDelivery* delivery = displayed->delivery;
+    VividFrameQueue* queue = delivery->queue;
+    queue->displayed = g_list_remove(queue->displayed, displayed);
+    g_source_destroy(displayed->source);
+    g_source_unref(displayed->source);
+    if (displayed->completion_fd >= 0)
+        close(displayed->completion_fd);
+    release_clear(queue, &displayed->release);
+    g_free(displayed);
+    complete_delivery(delivery, released);
+}
+
+static gboolean display_released(gint fd, GIOCondition condition, gpointer data);
+
+static void
+watch_displayed(DisplayedFrame* frame, gint fd, gint64 deadline)
+{
+    if (frame->source) {
+        g_source_destroy(frame->source);
+        g_source_unref(frame->source);
+    }
+    frame->source = g_unix_fd_source_new(fd, G_IO_IN | G_IO_ERR | G_IO_HUP);
+    g_source_set_callback(frame->source, G_SOURCE_FUNC(display_released), frame, NULL);
+    g_source_set_ready_time(frame->source, deadline);
+    g_source_attach(frame->source, NULL);
+}
+
+static gboolean
+display_released(gint fd, GIOCondition condition, gpointer data)
+{
+    DisplayedFrame* displayed = data;
+    VividFrameQueue* queue = displayed->delivery->queue;
+    ConsumerRelease* release = &displayed->release;
+    /* A deadline and a fence can race. The kernel's nonblocking check is
+     * authoritative even when GLib dispatched the timer without POLLIN. */
+    (void)fd;
+    (void)condition;
+    gboolean done;
+    if (release->handle) {
+        done = drmSyncobjWait(queue->render_fd, &release->handle, 1, 0,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL) == 0;
+    } else if (release->reply_fd >= 0) {
+        /* The last reply may arrive with POLLHUP. Receive it first, then
+         * switch to watching its GPU fence without blocking another output
+         * or extending an already running replacement deadline. */
+        gint fence = -1;
+        done = vivid_display_recv_release(release->reply_fd, &fence) == 0;
+        if (done && fence >= 0) {
+            const gint64 deadline = g_source_get_ready_time(displayed->source);
+            displayed->completion_fd = fence;
+            watch_displayed(displayed, fence, deadline >= 0 ? deadline :
+                g_get_monotonic_time() + RELEASE_TIMEOUT_MSEC * G_TIME_SPAN_MILLISECOND);
+            close(release->reply_fd);
+            release->reply_fd = -1;
+            return G_SOURCE_REMOVE;
+        }
+    } else {
+        done = vivid_sync_file_check_signaled(displayed->completion_fd) == 0;
+    }
+    if (!done && displayed->detached) {
+        /* The peer may have exited with its last reply endpoint open. The
+         * pool still needs retiring, but this is not a fallback decision
+         * for any other output sharing it. */
+        g_debug("VividProducer: output=%u disconnected before release of sequence=%"
+                G_GUINT64_FORMAT ", retiring pool",
+                release->output_id, displayed->delivery->frame.sequence);
+    } else if (!done) {
+        g_hash_table_add(queue->direct_failures, GUINT_TO_POINTER(release->output_id));
+        g_warning("VividProducer: direct release stalled output=%u generation=%"
+                  G_GUINT64_FORMAT " sequence=%" G_GUINT64_FORMAT
+                  ", retiring pool and reverting this output to shadow-copy",
+                  release->output_id, release->generation, displayed->delivery->frame.sequence);
+    }
+    finish_displayed(displayed, done);
+    return G_SOURCE_REMOVE;
+}
+
+void
+vivid_frame_queue_end_generation(VividFrameQueue* queue, guint32 output_id, guint64 generation)
+{
+    if (!queue)
+        return;
+    for (GList* it = queue->displayed; it; it = it->next) {
+        DisplayedFrame* frame = it->data;
+        if (frame->release.output_id == output_id &&
+            frame->release.generation == generation &&
+            g_source_get_ready_time(frame->source) < 0) {
+            g_source_set_ready_time(frame->source, g_get_monotonic_time() +
+                                    RELEASE_TIMEOUT_MSEC * G_TIME_SPAN_MILLISECOND);
+        }
+    }
+}
+
+void
+vivid_frame_queue_forget_output(VividFrameQueue* queue, guint32 output_id)
+{
+    if (!queue)
+        return;
+    /* Output ids are connection-local lifetimes. Disconnect does not prove
+     * a compositor has released the image, so keep watching its fence but
+     * never retain a fallback decision for an output that no longer exists. */
+    g_hash_table_remove(queue->direct_failures, GUINT_TO_POINTER(output_id));
+    for (GList* it = queue->displayed; it; it = it->next) {
+        DisplayedFrame* frame = it->data;
+        if (frame->release.output_id == output_id)
+            frame->detached = TRUE;
+    }
+}
+
+void
+vivid_frame_queue_retire_renderer(VividFrameQueue* queue, VividProducerRenderer* renderer)
+{
+    if (!queue)
+        return;
+    for (GList* it = queue->displayed, *next; it; it = next) {
+        next = it->next;
+        DisplayedFrame* frame = it->data;
+        if (frame->delivery->renderer == renderer) {
+            g_atomic_int_set(&frame->delivery->retired, TRUE);
+            finish_displayed(frame, FALSE);
+        }
+    }
+}
+
+static void
+track_displayed(VividFrameDelivery* delivery, ConsumerRelease* release, gint event_fd)
+{
+    VividFrameQueue* queue = delivery->queue;
+    /* The compositor may keep the current image indefinitely, even during
+     * pause. Start the timeout only after a replacement was actually sent. */
+    vivid_frame_queue_end_generation(queue, release->output_id, release->generation);
+    DisplayedFrame* displayed = g_new0(DisplayedFrame, 1);
+    displayed->delivery = delivery;
+    displayed->release = *release;
+    displayed->completion_fd = event_fd;
+    queue->displayed = g_list_prepend(queue->displayed, displayed);
+    g_atomic_int_inc(&delivery->pending);
+    watch_displayed(displayed, event_fd >= 0 ? event_fd : release->reply_fd, -1);
 }
 
 VividFrameQueue*
@@ -239,8 +447,13 @@ vivid_frame_queue_new(gint render_fd)
     VividFrameQueue* queue = g_new0(VividFrameQueue, 1);
     queue->sync_caps = VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD |
         VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY | VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    queue->direct_release_caps = VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    queue->direct_failures = g_hash_table_new(g_direct_hash, g_direct_equal);
     if (render_fd >= 0 && drmGetCap(render_fd, DRM_CAP_SYNCOBJ, &supported) == 0 && supported)
         queue->sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    if ((queue->sync_caps & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY) &&
+        supports_syncobj_notifications(render_fd))
+        queue->direct_release_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
     queue->render_fd = render_fd;
     queue->ready_fd = -1;
     queue->pending = g_async_queue_new();
@@ -254,6 +467,13 @@ vivid_frame_queue_sync_caps(const VividFrameQueue* queue)
     return queue->sync_caps;
 }
 
+guint32
+vivid_frame_queue_direct_release_caps(const VividFrameQueue* queue, guint32 output_id)
+{
+    return g_hash_table_contains(queue->direct_failures, GUINT_TO_POINTER(output_id))
+        ? 0 : queue->direct_release_caps;
+}
+
 void
 vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending)
 {
@@ -265,6 +485,9 @@ vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending)
      * The FIFO marker keeps the descriptor valid through the final release. */
     if (cancel_pending)
         g_atomic_int_set(&queue->stopping, TRUE);
+    while (queue->displayed)
+        finish_displayed(queue->displayed->data, FALSE);
+    g_clear_pointer(&queue->direct_failures, g_hash_table_unref);
     g_async_queue_push(queue->pending, &shutdown_marker);
     g_thread_join(queue->thread);
     g_async_queue_unref(queue->pending);
@@ -283,6 +506,7 @@ vivid_frame_delivery_begin(VividFrameQueue*            queue,
         g_malloc0(sizeof(*delivery) + sizeof(ConsumerRelease) * n_outputs);
     delivery->queue = queue;
     delivery->capacity = n_outputs;
+    delivery->pending = 1;
     delivery->frame = *frame;
     frame->acquire_sync_fd = -1;
     if (frame->release_point)
@@ -315,7 +539,8 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
                           gint                socket_fd,
                           guint32             output_id,
                           guint64             generation,
-                          VividFrameSync      sync)
+                          VividFrameSync      sync,
+                          VividDmaBufRelayMode relay_mode)
 {
     g_return_val_if_fail(delivery->count < delivery->capacity, FALSE);
     VividProducerRendererFrame* frame = &delivery->frame;
@@ -332,10 +557,23 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
             return FALSE;
     }
 
-    ConsumerRelease* release = &delivery->releases[delivery->count];
+    const gboolean direct = relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT;
+    if (direct && (!delivery->renderer || !(queue->direct_release_caps & sync.release)))
+        return FALSE;
+    /* A direct delivery moves this token into its own main-context watch.
+     * Only copies occupy the array submitted to the blocking reaper. */
+    ConsumerRelease token;
+    ConsumerRelease* release = direct ? &token : &delivery->releases[delivery->copies];
     const gint release_fd = prepare_release(delivery->queue, release, sync.release);
     if (release_fd < 0)
         return FALSE;
+    const gboolean needs_event = direct && release->handle;
+    const gint event_fd = needs_event ? watch_syncobj(queue->render_fd, release->handle) : -1;
+    if (needs_event && event_fd < 0) {
+        close(release_fd);
+        release_clear(queue, release);
+        return FALSE;
+    }
 
     /* Sharing an acquire sync_file is safe: SCM_RIGHTS transfers a reference
      * to each recipient. Release tokens are always unique per delivery. */
@@ -351,6 +589,8 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
                                                  body, sizeof(body), fds + G_N_ELEMENTS(fds) - count, count);
     close(release_fd);
     if (result < 0) {
+        if (event_fd >= 0)
+            close(event_fd);
         g_warning("VividProducer: FRAME_READY send failed: %s", g_strerror(-result));
         release_clear(delivery->queue, release);
         return FALSE;
@@ -359,6 +599,10 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
     release->output_id = output_id;
     release->generation = generation;
     delivery->count++;
+    if (direct)
+        track_displayed(delivery, release, event_fd);
+    else
+        delivery->copies++;
     return TRUE;
 }
 
@@ -367,7 +611,7 @@ vivid_frame_delivery_finish(VividFrameDelivery* delivery)
 {
     if (delivery->frame.acquire_sync_fd >= 0)
         close(delivery->frame.acquire_sync_fd);
-    if (delivery->count == 0)
+    if (delivery->copies == 0)
         complete_delivery(delivery, TRUE);
     else
         g_async_queue_push(delivery->queue->pending, delivery);

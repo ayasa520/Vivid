@@ -74,6 +74,26 @@ test_explicit_modifier(void)
 }
 
 static void
+test_direct_modifier(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(VividConsumerDmaBufCaps) caps = parse_caps(
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\",\"direct-import-v1\"],"
+        "\"directReleaseCaps\":[\"drm-syncobj-release\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"drm-syncobj-release\"],"
+        "\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":1,\"direct\":true},"
+        "{\"fourcc\":875713112,\"modifier\":\"1\",\"planeCount\":1}]", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(caps);
+    g_assert_cmpuint(caps->peer_caps.relay_modes, ==,
+                     VIVID_DMABUF_RELAY_MODE_SHADOW_COPY | VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT);
+    g_assert_cmpuint(caps->peer_caps.formats.n_modifiers, ==, 2);
+    g_assert_cmpuint(caps->peer_caps.direct_release_caps, ==, VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY);
+    g_assert_true(caps->peer_caps.formats.modifiers[0].direct);
+    g_assert_false(caps->peer_caps.formats.modifiers[1].direct);
+}
+
+static void
 test_large_format_list(void)
 {
     g_autoptr(GString) fields = g_string_new(
@@ -116,6 +136,9 @@ test_reject_incomplete_caps(void)
         ("\"version\":3,\"relayModes\":[\"shadow-copy-v1\"],\"syncCaps\":[\"explicit-sync-fd\"],"
          "\"fourccs\":[875713112],\"implicitLinearFourccs\":[875713112]"),
         "\"version\":3,\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":0}]",
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\",\"direct-import-v1\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"drm-syncobj-release\"],"
+        "\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":1,\"direct\":\"yes\"}]",
     };
     for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
         g_autoptr(GError) error = NULL;
@@ -132,6 +155,7 @@ main(int argc, char** argv)
     g_test_add_func("/dmabuf-caps/linear", test_linear_import);
     g_test_add_func("/dmabuf-caps/sync-file", test_sync_file_release);
     g_test_add_func("/dmabuf-caps/explicit", test_explicit_modifier);
+    g_test_add_func("/dmabuf-caps/direct", test_direct_modifier);
     g_test_add_func("/dmabuf-caps/large-formats", test_large_format_list);
     g_test_add_func("/dmabuf-caps/incomplete", test_reject_incomplete_caps);
     return g_test_run();

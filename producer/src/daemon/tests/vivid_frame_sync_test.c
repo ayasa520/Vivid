@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 /* Only the renderer callbacks are substituted. The delivery thread, message
  * framing, SCM_RIGHTS transfers, poll, and completion counter all run against
@@ -235,7 +236,7 @@ test_excess_reply_fds(void)
 }
 
 static int
-take_token(int socket_fd, guint32 expected_output, gboolean ready)
+take_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean reply)
 {
     VividDisplayRecvState state;
     vivid_display_recv_state_init(&state);
@@ -250,7 +251,7 @@ take_token(int socket_fd, guint32 expected_output, gboolean ready)
     g_assert_cmpuint(generation, ==, 5);
     g_assert_cmpuint(sequence, ==, 9);
     g_assert_cmpuint(index, ==, 2);
-    g_assert_cmpuint(flags, ==, VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE |
+    g_assert_cmpuint(flags, ==, (reply ? VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE : 0) |
                                   (ready ? VIVID_DISPLAY_FRAME_ACQUIRE_READY : 0));
     g_assert_cmpuint(state.n_fds, ==, ready ? 1 : 2);
     int token = vivid_display_recv_state_steal_fd(&state, state.n_fds - 1);
@@ -277,11 +278,13 @@ test_delivery(gconstpointer data)
     };
     VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 2);
     g_assert_cmpint(frame.acquire_sync_fd, ==, -1);
-    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync));
-    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 11, 5, sync));
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 11, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
     vivid_frame_delivery_finish(delivery);
-    int first = take_token(pair[1], 10, ready);
-    int second = take_token(pair[1], 11, ready);
+    int first = take_token(pair[1], 10, ready, TRUE);
+    int second = take_token(pair[1], 11, ready, TRUE);
     g_assert_cmpint(vivid_display_send_release(second, -1), ==, 0);
     close(second);
     g_assert_cmpint(g_atomic_int_get(&renderer.completions), ==, 0);
@@ -308,8 +311,9 @@ test_invalid_release(void)
         .acquire_sync_fd = -1,
     };
     VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 1);
-    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync));
-    int token = take_token(pair[1], 10, TRUE);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+    int token = take_token(pair[1], 10, TRUE, TRUE);
     /* A readable eventfd is a valid SCM_RIGHTS payload but never a GPU fence.
      * The release reaper must reject it even when poll reports success. */
     int invalid = eventfd(1, EFD_CLOEXEC);
@@ -327,6 +331,162 @@ test_invalid_release(void)
     close(pair[1]);
 }
 
+static int
+open_render_node(void)
+{
+    int count = drmGetDevices2(0, NULL, 0);
+    if (count < 1)
+        return -1;
+    g_autofree drmDevicePtr* devices = g_new0(drmDevicePtr, count);
+    count = drmGetDevices2(0, devices, count);
+    int fd = -1;
+    for (int i = 0; i < count && fd < 0; i++) {
+        if (devices[i]->available_nodes & (1 << DRM_NODE_RENDER))
+            fd = open(devices[i]->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
+    }
+    if (count > 0)
+        drmFreeDevices(devices, count);
+    return fd;
+}
+
+static gboolean
+stop_loop(gpointer data)
+{
+    g_main_loop_quit(data);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+dispatch_for(guint milliseconds)
+{
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add(milliseconds, stop_loop, loop);
+    g_main_loop_run(loop);
+}
+
+static void
+test_display_reply(void)
+{
+    VividProducerRenderer renderer = {0};
+    VividFrameQueue* queue = vivid_frame_queue_new(-1);
+    g_assert_cmpuint(vivid_frame_queue_direct_release_caps(queue, 10), ==,
+                     VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE);
+    const VividFrameSync reply = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE};
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    for (guint pass = 0; pass < 2; pass++) {
+        VividProducerRendererFrame frame = {
+            .renderer_instance_id = 42, .release_point = 7, .buffer_index = 2, .sequence = 9,
+            .acquire_sync_fd = -1,
+        };
+        VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 2);
+        for (guint32 id = 10; id <= 11; id++)
+            g_assert_true(vivid_frame_delivery_send(delivery, pair[0], id, 5, reply,
+                                                     VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+        vivid_frame_delivery_finish(delivery);
+        int first = take_token(pair[1], 10, TRUE, TRUE);
+        int second = take_token(pair[1], 11, TRUE, TRUE);
+        g_assert_cmpint(vivid_display_send_release(second, -1), ==, 0);
+        close(second);
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_assert_cmpint(renderer.completions, ==, pass);
+        /* The reply endpoint closes immediately after the packet. Process
+         * the last message despite HUP, and verify any supplied fence. */
+        int fence = pass ? eventfd(1, EFD_CLOEXEC) : -1;
+        g_assert_cmpint(vivid_display_send_release(first, fence), ==, 0);
+        close(first);
+        if (pass) {
+            close(fence);
+            g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*direct release stalled*");
+        }
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_test_assert_expected_messages();
+        g_assert_cmpint(renderer.completions, ==, 1);
+        g_assert_cmpint(renderer.failures, ==, pass);
+        g_assert_cmpint(renderer.refs, ==, 0);
+    }
+    g_assert_cmpuint(vivid_frame_queue_direct_release_caps(queue, 10), ==, 0);
+    g_assert_cmpuint(vivid_frame_queue_direct_release_caps(queue, 11), !=, 0);
+    vivid_frame_queue_free(queue, FALSE);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void
+test_display_lifetime(void)
+{
+    int fd = open_render_node();
+    VividFrameQueue* queue = vivid_frame_queue_new(fd);
+    if (!(vivid_frame_queue_direct_release_caps(queue, 10) & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)) {
+        vivid_frame_queue_free(queue, FALSE);
+        if (fd >= 0)
+            close(fd);
+        g_test_skip("No render node with syncobj events");
+        return;
+    }
+    VividProducerRenderer paused = {0}, active = {0};
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    const VividFrameSync binary = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY};
+    const VividFrameSync reply = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE};
+    VividProducerRendererFrame frame = {
+        .renderer_instance_id = 42, .release_point = 7, .buffer_index = 2, .sequence = 9,
+        .acquire_sync_fd = -1,
+    };
+    VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &paused, &frame, 2);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, binary,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 11, 5, reply,
+                                             VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+    vivid_frame_delivery_finish(delivery);
+    int held = take_token(pair[1], 10, TRUE, FALSE);
+    int copy = take_token(pair[1], 11, TRUE, TRUE);
+    g_assert_cmpint(vivid_display_send_release(copy, -1), ==, 0);
+    close(copy);
+    delivery = vivid_frame_delivery_begin(queue, &active, &frame, 1);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 12, 5, binary,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    vivid_frame_delivery_finish(delivery);
+    int released = take_token(pair[1], 12, TRUE, FALSE);
+    guint32 handle;
+    guint64 point = 1;
+    g_assert_cmpint(drmSyncobjFDToHandle(fd, released, &handle), ==, 0);
+    g_assert_cmpint(drmSyncobjTimelineSignal(fd, &handle, &point, 1), ==, 0);
+    drmSyncobjDestroy(fd, handle);
+    close(released);
+    /* A retained frame outlives the ordinary release timeout. Other outputs
+     * can still return their slots while this one remains displayed. */
+    dispatch_for(550);
+    g_assert_cmpint(active.completions, ==, 1);
+    g_assert_cmpint(paused.completions, ==, 0);
+    g_assert_cmpint(paused.failures, ==, 0);
+    vivid_frame_queue_end_generation(queue, 10, 5);
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*direct release stalled*");
+    dispatch_for(550);
+    g_test_assert_expected_messages();
+    g_assert_cmpint(paused.failures, ==, 1);
+    g_assert_cmpuint(vivid_frame_queue_direct_release_caps(queue, 10), ==, 0);
+    g_assert_true(vivid_frame_queue_direct_release_caps(queue, 12) & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY);
+    vivid_frame_queue_forget_output(queue, 10);
+    g_assert_true(vivid_frame_queue_direct_release_caps(queue, 10) & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY);
+    close(held);
+
+    delivery = vivid_frame_delivery_begin(queue, &active, &frame, 1);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 12, 5, binary,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    vivid_frame_delivery_finish(delivery);
+    close(take_token(pair[1], 12, TRUE, FALSE));
+    vivid_frame_queue_retire_renderer(queue, &active);
+    vivid_frame_queue_free(queue, FALSE);
+    g_assert_cmpint(active.completions, ==, 1);
+    g_assert_cmpint(active.failures, ==, 0);
+    g_assert_cmpint(active.refs, ==, 0);
+    g_assert_cmpint(paused.refs, ==, 0);
+    close(pair[0]);
+    close(pair[1]);
+    close(fd);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -340,5 +500,7 @@ main(int argc, char** argv)
     g_test_add_data_func("/sync/reply/ready", GINT_TO_POINTER(TRUE), test_delivery);
     g_test_add_data_func("/sync/reply/acquire", GINT_TO_POINTER(FALSE), test_delivery);
     g_test_add_func("/sync/reply/invalid", test_invalid_release);
+    g_test_add_func("/sync/display/reply", test_display_reply);
+    g_test_add_func("/sync/display/lifetime", test_display_lifetime);
     return g_test_run();
 }

@@ -18,6 +18,8 @@ typedef struct
     guint32 fourcc;
     guint64 modifier;
     guint32 plane_count;
+    /* An exact compositor import in addition to the mandatory copy path. */
+    gboolean direct;
 } VividDmaBufModifierCap;
 
 typedef struct
@@ -104,6 +106,7 @@ typedef enum
 typedef enum
 {
     VIVID_DMABUF_RELAY_MODE_SHADOW_COPY = 1u << 0,
+    VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT = 1u << 1,
 } VividDmaBufRelayMode;
 
 typedef struct
@@ -112,6 +115,8 @@ typedef struct
     VividDmaBufDeviceIdentity identity;
     guint32 memory_hints;
     guint32 sync_caps;
+    /* Subset of release transports usable while holding a displayed slot. */
+    guint32 direct_release_caps;
     guint32 color_caps;
     guint32 relay_modes;
     guint32 extent_max_w;

@@ -31,6 +31,10 @@ SYNC_CAP_RELEASE_SYNCOBJ = { value = "drm-syncobj-release" }
 SYNC_CAP_RELEASE_SYNC_FILE = { value = "sync-file-release" }
 SYNC_MODE_SYNCOBJ = { value = "explicit-sync-fd+drm-syncobj-release" }
 SYNC_MODE_SYNC_FILE = { value = "explicit-sync-fd+sync-file-release" }
+RELAY_CAP_SHADOW = { value = "shadow-copy-v1" }
+RELAY_CAP_DIRECT = { value = "direct-import-v1" }
+PRESENTATION_SHADOW = { value = "shadow-copy" }
+PRESENTATION_DIRECT = { value = "direct-import" }
 AUDIO_SAMPLES_BIN_MAX_COUNT = 128
 CODEC_FRAME_DONE = 1
 CODEC_FRAME_NEED_IO = 2
@@ -307,6 +311,7 @@ modifiers = "modifiers"
 implicitLinearFourccs = "implicitLinearFourccs"
 memoryHints = "memoryHints"
 syncCaps = "syncCaps"
+directReleaseCaps = "directReleaseCaps"
 colorCaps = "colorCaps"
 extentMax = "extentMax"
 textureTarget = "textureTarget"
@@ -315,6 +320,7 @@ diagnostics = "diagnostics"
 fourcc = "fourcc"
 modifier = "modifier"
 planeCount = "planeCount"
+direct = "direct"
 
 [json-fields.EXTENT_MAX]
 width = "width"

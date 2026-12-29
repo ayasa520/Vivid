@@ -9,6 +9,12 @@ typedef struct _VividFrameDelivery VividFrameDelivery;
 
 VividFrameQueue* vivid_frame_queue_new(gint render_fd);
 guint32 vivid_frame_queue_sync_caps(const VividFrameQueue* queue);
+guint32 vivid_frame_queue_direct_release_caps(const VividFrameQueue* queue, guint32 output_id);
+/* Called on the producer context. A retired output cannot replace its last
+ * frame. When the worker quiesces, abandon any remaining holds on that pool. */
+void vivid_frame_queue_end_generation(VividFrameQueue* queue, guint32 output_id, guint64 generation);
+void vivid_frame_queue_forget_output(VividFrameQueue* queue, guint32 output_id);
+void vivid_frame_queue_retire_renderer(VividFrameQueue* queue, VividProducerRenderer* renderer);
 void vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending);
 
 /* Return an unpublished frame directly to the worker's ordered timeline. */
@@ -24,7 +30,8 @@ gboolean vivid_frame_delivery_send(VividFrameDelivery* delivery,
                                    gint                socket_fd,
                                    guint32             output_id,
                                    guint64             generation,
-                                   VividFrameSync      sync);
+                                   VividFrameSync      sync,
+                                   VividDmaBufRelayMode relay_mode);
 void vivid_frame_delivery_finish(VividFrameDelivery* delivery);
 
 #endif

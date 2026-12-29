@@ -65,6 +65,7 @@ struct _Output
     gboolean active;
     OutputMemoryKind memory_kind;
     OutputDmaBufPath dmabuf_path;
+    VividDmaBufRelayMode relay_mode;
     VividFrameSync sync;
     VividProducerDmaBufMemoryPreference memory_preference;
     gboolean consumer_same_render_node;

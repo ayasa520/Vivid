@@ -1267,6 +1267,21 @@ vivid_producer_renderer_query_dmabuf_caps(
     if (!caps)
         return FALSE;
     memset(out_caps, 0, sizeof(*out_caps));
+    /* A clone joining a live route must negotiate against the actual pool.
+     * Its compositor may rank modifiers differently from the first output. */
+    const VividRendererProcessPool* pool = vivid_renderer_process_pool(renderer->process);
+    if (pool) {
+        out_caps->n_caps = 1;
+        out_caps->caps[0] = (VividProducerRendererDmaBufFormatCap) {
+            .fourcc = pool->fourcc,
+            .modifier = pool->modifier,
+            .plane_count = pool->buffers[0].n_planes,
+        };
+        out_caps->memory_preference = pool->memory_source == VIVID_RENDERER_MEMORY_SOURCE_GPU_NATIVE
+            ? VIVID_PRODUCER_DMABUF_MEMORY_DEVICE_LOCAL
+            : VIVID_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE;
+        return TRUE;
+    }
     out_caps->n_caps = MIN(caps->n_caps,
                            (guint32)VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS);
     for (guint32 i = 0; i < out_caps->n_caps; i++) {
@@ -1899,17 +1914,18 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
             return TRUE;
         }
 
-        /*
-         * QUIESCED proves that no later FRAME_READY can arrive. The process
-         * queue may still contain frames that were accepted after the final
-         * consumer detached but before QUIESCE reached the worker. Signal the
-         * highest protocol-validated point, not merely the highest frame that
-         * was forwarded, so those unpublished slots cannot hold shutdown open.
-         */
-        const guint64 final_release_point = MAX(
-            renderer->last_published_release_point,
-            vivid_renderer_process_last_release_point(renderer->process));
-        if (final_release_point != 0 &&
+        /* QUIESCED closes the publication stream. UNBIND_DONE only retires
+         * consumer imports: a compositor may still be reading the last image.
+         * If any forwarded point is outstanding, leave it unsignaled and end
+         * this worker. Its exported memory stays alive in the compositor.
+         * Otherwise drain any unpublished tail and allow in-place resize. */
+        const gboolean outstanding =
+            renderer->last_signaled_release_point < renderer->last_published_release_point;
+        const guint64 final_release_point = outstanding
+            ? renderer->last_signaled_release_point
+            : MAX(renderer->last_published_release_point,
+                  vivid_renderer_process_last_release_point(renderer->process));
+        if (final_release_point > renderer->last_signaled_release_point &&
             !renderer_signal_point(renderer,
                                    final_release_point,
                                    error)) {
@@ -1941,7 +1957,7 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
          */
         renderer->waiting_for_unbind = FALSE;
         g_mutex_unlock(&renderer->release_lock);
-        const gboolean resize = renderer_should_run(renderer) &&
+        const gboolean resize = !outstanding && renderer_should_run(renderer) &&
             renderer_matches_process(renderer) && renderer_extent_changed(renderer);
         if (quiesced && !vivid_renderer_process_finish_unbind(quiesced, resize, error)) {
             g_mutex_lock(&renderer->release_lock);

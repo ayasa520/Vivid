@@ -15,8 +15,6 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
-#define DMABUF_RELAY_MODE_SHADOW_COPY "shadow-copy-v1"
-
 void
 vivid_set_buffer_error(GError** error, const gchar* format, ...)
 {
@@ -139,16 +137,17 @@ consumer_dmabuf_caps_parse_uuid(JsonObject* object,
 }
 
 static gboolean
-consumer_dmabuf_caps_parse_sync_caps(VividConsumerDmaBufCaps* caps, JsonObject* object, GError** error)
+consumer_dmabuf_caps_parse_sync_caps(JsonObject* object, const gchar* member_name,
+                                       guint32* flags, GError** error)
 {
-    if (!json_object_has_member(object, VIVID_JSON_DMABUF_CAPS_SYNC_CAPS))
+    if (!json_object_has_member(object, member_name))
         return TRUE;
 
-    JsonNode* member = json_object_get_member(object, VIVID_JSON_DMABUF_CAPS_SYNC_CAPS);
+    JsonNode* member = json_object_get_member(object, member_name);
     if (!member || !JSON_NODE_HOLDS_ARRAY(member)) {
         vivid_set_buffer_error(error,
                                "consumer protocol error: dmabufCaps.%s must be an array",
-                               VIVID_JSON_DMABUF_CAPS_SYNC_CAPS);
+                               member_name);
         return FALSE;
     }
 
@@ -159,28 +158,28 @@ consumer_dmabuf_caps_parse_sync_caps(VividConsumerDmaBufCaps* caps, JsonObject* 
         if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING) {
             vivid_set_buffer_error(error,
                                    "consumer protocol error: dmabufCaps.%s[%u] must be a string",
-                                   VIVID_JSON_DMABUF_CAPS_SYNC_CAPS,
+                                   member_name,
                                    i);
             return FALSE;
         }
         const gchar* cap = json_node_get_string(node);
         if (g_strcmp0(cap, "implicit") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_IMPLICIT;
+            *flags |= VIVID_DMABUF_SYNC_CAP_IMPLICIT;
         } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD) == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD;
+            *flags |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD;
         } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY) == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY;
+            *flags |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY;
         } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE) == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+            *flags |= VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
         } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ) == 0 ||
                    g_strcmp0(cap, "release-syncobj") == 0 ||
                    g_strcmp0(cap, "syncobj-binary") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+            *flags |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
         } else if (g_strcmp0(cap, "syncobj-timeline") == 0) {
-            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE;
+            *flags |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE;
         } else {
             g_message(
-                "VividProducer: consumer caps ignored unknown syncCaps[%u]=%s", i, cap ? cap : "(null)");
+                "VividProducer: consumer caps ignored unknown %s[%u]=%s", member_name, i, cap ? cap : "(null)");
         }
     }
     return TRUE;
@@ -245,7 +244,7 @@ consumer_dmabuf_caps_parse_relay_modes(VividConsumerDmaBufCaps* caps, JsonObject
         vivid_set_buffer_error(error,
                                "consumer protocol error: dmabufCaps.%s must advertise %s",
                                VIVID_JSON_DMABUF_CAPS_RELAY_MODES,
-                               DMABUF_RELAY_MODE_SHADOW_COPY);
+                               VIVID_DISPLAY_RELAY_CAP_SHADOW);
         return FALSE;
     }
 
@@ -270,8 +269,10 @@ consumer_dmabuf_caps_parse_relay_modes(VividConsumerDmaBufCaps* caps, JsonObject
         }
 
         const gchar* mode = json_node_get_string(node);
-        if (g_strcmp0(mode, DMABUF_RELAY_MODE_SHADOW_COPY) == 0) {
+        if (g_strcmp0(mode, VIVID_DISPLAY_RELAY_CAP_SHADOW) == 0) {
             caps->peer_caps.relay_modes |= VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
+        } else if (g_strcmp0(mode, VIVID_DISPLAY_RELAY_CAP_DIRECT) == 0) {
+            caps->peer_caps.relay_modes |= VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT;
         } else {
             g_message("VividProducer: consumer caps ignored unknown relayModes[%u]=%s",
                       i,
@@ -283,7 +284,7 @@ consumer_dmabuf_caps_parse_relay_modes(VividConsumerDmaBufCaps* caps, JsonObject
         vivid_set_buffer_error(error,
                                "consumer protocol error: dmabufCaps.%s must contain %s",
                                VIVID_JSON_DMABUF_CAPS_RELAY_MODES,
-                               DMABUF_RELAY_MODE_SHADOW_COPY);
+                               VIVID_DISPLAY_RELAY_CAP_SHADOW);
         return FALSE;
     }
     return TRUE;
@@ -495,10 +496,16 @@ consumer_dmabuf_caps_parse_modifiers(VividConsumerDmaBufCaps* caps, JsonObject* 
                                    VIVID_DISPLAY_DMABUF_MAX_PLANES);
             return FALSE;
         }
+        JsonNode* direct = json_object_get_member(entry, VIVID_JSON_DMABUF_CAPS_DIRECT);
+        if (direct && json_node_get_value_type(direct) != G_TYPE_BOOLEAN) {
+            vivid_set_buffer_error(error, "dmabufCaps.modifiers[%u].direct must be a boolean", i);
+            return FALSE;
+        }
         VividDmaBufModifierCap cap = {
             .fourcc = (guint32)fourcc,
             .modifier = vivid_dmabuf_modifier_is_linear(modifier) ? DRM_FORMAT_MOD_LINEAR : modifier,
             .plane_count = (guint32)plane_count,
+            .direct = direct && json_node_get_boolean(direct) && modifier != DRM_FORMAT_MOD_INVALID,
         };
         g_array_append_val(caps->modifiers, cap);
         uint32_array_append_unique(caps->fourccs, cap.fourcc);
@@ -575,7 +582,10 @@ vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error)
             caps->implicit_linear_fourccs, object, VIVID_JSON_DMABUF_CAPS_IMPLICIT_LINEAR_FOURCCS, error) ||
         !consumer_dmabuf_caps_parse_modifiers(caps, object, error) ||
         !consumer_dmabuf_caps_parse_memory_hints(caps, object, error) ||
-        !consumer_dmabuf_caps_parse_sync_caps(caps, object, error) ||
+        !consumer_dmabuf_caps_parse_sync_caps(object, VIVID_JSON_DMABUF_CAPS_SYNC_CAPS,
+                                               &caps->peer_caps.sync_caps, error) ||
+        !consumer_dmabuf_caps_parse_sync_caps(object, VIVID_JSON_DMABUF_CAPS_DIRECT_RELEASE_CAPS,
+                                               &caps->peer_caps.direct_release_caps, error) ||
         !consumer_dmabuf_caps_parse_color_caps(caps, object, error) ||
         !consumer_dmabuf_caps_parse_relay_modes(caps, object, error) ||
         !consumer_dmabuf_caps_parse_extent_caps(caps, object, error)) {

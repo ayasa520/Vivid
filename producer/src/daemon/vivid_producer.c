@@ -436,6 +436,13 @@ output_dmabuf_path_name(OutputDmaBufPath path)
 }
 
 static const gchar*
+output_sync_mode(VividFrameSync sync)
+{
+    return sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE
+        ? VIVID_DISPLAY_SYNC_MODE_SYNC_FILE : VIVID_DISPLAY_SYNC_MODE_SYNCOBJ;
+}
+
+static const gchar*
 dmabuf_memory_preference_name(VividProducerDmaBufMemoryPreference preference)
 {
     switch (preference) {
@@ -543,6 +550,10 @@ output_negotiate_linear_dmabuf(Output*                                output,
     VividDmaBufModifierCap formats[VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS];
     VividDmaBufPeerCaps producer_caps = {
         .formats.modifiers = formats,
+        .relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY |
+            (request ? VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT : 0),
+        .direct_release_caps = vivid_frame_queue_direct_release_caps(
+            producer->frame_queue, output->output_id),
         .sync_caps = vivid_frame_queue_sync_caps(producer->frame_queue),
         .color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS,
         .memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE,
@@ -610,6 +621,7 @@ output_negotiate_linear_dmabuf(Output*                                output,
     }
 
     output->sync = scheme.sync;
+    output->relay_mode = scheme.relay_mode;
     output->consumer_same_render_node = scheme.same_device;
     output->dmabuf_path =
         scheme.path == VIVID_DMABUF_NEGOTIATED_OPTIMIZED_SAME_DEVICE
@@ -640,7 +652,7 @@ output_negotiate_linear_dmabuf(Output*                                output,
               "consumer-uuid=%s producer-caps=%u allowed-fourccs=%u "
               "chosen-fourcc=0x%08x chosen-modifier=0x%016"
               G_GINT64_MODIFIER "x chosen-planes=%u same-device=%s "
-              "identity=%s sync=0x%x color=0x%x",
+              "identity=%s sync=0x%x color=0x%x sync-mode=%s",
               output->output_id,
               output_dmabuf_path_name(output->dmabuf_path),
               vivid_dmabuf_relay_mode_name(scheme.relay_mode),
@@ -668,7 +680,8 @@ output_negotiate_linear_dmabuf(Output*                                output,
                   ? caps->identity_mode
                   : "(unknown)",
               caps ? caps->peer_caps.sync_caps : 0,
-              caps ? caps->peer_caps.color_caps : 0);
+              caps ? caps->peer_caps.color_caps : 0,
+              output_sync_mode(scheme.sync));
     return TRUE;
 }
 
@@ -1770,6 +1783,9 @@ output_init_plane_fds(Output* output)
 static void
 output_release_buffers(Output* output)
 {
+    if (output->n_buffers && output->relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT)
+        vivid_frame_queue_end_generation(output->client->producer->frame_queue,
+                                         output->output_id, output->generation);
     output_close_plane_fds(output);
     if (output->bo) {
         gbm_bo_destroy(output->bo);
@@ -1781,6 +1797,7 @@ output_release_buffers(Output* output)
     output->fourcc = 0;
     output->premultiplied = FALSE;
     output->dmabuf_path = OUTPUT_DMABUF_PATH_UNNEGOTIATED;
+    output->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
     output->memory_preference = VIVID_PRODUCER_DMABUF_MEMORY_DEFAULT;
     output->consumer_same_render_node = FALSE;
     memset(output->buffers, 0, sizeof(output->buffers));
@@ -1927,6 +1944,9 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
     output->modifier = set.modifier;
     output->premultiplied = set.premultiplied;
     output->n_buffers = MIN(set.n_buffers, (guint32)G_N_ELEMENTS(output->buffers));
+    /* A retained image needs a distinct writable successor. */
+    if (output->n_buffers < 2)
+        output->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
 
     for (guint buffer = 0; buffer < output->n_buffers; buffer++) {
         OutputBuffer* dst = &output->buffers[buffer];
@@ -2268,6 +2288,7 @@ output_free(Output* output)
         return;
     vivid_route_detach(output);
     output_release_buffers(output);
+    vivid_frame_queue_forget_output(output->client->producer->frame_queue, output->output_id);
     g_free(output->desktop);
     g_free(output->display_key);
     g_free(output->reported_display_key);
@@ -2597,9 +2618,7 @@ build_bind_buffers_json(Producer* producer, const Output* output)
     json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PREMULTIPLIED);
     json_builder_add_boolean_value(builder, output->premultiplied);
     json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_SYNC_MODE);
-    json_builder_add_string_value(builder,
-        output->sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE
-            ? VIVID_DISPLAY_SYNC_MODE_SYNC_FILE : VIVID_DISPLAY_SYNC_MODE_SYNCOBJ);
+    json_builder_add_string_value(builder, output_sync_mode(output->sync));
 
     /* The syncobj FD carries the shared object. Its handle is imported on
      * the DRM file the consumer probed, which may be on a different GPU or
@@ -2667,7 +2686,7 @@ build_bind_buffers_json(Producer* producer, const Output* output)
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_NEGOTIATED_PATH);
         json_builder_add_string_value(builder, output_dmabuf_path_name(output->dmabuf_path));
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH);
-        json_builder_add_string_value(builder, "shadow-copy");
+        json_builder_add_string_value(builder, vivid_dmabuf_relay_mode_name(output->relay_mode));
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_MEMORY_HINT);
         json_builder_add_string_value(builder,
                                       dmabuf_memory_preference_name(output->memory_preference));
@@ -2902,7 +2921,7 @@ deliver_to_output(VividFrameDelivery* delivery, Output* output)
     Client* client = output->client;
     return client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) &&
         vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation,
-                                  output->sync);
+                                  output->sync, output->relay_mode);
 }
 
 static gboolean
@@ -3108,6 +3127,7 @@ client_rebind_output(Client* client, Output* output)
             return OUTPUT_REBIND_RESULT_NOT_READY;
 
         g_autoptr(GError) stop_error = NULL;
+        vivid_frame_queue_retire_renderer(route->producer->frame_queue, route->renderer);
         if (!vivid_producer_renderer_complete_unbind(route->renderer,
                                                      &stop_error)) {
             g_warning("VividProducer: route=%u could not finish renderer unbind: %s",
@@ -3639,6 +3659,7 @@ route_complete_empty_unbind(RenderRoute* route)
         return;
 
     g_autoptr(GError) error = NULL;
+    vivid_frame_queue_retire_renderer(route->producer->frame_queue, route->renderer);
     if (!vivid_producer_renderer_complete_unbind(route->renderer, &error)) {
         g_warning("VividProducer: orphan route=%u renderer UNBIND completion failed: %s",
                   route->route_id,
@@ -4963,7 +4984,7 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
         g_clear_pointer(&client->dmabuf_caps, vivid_consumer_dmabuf_caps_free);
         return TRUE;
     }
-    g_message("VividProducer: frame sync acquire=sync-file%s release=%s",
+    g_message("VividProducer: default frame sync acquire=sync-file%s release=%s",
               sync.acquire_ready ? "/ready" : "",
               sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE ? "sync-file" : "drm-syncobj");
     g_message("VividProducer: consumer caps backend=%s probe=%s render-node=%s "
