@@ -31,6 +31,9 @@
 #    include <stdio.h>
 #    include <stdlib.h>
 #    include <string.h>
+#    include <fcntl.h>
+#    include <sys/stat.h>
+#    include <sys/sysmacros.h>
 #    include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -420,17 +423,8 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
         .arrayLayers = 1,
         .samples     = VK_SAMPLE_COUNT_1_BIT,
         .tiling      = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-        /* The consumer does NOT sample this image directly. With
-         * DRM_FORMAT_MODIFIER_EXT tiling, per-modifier format features
-         * decide which usages are legal — and SAMPLED_IMAGE_BIT often
-         * isn't part of the supported set (esp. for non-LINEAR vendor
-         * modifiers). Bridge unconditionally OR-s TRANSFER_SRC into the
-         * producer-side usage so importing here as TRANSFER_SRC always
-         * matches the modifier sub-layout the producer's image was
-         * allocated for. The host then blits this into a sampler-
-         * friendly OPTIMAL VkImage of its own creation. See
-         * src/backend_vulkan_blit.{h,c}. */
-        .usage                 = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .usage                 = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 (im->sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0),
         .sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 1,
         .pQueueFamilyIndices   = &backend->queue_family_index,
@@ -514,14 +508,6 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
     uint32_t chosen_index     = UINT32_MAX;
     char     chosen_props[96] = "?";
     VkResult last_vr          = VK_ERROR_UNKNOWN;
-    /* Track whether vkAllocateMemory consumed the original fd on the
-     * winning attempt (when we re-used the caller's fd as the LAST try
-     * and it succeeded). In every other success path we close the
-     * caller's fd ourselves below. */
-    bool original_fd_consumed = false;
-
-    /* Build an ordered list so we can use the caller's original fd on
-     * the final attempt — saves one dup per import in the common case. */
     uint32_t candidates[32];
     uint32_t n_cand = 0;
     for (uint32_t i = 0; i < 32; i++) {
@@ -537,19 +523,14 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
             mem_props_str(pdmp.memoryTypes[i].propertyFlags, props_buf, sizeof(props_buf));
         }
 
-        int try_fd;
-        if (last_attempt) {
-            try_fd = im->fds[0];
-        } else {
-            try_fd = dup(im->fds[0]);
-            if (try_fd < 0) {
-                ww_log(WAYWALLEN_LOG_WARN,
-                       "vk import: dup(fd=%d) failed: %s; skipping memtype %u",
-                       im->fds[0],
-                       strerror(errno),
-                       i);
-                continue;
-            }
+        /* Vulkan consumes the descriptor as soon as allocation succeeds.
+         * Keep the caller's copy until bind succeeds as well. A failed
+         * sampled import can then safely retry a transfer-only image. */
+        int try_fd = fcntl(im->fds[0], F_DUPFD_CLOEXEC, 0);
+        if (try_fd < 0) {
+            ww_log(WAYWALLEN_LOG_WARN, "vk import: duplicating DMA-BUF failed: %s",
+                   strerror(errno));
+            break;
         }
 
         /* Imported dmabuf images often report
@@ -580,17 +561,11 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
         if (vr2 == VK_SUCCESS) {
             chosen_index = i;
             memcpy(chosen_props, props_buf, sizeof(chosen_props));
-            original_fd_consumed = last_attempt;
-            ww_log(WAYWALLEN_LOG_DEBUG,
-                   "vk import: vkAllocateMemory ok memTypeIndex=%u props=[%s]%s",
-                   i,
-                   props_buf,
-                   last_attempt ? " (consumed original fd)" : " (consumed dup fd)");
             break;
         }
 
         last_vr = vr2;
-        if (! last_attempt) close(try_fd);
+        close(try_fd);
         ww_log(WAYWALLEN_LOG_DEBUG,
                "vk import: vkAllocateMemory(memTypeIndex=%u props=[%s]) failed: %s; %s",
                i,
@@ -612,11 +587,6 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
         return -EIO;
     }
 
-    /* Honor the contract: caller's fds[0] is consumed on success. If
-     * the winning attempt used a dup, close the caller's original now;
-     * otherwise the driver already owns it. */
-    if (! original_fd_consumed) close(im->fds[0]);
-
     vr = backend->vkBindImageMemory(backend->device, out->image, out->memory, 0);
     if (vr != VK_SUCCESS) {
         ww_log(
@@ -627,6 +597,7 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
         return -EIO;
     }
 
+    close(im->fds[0]);
     ww_log(WAYWALLEN_LOG_DEBUG,
            "vk import: success (image=%p memory=%p memTypeIndex=%u props=[%s])",
            (void*)(uintptr_t)out->image,
@@ -787,7 +758,8 @@ int ww_vk_query_format_caps(const ww_vk_backend_t* backend, uint32_t want_featur
             }
             uint32_t planes =
                 m->drmFormatModifierPlaneCount > 0 ? m->drmFormatModifierPlaneCount : 1u;
-            emit(e->fourcc, (uint64_t)m->drmFormatModifier, planes, user_data);
+            emit(e->fourcc, (uint64_t)m->drmFormatModifier, planes,
+                 m->drmFormatModifierTilingFeatures, user_data);
         }
         free(entries);
     }
@@ -867,7 +839,36 @@ static bool ext_present(const VkExtensionProperties* props, uint32_t count, cons
     return false;
 }
 
-static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
+static void prefer_display_device(VkPhysicalDevice* devices, uint32_t count,
+                                  PFN_vkGetPhysicalDeviceProperties2 properties,
+                                  const char* render_node) {
+    struct stat st;
+    if (!render_node || !properties || count < 2 || stat(render_node, &st) || !S_ISCHR(st.st_mode))
+        return;
+
+    /* A compositor may use an integrated GPU while Vulkan enumerates a
+     * discrete GPU first. Keep all fallback candidates in their original
+     * order if the display device lacks a required extension or queue. */
+    for (uint32_t i = 0; i < count; ++i) {
+        VkPhysicalDeviceDrmPropertiesEXT drm = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 props = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &drm,
+        };
+        properties(devices[i], &props);
+        if (drm.hasRender && drm.renderMajor == major(st.st_rdev) &&
+            drm.renderMinor == minor(st.st_rdev)) {
+            const VkPhysicalDevice preferred = devices[i];
+            memmove(devices + 1, devices, i * sizeof(*devices));
+            devices[0] = preferred;
+            return;
+        }
+    }
+}
+
+static int ww_vk_create_owned_internal(ww_vk_owned_t* out, const char* preferred_render_node,
                                        const uint8_t expected_device_uuid[VK_UUID_SIZE]) {
     if (! out) return -EINVAL;
     memset(out, 0, sizeof(*out));
@@ -964,6 +965,7 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
         return -EIO;
     }
     vkEnumeratePhysicalDevices(out->instance, &pd_count, pds);
+    prefer_display_device(pds, pd_count, vkGetPhysicalDeviceProperties2, preferred_render_node);
 
     static const char* const required[] = {
         "VK_EXT_external_memory_dma_buf",
@@ -982,9 +984,8 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
     memcpy(enabled, required, sizeof(required));
     uint32_t enabled_count = required_count;
 
-    int      picked_pd             = -1;
-    uint32_t picked_qfi            = 0;
-    bool     expected_uuid_matched = false;
+    bool expected_uuid_matched = false;
+    int failure = -ENOSYS;
     for (uint32_t i = 0; i < pd_count; i++) {
         if (expected_device_uuid) {
             VkPhysicalDeviceIDProperties id = {
@@ -1040,70 +1041,72 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
         free(qprops);
         if (q_index < 0) continue;
 
-        picked_pd  = (int)i;
-        picked_qfi = (uint32_t)q_index;
+        /* A driver can advertise the extensions yet refuse device
+         * creation. Only publish a device once the queue is usable, and
+         * keep the UUID restriction in force when trying another driver. */
+        const float priority = 1.0f;
+        const VkDeviceQueueCreateInfo qci = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = (uint32_t)q_index,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        };
+        const VkDeviceCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &qci,
+            .enabledExtensionCount = enabled_count,
+            .ppEnabledExtensionNames = enabled,
+        };
+        VkDevice device = VK_NULL_HANDLE;
+        vr = vkCreateDevice(pds[i], &dci, NULL, &device);
+        if (vr != VK_SUCCESS) {
+            ww_log(WAYWALLEN_LOG_WARN, "vk owned: vkCreateDevice[%u] failed: %s",
+                   i, ww_vk_result_str(vr));
+            failure = -EIO;
+            continue;
+        }
+        VkQueue queue = VK_NULL_HANDLE;
+        vkGetDeviceQueue(device, qci.queueFamilyIndex, 0, &queue);
+        if (queue == VK_NULL_HANDLE) {
+            ww_log(WAYWALLEN_LOG_WARN, "vk owned: device %u returned no transfer queue", i);
+            out->vkDestroyDevice(device, NULL);
+            failure = -EIO;
+            continue;
+        }
+        out->physical_device = pds[i];
+        out->queue_family_index = qci.queueFamilyIndex;
+        out->device = device;
+        out->queue = queue;
         break;
     }
-
-    if (picked_pd < 0) {
-        if (expected_device_uuid && ! expected_uuid_matched) {
-            ww_log(WAYWALLEN_LOG_ERROR,
-                   "vk owned: requested consumer deviceUUID was not enumerated");
-            free(pds);
-            ww_vk_destroy_owned(out);
-            return -ENODEV;
-        }
-        ww_log(WAYWALLEN_LOG_ERROR,
-               "vk owned: no GPU with the required DMA-BUF extensions and a transfer queue");
-        free(pds);
-        ww_vk_destroy_owned(out);
-        return -ENOSYS;
-    }
-    out->physical_device    = pds[picked_pd];
-    out->queue_family_index = picked_qfi;
     free(pds);
-
-    float                   prio = 1.0f;
-    VkDeviceQueueCreateInfo qci  = {
-        .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = picked_qfi,
-        .queueCount       = 1,
-        .pQueuePriorities = &prio,
-    };
-    VkDeviceCreateInfo dci = {
-        .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount    = 1,
-        .pQueueCreateInfos       = &qci,
-        .enabledExtensionCount   = enabled_count,
-        .ppEnabledExtensionNames = enabled,
-    };
-    vr = vkCreateDevice(out->physical_device, &dci, NULL, &out->device);
-    if (vr != VK_SUCCESS) {
-        ww_log(WAYWALLEN_LOG_ERROR, "vk owned: vkCreateDevice failed: %s", ww_vk_result_str(vr));
+    if (out->device == VK_NULL_HANDLE) {
+        if (expected_device_uuid && !expected_uuid_matched) {
+            ww_log(WAYWALLEN_LOG_ERROR, "vk owned: requested consumer deviceUUID was not enumerated");
+            failure = -ENODEV;
+        } else {
+            ww_log(WAYWALLEN_LOG_ERROR, "vk owned: no usable DMA-BUF device and transfer queue");
+        }
         ww_vk_destroy_owned(out);
-        return -EIO;
-    }
-
-    vkGetDeviceQueue(out->device, picked_qfi, 0, &out->queue);
-    if (out->queue == VK_NULL_HANDLE) {
-        ww_log(WAYWALLEN_LOG_ERROR, "vk owned: vkGetDeviceQueue returned NULL");
-        ww_vk_destroy_owned(out);
-        return -EIO;
+        return failure;
     }
     ww_log(WAYWALLEN_LOG_INFO,
            "vk owned: ready instance=%p device=%p qfi=%u",
            (void*)out->instance,
            (void*)out->device,
-           picked_qfi);
+           out->queue_family_index);
     return 0;
 }
 
-int ww_vk_create_owned(ww_vk_owned_t* out) { return ww_vk_create_owned_internal(out, NULL); }
+int ww_vk_create_owned(ww_vk_owned_t* out, const char* preferred_render_node) {
+    return ww_vk_create_owned_internal(out, preferred_render_node, NULL);
+}
 
 int ww_vk_create_owned_for_device_uuid(ww_vk_owned_t* out,
                                        const uint8_t expected_device_uuid[VK_UUID_SIZE]) {
     if (! expected_device_uuid) return -EINVAL;
-    return ww_vk_create_owned_internal(out, expected_device_uuid);
+    return ww_vk_create_owned_internal(out, NULL, expected_device_uuid);
 }
 
 void ww_vk_destroy_owned(ww_vk_owned_t* o) {

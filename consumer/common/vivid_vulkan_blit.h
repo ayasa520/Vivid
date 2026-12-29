@@ -8,15 +8,15 @@
 /*
  * Vulkan DMA-BUF blitter shared by the GNOME and KDE consumers.
  *
- * Some producer modifiers only support transfer reads. Each output copies
- * the imported image to a shadow on the host queue. Qt samples the optimal
- * image directly. GTK imports a linear export through GDK.
+ * Qt can sample compatible imported images on its graphics queue until the
+ * next texture switch. Transfer-only imports use a local shadow image.
+ * GTK's fallback imports a linear shadow export through GDK.
  *
  * Acquire is either complete or imported as a GPU wait. The completion
  * fence goes to the producer for slot reuse and to the shadow DMA-BUF
  * when exported. A small command ring allows copies to overlap without
  * stalling the UI or render thread. A full ring drops the incoming frame
- * and releases the source slot.
+ * without releasing the previous displayed slot.
  *
  * Reuses ww_vk_backend_t for the device-level fns it shares with the
  * dmabuf import path; resolves command-recording / fence / submit
@@ -265,6 +265,18 @@ typedef enum ww_vk_blit_status {
 int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_t h,
                        int acquire_sync_fd, int release_token_fd,
                        ww_vk_blit_release_fn release, void* release_user_data);
+
+/*
+ * Switch the native texture sampled by the scene graph, on its own graphics
+ * queue. Pass VK_NULL_HANDLE for the first previous or the final next image.
+ * The acquire descriptor is always consumed. The previous release token is
+ * consumed and set to -1 only on submission. A drop or an error before
+ * submission leaves the previous image with the caller, still safe to draw.
+ * The caller retains the next token across all redraws until another switch.
+ */
+int ww_vk_blitter_switch_sample(ww_vk_blitter_t* b, VkImage previous, VkImage next,
+                                int acquire_sync_fd, int* previous_token_fd,
+                                ww_vk_blit_release_fn release, void* release_user_data);
 
 /*
  * Wait until every in-flight copy has completed, bounded by `timeout_ns`.

@@ -89,11 +89,10 @@ constexpr quint64 DrmFormatModInvalid = (1ull << 56) - 1ull;
 constexpr quint64 DrmFormatModLinear = 0;
 
 constexpr const char BackendKdeEgl[] = "kde-qt6-egl-gl-texture-2d";
-constexpr const char BackendKdeVulkan[] = "kde-qt6-vulkan-shadow-image";
+constexpr const char BackendKdeVulkan[] = "kde-qt6-vulkan";
 constexpr const char RendererQt6Egl[] = "qt6-egl-image";
 constexpr const char RendererQt6VulkanShadow[] = "qt6-vulkan-shadow-image";
 constexpr const char RendererNone[] = "none";
-constexpr const char RelayShadowCopy[] = "shadow-copy-v1";
 constexpr const char MemoryHostVisible[] = "host-visible";
 constexpr const char MemoryDeviceLocal[] = "device-local";
 constexpr const char MemoryImplicitLinear[] = "implicit-linear";
@@ -141,19 +140,28 @@ QJsonArray jsonStringArray(std::initializer_list<const char*> values)
     return array;
 }
 
-QJsonArray shadowCopyRelayModes()
+QJsonArray relayModes(bool direct)
 {
-    return jsonStringArray({ RelayShadowCopy });
+    QJsonArray modes = jsonStringArray({ Proto::VIVID_DISPLAY_RELAY_CAP_SHADOW });
+    if (direct)
+        modes.append(QString::fromLatin1(Proto::VIVID_DISPLAY_RELAY_CAP_DIRECT));
+    return modes;
 }
 
-QJsonArray syncCaps(const QString& renderNode)
+QJsonArray releaseCaps(const QString& renderNode)
 {
-    auto caps = jsonStringArray({ SyncImplicit, Proto::VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD,
-                                  Proto::VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
-                                  Proto::VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE });
+    auto caps = jsonStringArray({ Proto::VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE });
     if (vivid_drm_sync_supported(qPrintable(renderNode)))
         caps.append(QString::fromLatin1(Proto::VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ));
     return caps;
+}
+
+QJsonArray syncCaps(QJsonArray releases)
+{
+    releases.append(QString::fromLatin1(SyncImplicit));
+    releases.append(QString::fromLatin1(Proto::VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD));
+    releases.append(QString::fromLatin1(Proto::VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY));
+    return releases;
 }
 
 QJsonArray colorCaps()
@@ -255,7 +263,7 @@ int finishVulkanBlitRelease(int releaseTokenFd, int syncFileFd, void* userData)
 {
     const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
     return finishRelease(context->drmFd, releaseTokenFd, syncFileFd, context->frame,
-                         QStringLiteral("qt-render-thread-shadow-copy-complete")) ? 0 : -EIO;
+                         QStringLiteral("qt-render-thread-complete")) ? 0 : -EIO;
 }
 
 quint64 jsonUInt64(const QJsonValue& value, quint64 fallback = 0)
@@ -554,12 +562,14 @@ bool isVividRgbaFourcc(quint32 fourcc)
     }
 }
 
-QJsonObject dmabufModifierEntry(quint32 fourcc, quint64 modifier, quint32 planeCount)
+QJsonObject dmabufModifierEntry(quint32 fourcc, quint64 modifier, quint32 planeCount,
+                                bool direct = false)
 {
     return QJsonObject {
         { QStringLiteral("fourcc"), static_cast<qint64>(fourcc) },
         { QStringLiteral("modifier"), QString::number(modifier) },
         { QStringLiteral("planeCount"), static_cast<int>(planeCount) },
+        { Proto::DMABUF_CAPS::direct, direct },
     };
 }
 
@@ -869,9 +879,28 @@ bool appendSmokeTestedLinearFallbackCaps(EGLDisplay eglDisplay,
     return appended;
 }
 
+struct EglFrameSync {
+    bool gpuAcquire;
+    bool exportFence;
+};
+
+EglFrameSync eglFrameSync(EGLDisplay display)
+{
+    if (display == EGL_NO_DISPLAY)
+        return {};
+    const char* extensions = eglQueryString(display, EGL_EXTENSIONS);
+    const EglSyncApi& api = eglSyncApi();
+    const bool nativeFence = api.createSync && api.destroySync &&
+        extensionListHasToken(extensions, "EGL_ANDROID_native_fence_sync");
+    return { nativeFence && api.waitSync && extensionListHasToken(extensions, "EGL_KHR_wait_sync"),
+             nativeFence && api.dupNativeFenceFd };
+}
+
 QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
 {
     const GpuIdentity identity = currentPlasmaGpuIdentity(eglDisplay);
+    const bool canSample = eglFrameSync(eglDisplay).exportFence;
+    bool direct = false;
     const auto queryFormats = resolveEglProc<EglQueryDmaBufFormatsExt>(
         "eglQueryDmaBufFormatsEXT");
     const auto queryModifiers = resolveEglProc<EglQueryDmaBufModifiersExt>(
@@ -958,9 +987,10 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
                         }
                         const quint32 planeCount = planes > 0 ? static_cast<quint32>(planes) : 1;
                         appendFourccOnce(fourccs, fourcc);
-                        modifiers.append(dmabufModifierEntry(fourcc,
-                                                             modifier,
-                                                             planeCount));
+                        const bool sample = canSample && planes > 0 &&
+                            modifier != DrmFormatModInvalid;
+                        direct |= sample;
+                        modifiers.append(dmabufModifierEntry(fourcc, modifier, planeCount, sample));
                     }
                 }
             }
@@ -968,6 +998,8 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
     }
 
     QJsonArray memoryHints = hostVisibleMemoryHints();
+    if (direct)
+        memoryHints.append(QString::fromLatin1(MemoryDeviceLocal));
     if (!implicitLinearFourccs.isEmpty())
         memoryHints.append(QString::fromLatin1(MemoryImplicitLinear));
     if (fourccs.isEmpty()) {
@@ -990,11 +1022,12 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
                 " no LINEAR fallback advertised because EGLImage import smoke test did not prove support;");
         }
     }
+    const auto releases = releaseCaps(identity.renderNode);
     return QJsonObject {
         { QStringLiteral("version"), 3 },
         { QStringLiteral("backend"), QString::fromLatin1(BackendKdeEgl) },
         { QStringLiteral("probe"), probeMode },
-        { QStringLiteral("relayModes"), shadowCopyRelayModes() },
+        { QStringLiteral("relayModes"), relayModes(direct) },
         { QStringLiteral("renderNode"), identity.renderNode },
         { QStringLiteral("deviceUuid"), identity.deviceUuid },
         { QStringLiteral("driverUuid"), identity.driverUuid },
@@ -1004,7 +1037,8 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
         { QStringLiteral("modifiers"), modifiers },
         { QStringLiteral("implicitLinearFourccs"), implicitLinearFourccs },
         { QStringLiteral("memoryHints"), memoryHints },
-        { QStringLiteral("syncCaps"), syncCaps(identity.renderNode) },
+        { Proto::DMABUF_CAPS::syncCaps, syncCaps(releases) },
+        { Proto::DMABUF_CAPS::directReleaseCaps, direct ? releases : QJsonArray{} },
         { QStringLiteral("colorCaps"), colorCaps() },
         { QStringLiteral("extentMax"), unlimitedExtentCaps() },
         { QStringLiteral("textureTarget"), QString::fromLatin1(TextureTargetGl2D) },
@@ -1014,29 +1048,35 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
 }
 
 struct VulkanCapsAccumulator {
+    bool canSample { false };
+    bool direct { false };
     QJsonArray fourccs;
     QJsonArray modifiers;
 };
 
-void appendVulkanModifierCap(uint32_t fourcc, uint64_t modifier, uint32_t planeCount, void* userData)
+void appendVulkanModifierCap(uint32_t fourcc, uint64_t modifier, uint32_t planeCount,
+                             VkFormatFeatureFlags features, void* userData)
 {
     auto* caps = static_cast<VulkanCapsAccumulator*>(userData);
     if (!caps)
         return;
     appendFourccOnce(caps->fourccs, fourcc);
-    caps->modifiers.append(dmabufModifierEntry(fourcc, modifier, planeCount));
+    // Qt wraps native Vulkan images as RGBA8. A transfer-capable modifier
+    // may still lack filtered sampling, or use a different channel order.
+    constexpr auto sample = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const bool direct = caps->canSample && (features & sample) == sample &&
+        ww_fourcc_to_vk_format(fourcc) == VK_FORMAT_R8G8B8A8_UNORM;
+    caps->direct |= direct;
+    caps->modifiers.append(dmabufModifierEntry(fourcc, modifier, planeCount, direct));
 }
 
-QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
+QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend, bool sceneGraphQueue)
 {
     VulkanCapsAccumulator caps;
     QString diagnostics;
-    /* Match Waywallen's KDE Vulkan consumer exactly. Imported producer
-     * images are copied as TRANSFER_SRC into a Qt-device-local shadow; keep
-     * SAMPLED in the probe mask because some drivers only expose the usable
-     * modifier layout when both feature bits are requested. */
-    const quint32 wantFeatures =
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    caps.canSample = sceneGraphQueue && (backend->vkGetSemaphoreFdKHR || backend->vkGetFenceFdKHR);
+    const quint32 wantFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     const int capsRc = ww_vk_query_format_caps(backend,
                                                wantFeatures,
                                                appendVulkanModifierCap,
@@ -1089,11 +1129,12 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
                            .arg(deviceLocalRc);
     }
 
+    const auto releases = releaseCaps(renderNode);
     return QJsonObject {
         { QStringLiteral("version"), 3 },
         { QStringLiteral("backend"), QString::fromLatin1(BackendKdeVulkan) },
         { QStringLiteral("probe"), probe },
-        { QStringLiteral("relayModes"), shadowCopyRelayModes() },
+        { QStringLiteral("relayModes"), relayModes(caps.direct) },
         { QStringLiteral("renderNode"), renderNode },
         { QStringLiteral("deviceUuid"), deviceUuidText },
         { QStringLiteral("driverUuid"), driverUuidText },
@@ -1103,7 +1144,8 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
         { QStringLiteral("modifiers"), caps.modifiers },
         { QStringLiteral("implicitLinearFourccs"), QJsonArray {} },
         { QStringLiteral("memoryHints"), memoryHints },
-        { QStringLiteral("syncCaps"), syncCaps(renderNode) },
+        { Proto::DMABUF_CAPS::syncCaps, syncCaps(releases) },
+        { Proto::DMABUF_CAPS::directReleaseCaps, caps.direct ? releases : QJsonArray{} },
         { QStringLiteral("colorCaps"), colorCaps() },
         { QStringLiteral("extentMax"), unlimitedExtentCaps() },
         { QStringLiteral("textureTarget"), QString::fromLatin1(TextureTargetVulkanShadow) },
@@ -1166,6 +1208,8 @@ void VividDisplay::componentComplete()
             this,
             &VividDisplay::onWindowChanged,
             Qt::UniqueConnection);
+    connect(this, &QQuickItem::visibleChanged, this, &VividDisplay::updatePresentationVisibility);
+    connect(this, &QQuickItem::opacityChanged, this, &VividDisplay::updatePresentationVisibility);
     refreshSocketWatcher();
     onWindowChanged(window());
 }
@@ -1620,7 +1664,22 @@ QString VividDisplay::displayKeyForScreenName(const QString& screenName) const
 bool VividDisplay::sceneGraphReadyForProtocol() const
 {
     QQuickWindow* currentWindow = window();
-    return currentWindow && currentWindow->isSceneGraphInitialized();
+    return currentWindow && currentWindow->isSceneGraphInitialized() &&
+        currentWindow->isVisible() && currentWindow->visibility() != QWindow::Minimized &&
+        isVisible() && opacity() > 0;
+}
+
+void VividDisplay::updatePresentationVisibility()
+{
+    // Qt stops synchronizing invisible items. A retained texture would
+    // otherwise prevent the producer's ring from advancing indefinitely.
+    // Stop the subscription before another clone needs the displayed slot.
+    if (sceneGraphReadyForProtocol()) {
+        if (m_fd < 0 && !m_connecting)
+            scheduleReconnect(0);
+    } else if (m_fd >= 0 || m_connecting) {
+        closeTransport(true);
+    }
 }
 
 void VividDisplay::armSceneGraphReadyConnection()
@@ -1639,18 +1698,12 @@ void VividDisplay::armSceneGraphReadyConnection()
             &QQuickWindow::sceneGraphInitialized,
             this,
             &VividDisplay::onSceneGraphInitialized);
+    connect(currentWindow, &QWindow::visibilityChanged,
+            this, &VividDisplay::updatePresentationVisibility);
     connect(currentWindow,
             &QQuickWindow::sceneGraphInvalidated,
             this,
             &VividDisplay::onSceneGraphInvalidated,
-            Qt::DirectConnection);
-    // The render thread consumes the latest pending EGL frame while the GUI
-    // thread is blocked. The connection ends with the item, including when
-    // Plasma removes the wallpaper before its next scene graph update.
-    connect(currentWindow,
-            &QQuickWindow::beforeSynchronizing,
-            this,
-            &VividDisplay::renderThreadBlitEgl,
             Qt::DirectConnection);
     if (currentWindow->isSceneGraphInitialized())
         return;
@@ -1674,15 +1727,10 @@ void VividDisplay::releaseSceneGraphResources()
     drainQueuedFrames();
     discardPendingFrame(QStringLiteral("scene-graph-invalidated"));
     retireAllGenerations(QStringLiteral("scene-graph-invalidated"));
-    m_generations.clear();
     if (auto cleanup = takeFinalGpuCleanup())
         cleanup->run();
     m_activeBackend = BackendNone;
-    {
-        QMutexLocker lock(&m_pendingFrameMutex);
-        m_currentGeneration = 0;
-        m_currentBuffer = 0;
-    }
+    m_hasPresentation = false;
 }
 
 void VividDisplay::releaseIdleProtocolBackend()
@@ -1845,6 +1893,9 @@ bool VividDisplay::bindVulkanBackend()
     m_vkPhysicalDevice = vkPhysicalDevice;
     m_vkDevice = vkDevice;
     m_vkQueue = vkQueue;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+    m_vkSceneGraphQueue = queue && *queue && queueFamily;
+#endif
     m_vkQueueFamilyIndex = vkQueueFamilyIndex;
     m_vkGetInstanceProcAddr =
         reinterpret_cast<ww_vk_get_instance_proc_addr_fn>(getInstanceProcAddr);
@@ -1873,6 +1924,7 @@ void VividDisplay::shutdownVulkanBackend()
     m_vkPhysicalDevice = VK_NULL_HANDLE;
     m_vkDevice = VK_NULL_HANDLE;
     m_vkQueue = VK_NULL_HANDLE;
+    m_vkSceneGraphQueue = false;
     m_vkQueueFamilyIndex = 0;
     m_vkGetInstanceProcAddr = nullptr;
 }
@@ -2050,7 +2102,7 @@ void VividDisplay::drainQueuedFrames()
 
 void VividDisplay::closeTransport(bool keepLastFrame)
 {
-    const bool hadPresentationState = !m_generations.isEmpty() || m_currentGeneration != 0;
+    const bool hadPresentationState = !m_generations.isEmpty() || m_hasPresentation;
     m_reconnectTimer.stop();
 
     delete m_readNotifier;
@@ -2077,17 +2129,11 @@ void VividDisplay::closeTransport(bool keepLastFrame)
     discardPendingFrame(QStringLiteral("transport-close"));
     retireAllGenerations(QStringLiteral("transport-close"));
 
-    if (!keepLastFrame) {
-        {
-            QMutexLocker lock(&m_pendingFrameMutex);
-            m_currentGeneration = 0;
-            m_currentBuffer = 0;
-        }
-        /* queueGenerationResources() already detached every GPU handle.  The
-         * remaining entries are presentation-only metadata and can be
-         * discarded without losing ownership of driver resources. */
-        m_generations.clear();
-    }
+    // A reconnect may join the same pool as a still-running clone. Waiting
+    // for a new frame before releasing this texture would block the shared
+    // timeline. A private shadow is independent of producer storage.
+    if (!keepLastFrame || m_sampled.texture)
+        m_hasPresentation = false;
 
     /* Ensure updatePaintNode gets a chance to drain an actual imported pool.
      * A failed pre-daemon connect has no render resources; dirtying the item in
@@ -2184,7 +2230,7 @@ void VividDisplay::sendHello()
 void VividDisplay::sendConsumerCaps()
 {
     const QJsonObject dmabufCaps = m_activeBackend == BackendVulkan
-        ? buildVulkanDmaBufCaps(&m_vkBackend)
+        ? buildVulkanDmaBufCaps(&m_vkBackend, m_vkSceneGraphQueue)
         : buildEglDmaBufCaps(qtWindowEglDisplay(window()));
     qCInfo(lcWallpaperKde,
            "sending consumer caps backend=%s probe=%s render-node=%s fourccs=%lld modifiers=%lld implicit-linear=%lld relay-modes=%lld memory-hints=%lld",
@@ -2231,9 +2277,9 @@ void VividDisplay::sendBindFailed(const Generation& generation,
                    });
 }
 
-void VividDisplay::queueShadowCopyFailure(quint64 generation, const QString& message)
+void VividDisplay::queuePresentationFailure(quint64 generation, const QString& message)
 {
-    // Both copy paths run on the scene graph thread, but sending BIND_FAILED
+    // Presentation runs on the scene graph thread, but sending BIND_FAILED
     // can enable the socket's write notifier or tear down the connection.
     // Resolve the pool on the GUI thread and discard stale reports if the
     // connection closed or the producer already unbound this generation.
@@ -2243,7 +2289,7 @@ void VividDisplay::queueShadowCopyFailure(quint64 generation, const QString& mes
             if (!connection)
                 return;
             Generation* failed = findGeneration(generation);
-            if (!failed || failed->retired)
+            if (!failed)
                 return;
             sendBindFailed(*failed, 2, message);
             retireGeneration(generation);
@@ -2544,13 +2590,11 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
         return;
     }
 
-    if (generation.presentationPath != QStringLiteral("shadow-copy")) {
+    generation.direct = generation.presentationPath == QLatin1String(Proto::VIVID_DISPLAY_PRESENTATION_DIRECT);
+    if (!generation.direct &&
+        generation.presentationPath != QLatin1String(Proto::VIVID_DISPLAY_PRESENTATION_SHADOW)) {
         const QString message =
-            QStringLiteral("KDE consumer supports only shadow-copy presentation; "
-                           "producer selected '%1'")
-                .arg(generation.presentationPath.isEmpty()
-                         ? QStringLiteral("(missing)")
-                         : generation.presentationPath);
+            QStringLiteral("Unknown DMA-BUF presentation path '%1'").arg(generation.presentationPath);
         closeRecvStateFds(state);
         setLastError(message);
         sendBindFailed(generation, 1, message);
@@ -2558,10 +2602,8 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
     }
 
     const bool reusedGenerationId = findGeneration(generation.id) != nullptr;
-    /* Waywallen treats a new BIND as the lifetime boundary for the previous
-     * pool.  Do the same here: detach every older pool for this output before
-     * importing the replacement, instead of waiting for a later UNBIND that
-     * may be delayed or lost during rapid video-to-video reconfiguration. */
+    // Detach older pools immediately. A later UNBIND can be delayed across
+    // rapid wallpaper switches, and the current node owns its own display state.
     retireGenerationsForOutput(generation.outputId, QStringLiteral("bind-replaced"));
 
     generation.buffers.reserve(buffers.size());
@@ -2625,17 +2667,13 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
         return;
     }
 
-    /*
-     * waywallen completes Vulkan DMA-BUF import while handling BIND_BUFFERS.
-     * Keep the same invariant here: once SET_CONFIG / FRAME_READY are
-     * dispatched on later event-loop iterations, the pool is already
-     * GPU-ready and the render thread only has to consume the pending frame
-     * and run the shadow copy. Acquire semaphores live in the blitter's ring,
-     * one per in-flight copy, so no per-slot semaphore is created here.
-     * Vulkan object creation/import does not require a current Qt render
-     * context; it uses the VkDevice captured from the initialized scene graph.
-    */
+    // Both release transports can carry the last draw's completion fence.
+    // A single-slot producer would have no free slot for the replacement.
+    generation.direct &= generation.buffers.size() > 1;
     if (m_activeBackend == BackendVulkan) {
+        generation.direct &= m_vkSceneGraphQueue &&
+            vkFormatForFourcc(generation.fourcc) == VK_FORMAT_R8G8B8A8_UNORM &&
+            (m_vkBackend.vkGetSemaphoreFdKHR || m_vkBackend.vkGetFenceFdKHR);
         bool imported = m_vkBackendReady;
         for (Buffer& buffer : generation.buffers) {
             if (!imported || !ensureVulkanBufferImported(generation, buffer)) {
@@ -2662,7 +2700,7 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
          * not require a current GL context, so import the complete pool while
          * handling BIND_BUFFERS on the display I/O thread and close every
          * protocol plane fd immediately.  The Qt render thread later creates
-         * only the GL texture siblings and performs the shadow copy.
+         * the GL texture siblings and chooses direct sampling or a blit.
          */
         if (!importEglPool(generation)) {
             const QString message = m_lastError.isEmpty()
@@ -2713,17 +2751,20 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
                           : generation.consumerRenderNode),
            generation.consumerDrmRenderMajor,
            generation.consumerDrmRenderMinor,
-               reusedGenerationId ? "true" : "false");
+           reusedGenerationId ? "true" : "false");
 }
 
 void VividDisplay::handleSetConfig(const QJsonObject& object)
 {
     const quint32 outputId = jsonUInt32(object.value(Proto::SET_CONFIG::outputId), m_outputId);
 
-    // Inactive configuration follows pool retirement and has no live generation
-    // to configure. UNBIND already owns resource retirement and stream shutdown.
-    if (!object.value(Proto::SET_CONFIG::active).toBool(true))
+    // An inactive output will have no replacement to displace its texture.
+    if (!object.value(Proto::SET_CONFIG::active).toBool(true)) {
+        m_hasPresentation = false;
+        discardPendingFrame(QStringLiteral("output-inactive"));
+        update();
         return;
+    }
 
     const quint64 generationId = jsonUInt64(object.value(Proto::SET_CONFIG::generation));
     Generation* generationState = generationId != 0
@@ -2801,8 +2842,8 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
         if (pending.drmFd < 0 && !m_generations.isEmpty())
             pending.drmFd = m_generations.constLast().drmFd;
     }
-    if ((m_outputId && frame.outputId != m_outputId) || !pool || pool->retired ||
-        pool->resourcesQueued || !pool->hasConfig || !findBuffer(pool, frame.bufferIndex)) {
+    if ((m_outputId && frame.outputId != m_outputId) || !pool ||
+        !pool->hasConfig || !findBuffer(pool, frame.bufferIndex)) {
         pending.skip(QStringLiteral("inactive-frame"));
         return;
     }
@@ -2973,7 +3014,7 @@ VividDisplay::Generation* VividDisplay::latestPendingConfigGeneration(quint32 ou
 {
     for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
         Generation& generation = m_generations[i];
-        if (generation.retired || generation.hasConfig)
+        if (generation.hasConfig)
             continue;
         if (outputId != 0 && generation.outputId != outputId)
             continue;
@@ -2986,8 +3027,6 @@ VividDisplay::Generation* VividDisplay::latestLiveGeneration(quint32 outputId)
 {
     for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
         Generation& generation = m_generations[i];
-        if (generation.retired)
-            continue;
         if (outputId != 0 && generation.outputId != outputId)
             continue;
         return &generation;
@@ -3008,58 +3047,46 @@ VividDisplay::Buffer* VividDisplay::findBuffer(Generation* generation, quint32 i
 
 void VividDisplay::retireGeneration(quint64 generation)
 {
-    for (Generation& item : m_generations) {
-        if (item.id == generation)
-            queueGenerationResources(item, QStringLiteral("generation-retired"));
+    for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
+        if (m_generations.at(i).id == generation)
+            queueGenerationResources(m_generations.takeAt(i), QStringLiteral("generation-retired"));
     }
 }
 
 void VividDisplay::retireGenerationsForOutput(quint32 outputId, const QString& reason)
 {
-    for (Generation& generation : m_generations) {
-        if (outputId == 0 || generation.outputId == outputId)
-            queueGenerationResources(generation, reason);
+    for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
+        if (outputId == 0 || m_generations.at(i).outputId == outputId)
+            queueGenerationResources(m_generations.takeAt(i), reason);
     }
 }
 
 void VividDisplay::retireAllGenerations(const QString& reason)
 {
-    for (Generation& generation : m_generations)
-        queueGenerationResources(generation, reason);
+    retireGenerationsForOutput(0, reason);
 }
 
-void VividDisplay::queueGenerationResources(Generation& generation, const QString& reason)
+void VividDisplay::queueGenerationResources(Generation generation, const QString& reason)
 {
-    if (generation.resourcesQueued)
-        return;
-
-    closeGenerationFds(generation);
-
-    Generation pending;
-    pending.id = generation.id;
-    pending.outputId = generation.outputId;
-    pending.retired = true;
-    pending.resourcesQueued = true;
-    pending.buffers = std::move(generation.buffers);
-    pending.eglDisplay = std::exchange(generation.eglDisplay, EGL_NO_DISPLAY);
-    pending.externalBlitter = std::move(generation.externalBlitter);
-
-    generation.retired = true;
-    generation.resourcesQueued = true;
-
+    // Only live pools accept FRAME_READY. Move the entire retired pool to
+    // the render thread after discarding its pending acquire. Keep any DRM
+    // file alongside the textures so the last draw can still release them.
+    const auto id = generation.id;
+    const auto output = generation.outputId;
+    discardPendingFrame(reason, id);
     qsizetype pendingCount = 0;
     quint64 queuedCount = 0;
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
-        m_pendingGenerations.push_back(std::move(pending));
+        m_pendingGenerations.push_back(std::move(generation));
         pendingCount = m_pendingGenerations.size();
         queuedCount = ++m_pendingPoolsQueued;
     }
 
     qCInfo(lcWallpaperKde,
            "queued generation GPU resources generation=%llu output=%u reason=%s pending=%lld queued-total=%llu",
-           static_cast<unsigned long long>(generation.id),
-           generation.outputId,
+           static_cast<unsigned long long>(id),
+           output,
            qPrintable(reason),
            static_cast<long long>(pendingCount),
            static_cast<unsigned long long>(queuedCount));
@@ -3112,6 +3139,12 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
         ? QOpenGLContext::currentContext()->extraFunctions()
         : nullptr;
     const auto destroyImage = resolveEglProc<EglDestroyImageKhr>("eglDestroyImageKHR");
+
+    // The scene graph has stopped borrowing these wrappers. Drop its image
+    // views before the underlying native handles and their storage.
+    for (Buffer& buffer : generation.buffers)
+        delete std::exchange(buffer.texture, nullptr);
+    closeFd(generation.drmFd);
 
     int eglImages = 0;
     int eglImageFailures = 0;
@@ -3187,9 +3220,17 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
 
 void VividDisplay::drainPendingGenerationResources()
 {
+    // A reconnected producer can reuse the same generation number, and
+    // sync_file pools have no DRM file. The borrowed wrapper itself is the
+    // stable identity for the pool that the scene graph still needs.
+    const auto displayed = [this](const Generation& pool) {
+        return m_sampled.texture && std::any_of(pool.buffers.cbegin(), pool.buffers.cend(),
+            [this](const Buffer& buffer) { return buffer.texture == m_sampled.texture; });
+    };
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
-        if (m_pendingGenerations.isEmpty())
+        if (m_pendingGenerations.isEmpty() ||
+            (m_pendingGenerations.size() == 1 && displayed(m_pendingGenerations.constFirst())))
             return;
     }
 
@@ -3210,6 +3251,14 @@ void VividDisplay::drainPendingGenerationResources()
         if (m_pendingGenerations.isEmpty())
             return;
         pending.swap(m_pendingGenerations);
+        if (m_sampled.texture) {
+            for (qsizetype i = 0; i < pending.size(); ++i) {
+                if (displayed(pending.at(i))) {
+                    m_pendingGenerations.push_back(pending.takeAt(i));
+                    break;
+                }
+            }
+        }
     }
 
     bool needsGlContext = false;
@@ -3290,8 +3339,6 @@ void VividDisplay::destroyEglShadowResources()
     m_eglShadowWidth = 0;
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
-    m_eglShadowGeneration = 0;
-    m_eglShadowSequence = 0;
 }
 
 std::unique_ptr<VividDisplay::FinalGpuCleanup> VividDisplay::takeFinalGpuCleanup()
@@ -3302,6 +3349,7 @@ std::unique_ptr<VividDisplay::FinalGpuCleanup> VividDisplay::takeFinalGpuCleanup
         return {};
 
     auto cleanup = std::make_unique<FinalGpuCleanup>();
+    cleanup->sampled = std::exchange(m_sampled, {});
     cleanup->generations.swap(m_pendingGenerations);
     cleanup->vkBackend = std::exchange(m_vkBackend, {});
     cleanup->vkBackendReady = std::exchange(m_vkBackendReady, false);
@@ -3313,12 +3361,11 @@ std::unique_ptr<VividDisplay::FinalGpuCleanup> VividDisplay::takeFinalGpuCleanup
     m_eglShadowWidth = 0;
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
-    m_eglShadowGeneration = 0;
-    m_eglShadowSequence = 0;
     m_vkInstance = VK_NULL_HANDLE;
     m_vkPhysicalDevice = VK_NULL_HANDLE;
     m_vkDevice = VK_NULL_HANDLE;
     m_vkQueue = VK_NULL_HANDLE;
+    m_vkSceneGraphQueue = false;
     m_vkQueueFamilyIndex = 0;
     m_vkGetInstanceProcAddr = nullptr;
     return cleanup;
@@ -3347,6 +3394,8 @@ void VividDisplay::FinalGpuCleanup::run()
                    "final Vivid GPU cleanup has Vulkan imports but no live backend");
         return;
     }
+
+    sampled.release(&vkBlitter);
 
     /* The blitter may still own an armed fence referencing an imported pool.
      * Shut it down first so its wait completes before those VkImages are
@@ -3440,47 +3489,6 @@ bool VividDisplay::ensureEglShadowResources(int width, int height)
     m_eglShadowWidth = width;
     m_eglShadowHeight = height;
     m_eglShadowHasContent = false;
-    m_eglShadowGeneration = 0;
-    m_eglShadowSequence = 0;
-    return true;
-}
-
-void VividDisplay::destroyRetiredResources()
-{
-    drainPendingGenerationResources();
-
-    int removed = 0;
-    for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
-        /* The current retired entry is presentation-only metadata for the
-         * persistent shadow texture.  Keep it until a replacement frame
-         * becomes current; its GPU handles have already moved to the pending
-         * queue and are not retained here. */
-        if (!m_generations[i].retired || isCurrentGenerationIndex(i))
-            continue;
-        m_generations.removeAt(i);
-        removed++;
-    }
-    if (removed) {
-        qCInfo(lcWallpaperKde,
-               "retired generation sweep removed=%d remaining=%lld live=%s current=%llu",
-               removed,
-               static_cast<long long>(m_generations.size()),
-               latestLiveGeneration(m_outputId) ? "true" : "false",
-               static_cast<unsigned long long>(m_currentGeneration));
-    }
-}
-
-bool VividDisplay::isCurrentGenerationIndex(qsizetype index) const
-{
-    if (index < 0 || index >= m_generations.size())
-        return false;
-    if (m_generations[index].id != m_currentGeneration)
-        return false;
-
-    for (qsizetype i = m_generations.size() - 1; i > index; --i) {
-        if (m_generations[i].id == m_currentGeneration)
-            return false;
-    }
     return true;
 }
 
@@ -3495,13 +3503,10 @@ bool VividDisplay::importEglPool(Generation& generation)
 
     // The pool belongs to one EGLDisplay. Keep its capabilities with the
     // images so a replacement pool can use a different display or driver.
-    const char* extensions = eglQueryString(generation.eglDisplay, EGL_EXTENSIONS);
-    const EglSyncApi& api = eglSyncApi();
-    const bool nativeFence = api.createSync && api.destroySync &&
-        extensionListHasToken(extensions, "EGL_ANDROID_native_fence_sync");
-    generation.eglFenceImport = nativeFence && api.waitSync &&
-        extensionListHasToken(extensions, "EGL_KHR_wait_sync");
-    generation.eglFenceExport = nativeFence && api.dupNativeFenceFd;
+    const auto sync = eglFrameSync(generation.eglDisplay);
+    generation.eglFenceImport = sync.gpuAcquire;
+    generation.eglFenceExport = sync.exportFence;
+    generation.direct &= sync.exportFence;
     qCInfo(lcWallpaperKde, "EGL acquire=%s release=%s",
            generation.eglFenceImport ? "gpu" : "poll",
            generation.eglFenceExport ? "sync_file" : "glFinish");
@@ -3509,7 +3514,8 @@ bool VividDisplay::importEglPool(Generation& generation)
     const bool includeModifier = generation.modifier != DrmFormatModInvalid &&
         generation.modifier != DrmFormatModLinear;
     if (includeModifier &&
-        !extensionListHasToken(extensions, "EGL_EXT_image_dma_buf_import_modifiers")) {
+        !extensionListHasToken(eglQueryString(generation.eglDisplay, EGL_EXTENSIONS),
+                               "EGL_EXT_image_dma_buf_import_modifiers")) {
         setLastError(QStringLiteral(
                          "modifier=0x%1 requires EGL_EXT_image_dma_buf_import_modifiers")
                          .arg(static_cast<qulonglong>(generation.modifier), 16, 16, QLatin1Char('0')));
@@ -3649,7 +3655,14 @@ bool VividDisplay::ensureVulkanBufferImported(Generation& generation, Buffer& bu
         import.offsets[i] = plane.offset;
     }
 
-    const int rc = ww_vk_import_dmabuf(&m_vkBackend, &import, &buffer.vkImage);
+    import.sampled = generation.direct;
+    int rc = ww_vk_import_dmabuf(&m_vkBackend, &import, &buffer.vkImage);
+    if (rc != 0 && generation.direct) {
+        qCWarning(lcWallpaperKde, "sampled Vulkan import failed rc=%d, using transfer for this pool", rc);
+        generation.direct = false;
+        import.sampled = false;
+        rc = ww_vk_import_dmabuf(&m_vkBackend, &import, &buffer.vkImage);
+    }
     if (rc != 0) {
         setLastError(QStringLiteral("Vulkan DMA-BUF import failed generation=%1 buffer=%2 fourcc=0x%3 modifier=0x%4 planes=%5 rc=%6")
                          .arg(generation.id)
@@ -3762,78 +3775,168 @@ bool VividDisplay::blitEglShadow(Generation& generation, Buffer& buffer)
     return true;
 }
 
-void VividDisplay::renderThreadBlitEgl()
+void VividDisplay::PendingFrame::finishEgl(EGLDisplay display, bool exportFence)
 {
-    PendingFrame pending;
-    {
-        QMutexLocker lock(&m_pendingFrameMutex);
-        if (m_activeBackend != BackendEgl || !m_pendingFrame.valid || m_acquireNotifier)
-            return;
-        pending = std::exchange(m_pendingFrame, {});
-    }
-
-    Generation* generation = findGeneration(pending.frame.generation);
-    Buffer* buffer = findBuffer(generation, pending.frame.bufferIndex);
-    if (!generation || !buffer || generation->retired ||
-        generation->resourcesQueued ||
-        generation->presentationPath != QStringLiteral("shadow-copy")) {
-        pending.skip(QStringLiteral("egl-generation-released"));
-        return;
-    }
-
-    if (m_eglShadowHasContent &&
-        m_eglShadowGeneration == pending.frame.generation &&
-        m_eglShadowSequence == pending.frame.sequence) {
-        pending.skip(QStringLiteral("duplicate-frame"));
-        return;
-    }
-
-    if (pending.acquireSyncFd >= 0 &&
-        !enqueueEglAcquireWait(generation->eglDisplay,
-                               pending.acquireSyncFd,
-                               pending.frame)) {
-        pending.skip(QStringLiteral("egl-acquire-wait-failed"));
-        return;
-    }
-    closeFd(pending.acquireSyncFd);
-
-    if (!ensureGenerationEglTextures(*generation) ||
-        !blitEglShadow(*generation, *buffer)) {
-        pending.skip(QStringLiteral("egl-shadow-copy-failed"));
-        queueShadowCopyFailure(generation->id, m_lastError.isEmpty()
-            ? QStringLiteral("EGL DMA-BUF texture import or shadow-copy failed")
-            : m_lastError);
-        return;
-    }
-
-    m_eglShadowGeneration = pending.frame.generation;
-    m_eglShadowSequence = pending.frame.sequence;
-    {
-        QMutexLocker lock(&m_pendingFrameMutex);
-        m_currentGeneration = pending.frame.generation;
-        m_currentBuffer = pending.frame.bufferIndex;
-    }
-
-    // The render thread now owns both descriptors. Superseding a queued
-    // frame can no longer signal the token of an in-flight blit. When the
-    // driver cannot export a fence, the next frame is not evidence that
-    // this copy completed: finish the GL commands before replying.
-    int drawFenceFd = generation->eglFenceExport
-        ? exportEglDrawFence(generation->eglDisplay, pending.frame)
-        : -1;
-    const bool attached = drawFenceFd >= 0 &&
-        finishRelease(pending.drmFd, pending.releaseTokenFd, drawFenceFd, pending.frame);
-    closeFd(drawFenceFd);
+    // In the shadow path this fence follows the blit. For a native texture
+    // it follows every draw Qt submitted before replacing the node's image.
+    int fence = exportFence ? exportEglDrawFence(display, frame) : -1;
+    const bool attached = fence >= 0 && finishRelease(drmFd, releaseTokenFd, fence, frame);
+    closeFd(fence);
     if (!attached) {
         QOpenGLContext::currentContext()->functions()->glFinish();
-        finishRelease(pending.drmFd, pending.releaseTokenFd, -1, pending.frame);
+        finishRelease(drmFd, releaseTokenFd, -1, frame);
     }
-    closeFd(pending.releaseTokenFd);
+    closeFd(releaseTokenFd);
+    valid = false;
+}
+
+void VividDisplay::SampledFrame::release(ww_vk_blitter_t* blitter)
+{
+    if (!texture)
+        return;
+
+    if (image == VK_NULL_HANDLE) {
+        pending.finishEgl(display, true);
+    } else {
+        // The last displayed image has no incoming replacement when switching
+        // to a shadow or shutting down. Only this terminal case can require
+        // waiting for space in the bounded queue.
+        VulkanReleaseSignalContext context { pending.drmFd, pending.frame };
+        const auto relinquish = [&] {
+            return ww_vk_blitter_switch_sample(blitter, image, VK_NULL_HANDLE, -1,
+                                                 &pending.releaseTokenFd, finishVulkanBlitRelease,
+                                                 &context);
+        };
+        int rc = relinquish();
+        if (rc == WW_VK_BLIT_DROPPED && ww_vk_blitter_drain(blitter, 100000000) == 0)
+            rc = relinquish();
+        if (rc != WW_VK_BLIT_SUBMITTED) {
+            // Never grant reuse without a FOREIGN ownership release. Drain
+            // outstanding draws before locally destroying this abandoned pool.
+            qCWarning(lcWallpaperKde, "could not return Vulkan texture ownership rc=%d", rc);
+            closeFd(pending.releaseTokenFd);
+            if (blitter->backend.vkDeviceWaitIdle)
+                blitter->backend.vkDeviceWaitIdle(blitter->backend.device);
+        }
+    }
+    *this = {};
+}
+
+bool VividDisplay::presentSampledFrame(Generation& generation, Buffer& buffer,
+                                       PendingFrame& pending)
+{
+    const bool vulkan = m_activeBackend == BackendVulkan;
+    // Keep one native Qt wrapper (and one Vulkan image view) per ring slot.
+    // Every subsequent display of that slot reuses it, including after a
+    // size change on the item itself. External-only GL textures need a blit.
+    if (!buffer.texture && !generation.externalBlitter) {
+        const QSize size(generation.width, generation.height);
+        buffer.texture = vulkan
+            ? QNativeInterface::QSGVulkanTexture::fromNative(
+                  buffer.vkImage.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  window(), size, QQuickWindow::TextureHasAlphaChannel)
+            : QNativeInterface::QSGOpenGLTexture::fromNative(
+                  buffer.glTexture, window(), size, QQuickWindow::TextureHasAlphaChannel);
+    }
+    if (!buffer.texture) {
+        generation.direct = false;
+        qCWarning(lcWallpaperKde, "native texture unavailable, using a shadow for this pool");
+        return false;
+    }
+
+    if (vulkan) {
+        VulkanReleaseSignalContext context { m_sampled.pending.drmFd, m_sampled.pending.frame };
+        const int rc = ww_vk_blitter_switch_sample(
+            &m_vkBlitter, m_sampled.image, buffer.vkImage.image,
+            std::exchange(pending.acquireSyncFd, -1), &m_sampled.pending.releaseTokenFd,
+            finishVulkanBlitRelease, &context);
+        if (rc != WW_VK_BLIT_SUBMITTED) {
+            // No switch was submitted. Keep the previous node and return only
+            // the unreferenced incoming slot, including on ring exhaustion.
+            pending.skip(QStringLiteral("vulkan-switch-skipped"));
+            if (rc < 0)
+                queuePresentationFailure(generation.id,
+                    QStringLiteral("Vulkan texture switch failed rc=%1").arg(rc));
+            return false;
+        }
+    } else {
+        m_sampled.release(&m_vkBlitter);
+    }
+    m_sampled = { std::exchange(pending, {}), buffer.texture, generation.eglDisplay,
+                  buffer.vkImage.image };
+    return true;
+}
+
+bool VividDisplay::presentPendingFrame(Generation& generation, Buffer& buffer, PendingFrame& pending)
+{
+    const bool vulkan = m_activeBackend == BackendVulkan;
+    if (vulkan) {
+        if (!ensureVulkanBlitter()) {
+            pending.skip(QStringLiteral("blitter-init-failed"));
+            queuePresentationFailure(generation.id, m_lastError);
+            return false;
+        }
+    } else {
+        if (pending.acquireSyncFd >= 0 &&
+            !enqueueEglAcquireWait(generation.eglDisplay, pending.acquireSyncFd, pending.frame)) {
+            pending.skip(QStringLiteral("egl-acquire-wait-failed"));
+            return false;
+        }
+        closeFd(pending.acquireSyncFd);
+        if (!ensureGenerationEglTextures(generation)) {
+            pending.skip(QStringLiteral("egl-import-failed"));
+            queuePresentationFailure(generation.id, m_lastError);
+            return false;
+        }
+    }
+
+    if (generation.direct) {
+        const bool presented = presentSampledFrame(generation, buffer, pending);
+        if (generation.direct)
+            return presented;
+    }
+
+    if (vulkan) {
+        if (!ensureVulkanShadowCopy(generation, buffer, pending)) {
+            queuePresentationFailure(generation.id, m_lastError);
+            return false;
+        }
+        if (!pending.valid)
+            return false;
+    } else {
+        if (!blitEglShadow(generation, buffer)) {
+            pending.skip(QStringLiteral("egl-shadow-copy-failed"));
+            queuePresentationFailure(generation.id, m_lastError);
+            return false;
+        }
+        pending.finishEgl(generation.eglDisplay, generation.eglFenceExport);
+    }
+    m_sampled.release(&m_vkBlitter);
+    return true;
 }
 
 VkFormat VividDisplay::vkFormatForFourcc(quint32 fourcc) const
 {
     return ww_fourcc_to_vk_format(fourcc);
+}
+
+bool VividDisplay::ensureVulkanBlitter()
+{
+    if (!m_vkBlitterReady) {
+        const int rc = ww_vk_blitter_init(&m_vkBlitter,
+                                          m_vkInstance,
+                                          m_vkPhysicalDevice,
+                                          m_vkDevice,
+                                          m_vkQueueFamilyIndex,
+                                          m_vkQueue,
+                                          m_vkGetInstanceProcAddr);
+        if (rc != 0) {
+            setLastError(QStringLiteral("ww_vk_blitter_init failed rc=%1").arg(rc));
+            return false;
+        }
+        m_vkBlitterReady = true;
+    }
+    return true;
 }
 
 bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
@@ -3857,22 +3960,6 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
         pending.skip(QStringLiteral("imported-frame-missing"));
         return false;
     }
-    if (!m_vkBlitterReady) {
-        const int rc = ww_vk_blitter_init(&m_vkBlitter,
-                                          m_vkInstance,
-                                          m_vkPhysicalDevice,
-                                          m_vkDevice,
-                                          m_vkQueueFamilyIndex,
-                                          m_vkQueue,
-                                          m_vkGetInstanceProcAddr);
-        if (rc != 0) {
-            setLastError(QStringLiteral("ww_vk_blitter_init failed rc=%1").arg(rc));
-            pending.skip(QStringLiteral("blitter-init-failed"));
-            return false;
-        }
-        m_vkBlitterReady = true;
-    }
-
     const VkFormat format = vkFormatForFourcc(generation.fourcc);
     if (format == VK_FORMAT_UNDEFINED) {
         setLastError(QStringLiteral("unsupported Vulkan fourcc=0x%1")
@@ -3923,131 +4010,59 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
                          .arg(blitRc));
         return false;
     }
-    /* WW_VK_BLIT_DROPPED keeps the previous frame in the shadow; the texture
-     * node stays valid, so the frame is treated as presented. */
+    pending.valid = blitRc == WW_VK_BLIT_SUBMITTED;
     return true;
 }
 
 QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
 {
-    /* Pool replacement is protocol-thread work; actual GPU destruction is
-     * deliberately drained here, with Qt's render context current. */
-    destroyRetiredResources();
-
-    quint64 currentGeneration = 0;
-    quint32 currentBuffer = 0;
-    PendingFrame pendingVulkanFrame;
+    // Qt blocks the GUI thread during synchronization. Take only a ready
+    // frame, leaving any acquire notifier in charge of its own descriptors.
+    // In particular, an unrelated redraw must not release a sampled image.
+    PendingFrame pending;
     {
         QMutexLocker lock(&m_pendingFrameMutex);
-        // A GUI-side acquire notifier still owns the wait until it fires.
-        // EGL consumes its frame in beforeSynchronizing with a current context.
-        if (m_activeBackend == BackendVulkan && !m_acquireNotifier)
-            pendingVulkanFrame = std::exchange(m_pendingFrame, {});
-        if (pendingVulkanFrame.valid) {
-            m_currentGeneration = pendingVulkanFrame.frame.generation;
-            m_currentBuffer = pendingVulkanFrame.frame.bufferIndex;
-        }
-        currentGeneration = m_currentGeneration;
-        currentBuffer = m_currentBuffer;
+        if (!m_acquireNotifier)
+            pending = std::exchange(m_pendingFrame, {});
     }
+    QQuickWindow* quickWindow = window();
+    const bool useVulkan = m_activeBackend == BackendVulkan;
     if (m_vkBlitterReady)
         ww_vk_blitter_tick_pending_destroys(&m_vkBlitter);
 
-    Generation* generation = findGeneration(currentGeneration);
-    Buffer* buffer = findBuffer(generation, currentBuffer);
-    const bool generationResourcesReleased = generation && generation->resourcesQueued;
-    const bool shadowHasContent =
-        (m_activeBackend == BackendEgl && m_eglShadowTexture != 0 && m_eglShadowHasContent)
-#ifdef WW_HAVE_VULKAN
-        || (m_activeBackend == BackendVulkan && m_vkBlitterReady &&
-            ww_vk_blitter_shadow(&m_vkBlitter) != VK_NULL_HANDLE &&
-            ww_vk_blitter_shadow_has_content(&m_vkBlitter))
-#endif
-        ;
-    /* A pending Vulkan frame that cannot be copied hands its source slot back
-     * to the producer immediately; nothing on the GPU ever referenced it. */
-    if (!generation || (!buffer && !generationResourcesReleased)) {
-        pendingVulkanFrame.skip(QStringLiteral("pending-generation-missing"));
-        delete oldNode;
-        return nullptr;
-    }
-
-    const bool useVulkan = m_activeBackend == BackendVulkan;
-    QQuickWindow* quickWindow = window();
-    if (!quickWindow) {
-        delete oldNode;
-        if (useVulkan)
-            pendingVulkanFrame.skip(QStringLiteral("window-missing"));
-        return nullptr;
-    }
-
-    if (generationResourcesReleased) {
-        /* The old imported pool has already been detached and queued.  The
-         * persistent shadow is the only presentation resource left, so keep
-         * the last frame visible until the replacement generation blits. */
-        if (useVulkan)
-            pendingVulkanFrame.skip(QStringLiteral("pending-generation-released"));
-        if (!shadowHasContent) {
-            delete oldNode;
-            return nullptr;
-        }
-    } else if (useVulkan) {
-        const VkFormat nextFormat = vkFormatForFourcc(generation->fourcc);
-        /*
-         * Qt owns the QSGVulkanTexture wrapper and its VkImageView. When the
-         * shadow image size/format changes, drop the node before asking the
-         * blitter to replace the shadow so Qt can release the old view through
-         * its normal scene-graph lifetime path.
-         */
-        if (oldNode && m_vkBlitterReady &&
-            (m_vkBlitter.shadow_image == VK_NULL_HANDLE ||
-             m_vkBlitter.shadow_w != static_cast<uint32_t>(generation->width) ||
-             m_vkBlitter.shadow_h != static_cast<uint32_t>(generation->height) ||
-             m_vkBlitter.shadow_fmt != nextFormat)) {
-            delete oldNode;
-            oldNode = nullptr;
-        }
-        // SET_CONFIG may dirty the item before FRAME_READY. Decide whether
-        // to reuse the shadow before attempting a copy. A failed copy can
-        // skip the frame and clear valid while returning its release token.
-        if (!pendingVulkanFrame.valid) {
-            if (!shadowHasContent) {
+    if (pending.valid) {
+        Generation* pool = findGeneration(pending.frame.generation);
+        Buffer* buffer = findBuffer(pool, pending.frame.bufferIndex);
+        if (!quickWindow || !pool || !buffer) {
+            pending.skip(QStringLiteral("pending-generation-missing"));
+        } else {
+            // Release the Qt image view before replacing a resized shadow.
+            if (oldNode && useVulkan && !m_sampled.texture && m_vkBlitterReady &&
+                (m_vkBlitter.shadow_w != static_cast<uint32_t>(pool->width) ||
+                 m_vkBlitter.shadow_h != static_cast<uint32_t>(pool->height) ||
+                 m_vkBlitter.shadow_fmt != vkFormatForFourcc(pool->fourcc))) {
                 delete oldNode;
-                return nullptr;
+                oldNode = nullptr;
             }
-        } else if (!ensureVulkanShadowCopy(*generation, *buffer, pendingVulkanFrame) ||
-                   !ww_vk_blitter_shadow_has_content(&m_vkBlitter)) {
-            queueShadowCopyFailure(generation->id, m_lastError.isEmpty()
-                ? QStringLiteral("Vulkan DMA-BUF import or shadow-copy failed")
-                : m_lastError);
-            {
-                QMutexLocker lock(&m_pendingFrameMutex);
-                m_currentGeneration = 0;
-                m_currentBuffer = 0;
-            }
-            delete oldNode;
-            return nullptr;
-        }
-    } else {
-        // beforeSynchronizing has already copied any pending EGL frame.
-        if (m_eglShadowTexture == 0 || !m_eglShadowHasContent) {
-            delete oldNode;
-            return nullptr;
+            if (presentPendingFrame(*pool, *buffer, pending))
+                m_hasPresentation = true;
         }
     }
 
-    const int presentationWidth =
-#ifdef WW_HAVE_VULKAN
-        useVulkan ? static_cast<int>(m_vkBlitter.shadow_w) : m_eglShadowWidth;
-#else
-        m_eglShadowWidth;
-#endif
-    const int presentationHeight =
-#ifdef WW_HAVE_VULKAN
-        useVulkan ? static_cast<int>(m_vkBlitter.shadow_h) : m_eglShadowHeight;
-#else
-        m_eglShadowHeight;
-#endif
+    const bool hasShadow = useVulkan
+        ? m_vkBlitterReady && ww_vk_blitter_shadow_has_content(&m_vkBlitter)
+        : m_eglShadowTexture && m_eglShadowHasContent;
+    if (!quickWindow || !m_hasPresentation || (!m_sampled.texture && !hasShadow)) {
+        delete oldNode;
+        m_sampled.release(&m_vkBlitter);
+        drainPendingGenerationResources();
+        return nullptr;
+    }
+    const QSize size = m_sampled.texture ? m_sampled.texture->textureSize()
+        : useVulkan ? QSize(m_vkBlitter.shadow_w, m_vkBlitter.shadow_h)
+                    : QSize(m_eglShadowWidth, m_eglShadowHeight);
+    const int presentationWidth = size.width();
+    const int presentationHeight = size.height();
 
     QSGTransformNode* transformNode = nullptr;
     QSGSimpleTextureNode* textureNode = nullptr;
@@ -4059,17 +4074,18 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode = new QSGTransformNode();
         textureNode = new QSGSimpleTextureNode();
         textureNode->setFiltering(QSGTexture::Linear);
-        textureNode->setOwnsTexture(true);
         transformNode->appendChildNode(textureNode);
     }
 
-    // A new frame changes the pixels in the persistent shadow. Qt can keep
-    // its texture wrapper (and Vulkan image view) until that storage changes.
-    const QSize size(presentationWidth, presentationHeight);
+    // The node owns only shadow wrappers. Direct wrappers stay with their
+    // pool, so the scene graph can alternate slots without allocating.
     QSGTexture* texture = textureNode->texture();
-    if (texture && texture->textureSize() != size)
+    const bool sizeChanged = !texture || texture->textureSize() != size;
+    if (sizeChanged)
         texture = nullptr;
-    if (useVulkan) {
+    if (m_sampled.texture) {
+        texture = m_sampled.texture;
+    } else if (useVulkan) {
         using Texture = QNativeInterface::QSGVulkanTexture;
         const auto image = ww_vk_blitter_shadow(&m_vkBlitter);
         const auto layout = ww_vk_blitter_shadow_layout(&m_vkBlitter);
@@ -4088,18 +4104,17 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
     }
     if (!texture) {
         delete transformNode;
-        if (useVulkan)
-            pendingVulkanFrame.skip(QStringLiteral("texture-node-failed"));
+        drainPendingGenerationResources();
         return nullptr;
     }
     if (texture != textureNode->texture()) {
         textureNode->setTexture(texture);
-        // The same source rect covers different normalized coordinates after
-        // a resize, even when OpenGL reuses the original texture name.
-        textureNode->markDirty(QSGNode::DirtyGeometry);
-    } else {
-        textureNode->markDirty(QSGNode::DirtyMaterial);
+        textureNode->setOwnsTexture(!m_sampled.texture);
     }
+    // All slots in a pool use identical normalized coordinates. Rotating
+    // among them only changes the material. A resize can change those
+    // coordinates even when OpenGL reuses the original texture name.
+    textureNode->markDirty(sizeChanged ? QSGNode::DirtyGeometry : QSGNode::DirtyMaterial);
 
     const QRectF bounds = boundingRect();
     const QRectF source = m_sourceRect.width() > 0 && m_sourceRect.height() > 0
@@ -4142,6 +4157,8 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode->markDirty(QSGNode::DirtyMatrix);
     }
 
+    // Only now has the node stopped borrowing the outgoing pool's wrapper.
+    drainPendingGenerationResources();
     return transformNode;
 }
 

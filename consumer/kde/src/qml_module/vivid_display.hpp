@@ -22,6 +22,7 @@
 #include <QRunnable>
 #include <QSize>
 #include <QSharedPointer>
+#include <QSGTexture>
 #include <QSocketNotifier>
 #include <QString>
 #include <QStringList>
@@ -233,6 +234,8 @@ private:
         bool importAttempted { false };
         ww_vk_imported_image_t vkImage {};
         bool hasVkImage { false };
+        // Pool-owned wrapper. A direct node only borrows it for display.
+        QSGTexture* texture { nullptr };
     };
 
     struct Generation {
@@ -255,12 +258,7 @@ private:
         quint32 consumerDrmRenderMajor { 0 };
         quint32 consumerDrmRenderMinor { 0 };
         bool premultiplied { true };
-        bool retired { false };
-        /* GPU handles have been detached from this metadata record and moved
-         * to m_pendingGenerations.  Keeping the lightweight record allows the
-         * persistent shadow texture to remain visible until the replacement
-         * generation presents its first frame. */
-        bool resourcesQueued { false };
+        bool direct { false };
         bool hasConfig { false };
         quint64 configGeneration { 0 };
         QVector<Buffer> buffers;
@@ -271,7 +269,33 @@ private:
         QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
     };
 
+    // A pending frame owns the acquire and release descriptors as one unit.
+    // The pool lends its DRM file until the frame is consumed or discarded.
+    struct PendingFrame {
+        bool valid { false };
+        VividFrameInfo frame;
+        int acquireSyncFd { -1 };
+        int releaseTokenFd { -1 };
+        int drmFd { -1 };
+
+        void finishEgl(EGLDisplay display, bool exportFence);
+        void skip(const QString& reason);
+    };
+
+    // Retain the producer's slot across idle redraws, pool replacement and
+    // reconnect. The pool keeps its DRM file and native texture wrapper alive
+    // until the scene graph has stopped referring to this frame.
+    struct SampledFrame {
+        PendingFrame pending;
+        QSGTexture* texture { nullptr };
+        EGLDisplay display { EGL_NO_DISPLAY };
+        VkImage image { VK_NULL_HANDLE };
+
+        void release(ww_vk_blitter_t* blitter);
+    };
+
     struct FinalGpuCleanup final : QRunnable {
+        SampledFrame sampled;
         void run() override;
 
         QVector<Generation> generations;
@@ -304,22 +328,11 @@ private:
         qreal scale { 1.0 };
     };
 
-    // A pending frame owns the acquire and release descriptors as one unit.
-    // The pool lends its DRM file until the frame is consumed or discarded.
-    struct PendingFrame {
-        bool valid { false };
-        VividFrameInfo frame;
-        int acquireSyncFd { -1 };
-        int releaseTokenFd { -1 };
-        int drmFd { -1 };
-
-        void skip(const QString& reason);
-    };
-
     QString effectiveSocketPath() const;
     OutputGeometry resolveOutputGeometry() const;
     void refreshOutputSnapshot();
     bool sceneGraphReadyForProtocol() const;
+    void updatePresentationVisibility();
     void armSceneGraphReadyConnection();
     void releaseSceneGraphResources();
     void releaseIdleProtocolBackend();
@@ -336,7 +349,7 @@ private:
     void sendHello();
     void sendConsumerCaps();
     void sendBindFailed(const Generation& generation, quint32 reason, const QString& message);
-    void queueShadowCopyFailure(quint64 generation, const QString& message);
+    void queuePresentationFailure(quint64 generation, const QString& message);
     void sendOutputGeometry(quint16 opcode);
     void sendWindowState();
     QString displayKeyForScreenName(const QString& screenName) const;
@@ -360,23 +373,23 @@ private:
     void retireGeneration(quint64 generation);
     void retireGenerationsForOutput(quint32 outputId, const QString& reason);
     void retireAllGenerations(const QString& reason);
-    void queueGenerationResources(Generation& generation, const QString& reason);
+    void queueGenerationResources(Generation generation, const QString& reason);
     void closeGenerationFds(Generation& generation);
     void destroyImportedResources(Generation& generation);
     static void destroyImportedResourcesWithBackend(Generation& generation,
                                                      ww_vk_backend_t* backend,
                                                      bool backendReady);
     void drainPendingGenerationResources();
-    void destroyRetiredResources();
     void destroyEglShadowResources();
     std::unique_ptr<FinalGpuCleanup> takeFinalGpuCleanup();
     bool ensureEglShadowResources(int width, int height);
-    bool isCurrentGenerationIndex(qsizetype index) const;
     bool importEglPool(Generation& generation);
     bool ensureGenerationEglTextures(Generation& generation);
     bool ensureVulkanBufferImported(Generation& generation, Buffer& buffer);
     bool blitEglShadow(Generation& generation, Buffer& buffer);
-    void renderThreadBlitEgl();
+    bool ensureVulkanBlitter();
+    bool presentPendingFrame(Generation& generation, Buffer& buffer, PendingFrame& pending);
+    bool presentSampledFrame(Generation& generation, Buffer& buffer, PendingFrame& pending);
     bool ensureVulkanShadowCopy(Generation& generation,
                                 Buffer&     buffer,
                                 PendingFrame& pending);
@@ -453,17 +466,15 @@ private:
     ww_vk_blitter_t m_vkBlitter {};
     bool m_vkBackendReady { false };
     bool m_vkBlitterReady { false };
-    /* One persistent Qt-owned shadow texture per display, matching
-     * Waywallen's EGL QML path. Imported producer slots are copied into this
-     * texture; QSG never wraps a per-buffer texture or an EGLImage. */
+    bool m_vkSceneGraphQueue { false };
+    SampledFrame m_sampled;
+    // Shadow storage is allocated lazily for pools that cannot be sampled.
     GLuint m_eglShadowTexture { 0 };
     GLuint m_eglShadowReadFramebuffer { 0 };
     GLuint m_eglShadowFramebuffer { 0 };
     int m_eglShadowWidth { 0 };
     int m_eglShadowHeight { 0 };
     bool m_eglShadowHasContent { false };
-    quint64 m_eglShadowGeneration { 0 };
-    quint64 m_eglShadowSequence { 0 };
     VkInstance m_vkInstance { VK_NULL_HANDLE };
     VkPhysicalDevice m_vkPhysicalDevice { VK_NULL_HANDLE };
     VkDevice m_vkDevice { VK_NULL_HANDLE };
@@ -473,8 +484,7 @@ private:
     PendingFrame m_pendingFrame;
     QSocketNotifier* m_acquireNotifier { nullptr };
     QMutex m_pendingFrameMutex;
-    quint64 m_currentGeneration { 0 };
-    quint32 m_currentBuffer { 0 };
+    bool m_hasPresentation { false };
     QRectF m_sourceRect;
     QRectF m_destRect;
     quint32 m_transform { 0 };

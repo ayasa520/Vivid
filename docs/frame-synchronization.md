@@ -31,6 +31,66 @@ Set `G_MESSAGES_DEBUG=all` to include the DRM and PCI mapping diagnostics.
 The Vulkan blitter logs its actual acquire and release primitives. Device
 selection and synchronization use capabilities independently of the vendor.
 
+## Choosing a presentation path
+
+The daemon makes two separate choices for each output. In its
+`negotiated DMA-BUF` message, `path` describes the allocation and `relay`
+describes how the consumer may use it. For example, two devices can agree
+on a GPU-native layout while the consumer still needs a private texture.
+
+Every consumer advertises `shadow-copy-v1` in `dmabufCaps.relayModes`.
+To offer direct import, it also advertises `direct-import-v1`, sets
+`direct: true` on each supported fourcc, modifier and plane count tuple,
+and lists its supported release transports in `directReleaseCaps`. The
+daemon intersects those transports with the negotiated sync capabilities.
+Peers that omit these fields continue to use a private copy.
+
+On the same GPU the daemon prefers native layouts, then linear layouts.
+Within either class it prefers a tuple with direct import. The buffer
+pool needs at least two slots so a new frame can replace the displayed
+one. Outputs sharing a live pool negotiate against its actual layout.
+Cross-device sharing uses the host-visible linear copy path.
+
+`BIND_BUFFERS.presentationPath` is either `shadow-copy` or `direct-import`.
+Direct import permits the consumer to retain a slot for presentation.
+If a real import or the output geometry fails, it can still copy using
+the same release contract. Consumer logs report this fallback.
+
+| Consumer | Direct path | Copy fallback |
+| --- | --- | --- |
+| GNOME | A Wayland subsurface uses the compositor's DMA-BUF feedback, viewporter and DRM syncobj timelines. Straight alpha requires color representation support. | Vulkan copies to a texture owned by the GTK paintable. |
+| KDE | Qt Quick samples a persistent EGL or Vulkan texture per slot. Vulkan needs Qt's actual render queue and queue family. | A private OpenGL or Vulkan texture holds the frame. |
+| Layer shell | A Wayland subsurface uses the same explicit sync path and an opaque view of the format for the background layer. | EGL draws the frame into the layer surface. |
+
+Direct import removes the consumer's extra image copy. The compositor
+still decides how to compose the desktop. The scene renderer independently
+checks whether the exported image supports all required render operations.
+When the graph clears its result every frame, compatible passes can draw
+or resolve MSAA directly into that slot. A scene that can retain its
+previous contents, including one with scripts that can change the clear
+state, keeps a private result. With `WESCENE_TRACE_RENDER_COMMANDS=1`
+in a diagnostic build, the final pass reports `present-direct`,
+`present-copy` or `present-blit` for a conversion or resize.
+
+### Verifying a path
+
+1. Check the daemon's `negotiated DMA-BUF` message for the output, relay,
+   DRM nodes, format, modifier and release transport. Match the generation
+   to the consumer's bind message.
+2. For GNOME and layer shell, check for `presenting direct Wayland DMA-BUF`.
+   A short `WAYLAND_DEBUG=client` trace shows a fresh release point at each
+   commit. On KDE, inspect the Qt Quick backend and check for a fallback
+   during pool import or native texture creation.
+3. To separate rendering from presentation, use `VIVID_GPU_PROFILE=1`
+   with the diagnostic scene renderer. The GPU pass times cover the scene
+   command buffer. Consumer and compositor work run in other processes.
+   Disable command and protocol traces when measuring frame intervals.
+
+At a fixed refresh rate, compare CPU time and GPU memory as well as frame
+intervals. One full RGBA8 copy reads and writes eight bytes per pixel, so
+its nominal traffic is `width × height × 8 × frames per second`. Compression,
+caching and overlapping queues affect the observed cost.
+
 ## Display connection
 
 A consumer includes the following strings in `dmabufCaps.syncCaps`. The
@@ -78,10 +138,33 @@ fence FD until it can recycle the corresponding resources. When no completion
 fence can be exported, the consumer must establish completion locally before
 acknowledging the release.
 
+### Keeping a displayed frame
+
+During direct presentation the last frame can remain visible indefinitely,
+including when playback is paused. Wayland receives a per-slot acquire
+timeline and a fresh release timeline for each commit. Qt Quick keeps the
+texture and token together until the scene graph replaces or retires it.
+Its release fence covers all preceding samples on the render queue.
+Skipped frames can still return their token immediately.
+
+The daemon watches each recipient independently. Binary syncobjs require
+working DRM event notifications. A reply endpoint can instead supply a
+GPU fence that the daemon watches after receiving the reply. Sending a
+replacement or ending the generation starts a bounded wait for any older
+token. A submitted completion fence also has a bounded wait. Other outputs
+continue to make progress while a display holds its current frame.
+
+Disconnecting a client cannot prove that the GPU has stopped sampling.
+If ownership is unresolved at the unbind barrier, the daemon retires that
+pool without signaling the missing point or reusing its storage. A stalled
+direct release disables direct negotiation for the affected output until
+it disconnects.
+
 ### Returning a release
 
-For a DRM token the consumer imports the copy's `sync_file` into the syncobj
-or signals it directly after completion. The daemon waits on the corresponding
+For a DRM token the consumer can pass the syncobj to the compositor, import
+its completion `sync_file` into the syncobj or signal it directly after
+completion. The daemon waits on the corresponding
 handle. `BIND_BUFFERS.render-node` echoes the consumer's probed
 `dmabufCaps.renderNode` for this import. Only legacy peers that omitted the
 node receive the daemon's path. `producerRenderNode` identifies the allocator

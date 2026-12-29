@@ -31,6 +31,9 @@ import {
     VIVID_DISPLAY_FRAME_READY_FD_COUNT,
     VIVID_DISPLAY_FRAME_ACQUIRE_READY,
     VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE,
+    VIVID_DISPLAY_PRESENTATION_DIRECT,
+    VIVID_DISPLAY_RELAY_CAP_DIRECT,
+    VIVID_DISPLAY_RELAY_CAP_SHADOW,
     VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD,
     VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
     VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ,
@@ -209,7 +212,7 @@ function uint64ToProtocolValue(value) {
     return typeof value === 'bigint' ? value.toString() : String(value);
 }
 
-function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1) {
+function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1, direct = false) {
     if (!isVividRgbaFourcc(fourcc))
         return;
 
@@ -217,13 +220,15 @@ function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1) {
     if (uint64Equals(modifier, DRM_FORMAT_MOD_LINEAR) ||
         uint64IsDrmModifierInvalid(modifier)) {
         appendUniqueNumber(caps.implicitLinearFourccs, fourcc);
-        return;
+        if (!direct || uint64IsDrmModifierInvalid(modifier))
+            return;
     }
 
     caps.modifiers.push({
         fourcc,
         modifier: uint64ToProtocolValue(modifier),
         planeCount: Number(planeCount) > 0 ? Number(planeCount) : 1,
+        [J.DMABUF_CAPS.direct]: direct,
     });
 }
 
@@ -279,9 +284,9 @@ function queryVulkanRelayCaps() {
 function buildDmaBufCaps(relayCaps) {
     const caps = {
         version: 3,
-        backend: 'gnome-gtk4-vulkan-dmabuf-relay-gdk-shadow',
+        backend: 'gnome-gtk4-vulkan-dmabuf',
         probe: 'vulkan-relay-unprobed',
-        relayModes: ['shadow-copy-v1'],
+        relayModes: [VIVID_DISPLAY_RELAY_CAP_SHADOW],
         renderNode: '',
         deviceUuid: '',
         driverUuid: '',
@@ -301,13 +306,8 @@ function buildDmaBufCaps(relayCaps) {
         diagnostics: '',
     };
 
-    /*
-     * Match waywallen's GNOME path: a private Vulkan relay imports producer
-     * DMA-BUFs with native modifiers/device-local memory, then exports a LINEAR
-     * shadow for GDK. These caps describe the relay import leg. There is no
-     * direct GDK import fallback because producer-owned textures must never
-     * enter GSK's presentation lifetime.
-     */
+    // The fallback must be able to import every advertised tuple. A direct
+    // hint additionally requires matching Wayland feedback on this GPU.
     if (relayCaps?.available && Array.isArray(relayCaps.formats)) {
         const relayFormats = relayCaps.formats
             .filter(entry => isVividRgbaFourcc(Number(entry?.fourcc)));
@@ -324,9 +324,14 @@ function buildDmaBufCaps(relayCaps) {
 
             for (const entry of relayFormats) {
                 appendDmaBufModifierCap(caps,
-                                        Number(entry.fourcc),
-                                        entry.modifier,
-                                        Number(entry.planeCount ?? 1));
+                    Number(entry.fourcc),
+                    entry.modifier,
+                    Number(entry.planeCount ?? 1),
+                    entry[J.DMABUF_CAPS.direct] === true);
+            }
+            if (relayCaps.syncobjRelease && caps.modifiers.some(entry => entry[J.DMABUF_CAPS.direct])) {
+                caps.relayModes.push(VIVID_DISPLAY_RELAY_CAP_DIRECT);
+                caps[J.DMABUF_CAPS.directReleaseCaps] = [VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ];
             }
             if (caps.modifiers.length === 0)
                 caps.memoryHints.push('implicit-linear');
@@ -1932,7 +1937,7 @@ class OutputWindow {
         /*
          * Output visibility is independent of buffer generations. A renderer
          * replacement retires its pool before the next frame is ready; only an
-         * explicitly inactive output ends presentation of the retained shadow.
+         * explicitly inactive output ends presentation of the retained frame.
          * Handle this before looking up a generation because a selection can be
          * removed while there are no imported buffers.
          */
@@ -1943,7 +1948,17 @@ class OutputWindow {
         const source = payload.source ?? {};
         const destination = payload.destination ?? {};
         const clear = Array.isArray(payload.clearColor) ? payload.clearColor : [0, 0, 0, 1];
-        const scale = Number(this.scale) > 0 ? Number(this.scale) : 1;
+        // Monitor scales can be fractional and the physical extent is rounded.
+        // Map the two edges using the actual registered extents so a full-screen
+        // viewport still ends at the last logical pixel on either axis.
+        const transform = transformCode(payload.transform);
+        const rotated = Boolean(transform & 1);
+        const toLogicalX = value => rotated
+            ? value * this.logicalHeight / this.physicalHeight
+            : value * this.logicalWidth / this.physicalWidth;
+        const toLogicalY = value => rotated
+            ? value * this.logicalWidth / this.physicalWidth
+            : value * this.logicalHeight / this.physicalHeight;
         const generationId = Number(payload.generation ?? 0);
         let generation = generationId > 0
             ? this._bufferGenerations.get(generationId)
@@ -1963,11 +1978,11 @@ class OutputWindow {
                 Number(source.y ?? 0),
                 Number(source.width ?? source.w ?? this.physicalWidth),
                 Number(source.height ?? source.h ?? this.physicalHeight),
-                Number(destination.x ?? 0) / scale,
-                Number(destination.y ?? 0) / scale,
-                Number(destination.width ?? destination.w ?? this.physicalWidth) / scale,
-                Number(destination.height ?? destination.h ?? this.physicalHeight) / scale,
-                transformCode(payload.transform),
+                toLogicalX(Number(destination.x ?? 0)),
+                toLogicalY(Number(destination.y ?? 0)),
+                toLogicalX(Number(destination.width ?? destination.w ?? this.physicalWidth)),
+                toLogicalY(Number(destination.height ?? destination.h ?? this.physicalHeight)),
+                transform,
                 Number(clear[0] ?? 0),
                 Number(clear[1] ?? 0),
                 Number(clear[2] ?? 0),
@@ -2033,6 +2048,19 @@ class OutputWindow {
         }
 
         this._cancelAcquire();
+        // Realize the subsurface parent while the receiver still owns the
+        // descriptors. A failed window creation must also release this slot.
+        if (!this.window &&
+            generation.payload[J.BIND_BUFFERS.presentationPath] === VIVID_DISPLAY_PRESENTATION_DIRECT) {
+            try {
+                this._createWindow();
+            } catch (error) {
+                skip(fdList.peek_fds().at(-1));
+                this._reportBindFailed(generation.payload, error, 2, frame.bufferIndex);
+                this.unbindGeneration(frame.generation, {logMissing: false, logSuccess: false});
+                return;
+            }
+        }
         const fds = fdList.steal_fds();
         const acquireFd = fds.length === 2 ? fds[0] : -1;
         const releaseFd = fds.at(-1);
@@ -2070,7 +2098,7 @@ class OutputWindow {
         let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
-            // The blitter consumes the tokens even when submission fails.
+            // Native presentation consumes the tokens even when submission fails.
             this.paintable.show_frame_with_sync(frame.generation, frame.bufferIndex, acquireFd, releaseFd);
             textureRefreshUsec = GLib.get_monotonic_time() - textureStartUsec;
             this._currentGeneration = Number(frame.generation);
@@ -2207,6 +2235,7 @@ class OutputWindow {
 
         const window = this.window;
         const picture = this.picture;
+        this.paintable.set_surface(null);
         this.window = null;
         this.picture = null;
 
@@ -2246,6 +2275,7 @@ class OutputWindow {
             this.window.set_can_target(false);
             this.window.set_can_focus(false);
             const surface = this.window.get_surface();
+            this.paintable.set_surface(surface);
             surface?.set_input_region?.(new cairo.Region());
         } catch (error) {
             log(`output ${this.monitorIndex}: failed to make helper window input-transparent: ${error}`);

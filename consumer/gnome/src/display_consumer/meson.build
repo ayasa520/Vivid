@@ -32,18 +32,56 @@ vivid_display_consumer_headers = files(
   'vivid_display_consumer_receiver.h',
 )
 
+# Wayland import is an optional enhancement. Older build hosts and GDK
+# backends without native Wayland access retain the Vulkan relay.
+wayland_sources = []
+wayland_args = []
+wayland = dependency('wayland-client', required: false)
+gtk_wayland = dependency('gtk4-wayland', required: false)
+protocols = dependency('wayland-protocols', version: '>=1.34', required: false)
+scanner = find_program('wayland-scanner', required: false)
+if wayland.found() and gtk_wayland.found() and protocols.found() and scanner.found()
+  vivid_display_consumer_deps += [wayland, gtk_wayland]
+  wayland_sources += files('../../../common/vivid_wayland_direct.c')
+  viewport_test = executable(
+    'vivid_wayland_viewport_test',
+    files('../../../common/tests/vivid_wayland_viewport_test.c'),
+    include_directories: [include_directories('../../../common'), vivid_display_protocol_inc],
+    dependencies: [wayland, dependency('glib-2.0')],
+  )
+  test('vivid_wayland_viewport', viewport_test)
+  wayland_args += ['-DVIVID_HAVE_WAYLAND_DIRECT']
+  protocol_dir = protocols.get_variable(pkgconfig: 'pkgdatadir')
+  xmls = {
+    'viewporter': 'stable/viewporter',
+    'linux-dmabuf-v1': 'stable/linux-dmabuf',
+    'linux-drm-syncobj-v1': 'staging/linux-drm-syncobj',
+  }
+  if import('fs').exists(protocol_dir / 'staging/color-representation/color-representation-v1.xml')
+    xmls += {'color-representation-v1': 'staging/color-representation'}
+    wayland_args += ['-DVIVID_HAVE_COLOR_REPRESENTATION']
+  endif
+  foreach name, subdir_name : xmls
+    foreach mode, ext : {'client-header': 'h', 'private-code': 'c'}
+      wayland_sources += [custom_target(name + '-' + mode,
+        input: protocol_dir / subdir_name / (name + '.xml'),
+        output: name + '-protocol.' + ext,
+        command: [scanner, mode, '@INPUT@', '@OUTPUT@'])]
+    endforeach
+  endforeach
+endif
+
 vivid_display_consumer_lib = library(
   'VividDisplayConsumer',
   vivid_display_consumer_sources,
+  wayland_sources,
   include_directories: [
     vivid_display_consumer_inc,
     vivid_display_protocol_inc,
     include_directories('../../../common'),
   ],
   dependencies: vivid_display_consumer_deps,
-  c_args: [
-    '-DWW_HAVE_VULKAN',
-  ],
+  c_args: ['-DWW_HAVE_VULKAN'] + wayland_args,
   link_with: vivid_display_protocol_lib,
   version: '0.1.0',
   soversion: '0',
@@ -105,3 +143,13 @@ test(
   'vivid_display_consumer_receiver',
   vivid_display_consumer_receiver_test,
 )
+
+vivid_vulkan_blit_test = executable(
+  'vivid_vulkan_blit_test',
+  files('../../../common/tests/vivid_vulkan_blit_test.c'),
+  include_directories: include_directories('../../../common'),
+  dependencies: [dependency('glib-2.0'), dependency('vulkan')],
+  c_args: ['-DWW_HAVE_VULKAN'],
+  link_with: vivid_display_consumer_lib,
+)
+test('vivid_vulkan_blit', vivid_vulkan_blit_test)

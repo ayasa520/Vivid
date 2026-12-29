@@ -8,6 +8,12 @@
 #include "vivid_display_consumer_dmabuf_texture.h"
 #include "vivid_vulkan_backend.h"
 #include "vivid_drm_sync.h"
+#include "vivid_display_protocol_json.h"
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+#include "vivid_wayland_direct.h"
+#include <gdk/wayland/gdkwayland.h>
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(VividWaylandDirect, vivid_wayland_direct_free)
+#endif
 
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
@@ -54,6 +60,7 @@ static void
 vulkan_relay_caps_emit(uint32_t fourcc,
                        uint64_t modifier,
                        uint32_t plane_count,
+                       VkFormatFeatureFlags features G_GNUC_UNUSED,
                        void*    user_data)
 {
     VulkanRelayCapsProbe* probe = user_data;
@@ -110,13 +117,11 @@ build_vulkan_relay_caps_error_json(const char* stage,
  * shadow-copy path mirrors waywallen's DMABUF_RELAY backend: this library owns
  * a small Vulkan instance/device, imports producer DMA-BUFs there, blits into a
  * LINEAR export, and hands that shadow DMA-BUF to GDK. These caps describe the
- * first leg of that route, not GDK's final shadow import. Advertising them lets
- * the daemon choose same-device vendor modifiers and DEVICE_LOCAL producer
- * allocations without pretending that GdkDmabufTextureBuilder can import those
- * producer buffers directly.
+ * first leg of that route. The direct hint requires a second, independent
+ * check against the Wayland compositing device and its exact feedback table.
  *
  * Returns: (transfer full): JSON object with available/probe/renderNode/UUID
- * fields and a formats array of {fourcc, modifier, planeCount}.
+ * fields and a formats array of {fourcc, modifier, planeCount, direct}.
  */
 char*
 vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
@@ -124,8 +129,16 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
 #ifndef WW_HAVE_VULKAN
     return build_vulkan_relay_caps_error_json("compile-disabled", -ENOSYS);
 #else
+    const char* preferred = NULL;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    GdkDisplay* display = gdk_display_get_default();
+    g_autoptr(VividWaylandDirect) direct = GDK_IS_WAYLAND_DISPLAY(display)
+        ? vivid_wayland_direct_new(gdk_wayland_display_get_wl_display(display), NULL)
+        : NULL;
+    preferred = vivid_wayland_direct_render_node(direct);
+#endif
     ww_vk_owned_t owned = {0};
-    int rc = ww_vk_create_owned(&owned);
+    int rc = ww_vk_create_owned(&owned, preferred);
     if (rc != 0)
         return build_vulkan_relay_caps_error_json("create-owned-device", rc);
 
@@ -146,8 +159,7 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
     VulkanRelayCapsProbe probe = {
         .caps = g_array_new(FALSE, FALSE, sizeof(VulkanRelayModifierCap)),
     };
-    const uint32_t want_features =
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    const uint32_t want_features = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     rc = ww_vk_query_format_caps(&backend, want_features, vulkan_relay_caps_emit, &probe);
 
     guint32 render_major = 0;
@@ -198,11 +210,16 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
     json_builder_add_boolean_value(builder, supports_device_local != 0);
     json_builder_set_member_name(builder, "wantFeatures");
     json_builder_begin_array(builder);
-    json_builder_add_string_value(builder, "sampled-image");
     json_builder_add_string_value(builder, "transfer-src");
     json_builder_end_array(builder);
     json_builder_set_member_name(builder, "formats");
     json_builder_begin_array(builder);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    // Capability probes can fall back to a different Vulkan GPU. Never
+    // attach the compositor's modifier table to that device's UUID.
+    if (g_strcmp0(preferred, render_node) != 0)
+        g_clear_pointer(&direct, vivid_wayland_direct_free);
+#endif
     if (rc == 0 && probe.caps) {
         for (guint i = 0; i < probe.caps->len; i++) {
             const VulkanRelayModifierCap cap =
@@ -213,6 +230,12 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
             json_builder_add_uint64_string(builder, "modifier", cap.modifier);
             json_builder_set_member_name(builder, "planeCount");
             json_builder_add_int_value(builder, cap.plane_count);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+            if (vivid_wayland_direct_supports(direct, cap.fourcc, cap.modifier, false)) {
+                json_builder_set_member_name(builder, VIVID_JSON_DMABUF_CAPS_DIRECT);
+                json_builder_add_boolean_value(builder, TRUE);
+            }
+#endif
             json_builder_end_object(builder);
         }
     }

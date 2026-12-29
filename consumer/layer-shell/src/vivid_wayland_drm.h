@@ -17,6 +17,7 @@ typedef struct {
 } VividWaylandGpuIdentity;
 
 bool vivid_wayland_fourcc_supported(uint32_t fourcc);
+uint32_t vivid_wayland_opaque_fourcc(uint32_t fourcc);
 void vivid_wayland_signal_release(int drm_fd, int token_fd, const char* context);
 bool vivid_wayland_finish_release(int drm_fd, int token_fd, int sync_file_fd, const char* context);
 void vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity);

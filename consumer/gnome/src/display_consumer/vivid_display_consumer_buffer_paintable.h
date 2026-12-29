@@ -25,6 +25,14 @@ G_DECLARE_FINAL_TYPE(VividDisplayConsumerBufferPaintable,
 VividDisplayConsumerBufferPaintable*
 vivid_display_consumer_buffer_paintable_new(void);
 
+/**
+ * vivid_display_consumer_buffer_paintable_set_surface:
+ * @self: the paintable
+ * @surface: (nullable): parent surface, or %NULL before destroying the window
+ */
+void vivid_display_consumer_buffer_paintable_set_surface(
+    VividDisplayConsumerBufferPaintable* self, GdkSurface* surface);
+
 gboolean vivid_display_consumer_buffer_paintable_bind_json(
     VividDisplayConsumerBufferPaintable* self,
     const gchar*                          bind_json,

@@ -111,6 +111,9 @@ vivid_wayland_output_retire_generation(VividWaylandOutput* output, const char* r
         return;
 
     vivid_wayland_output_discard_frame(output, reason);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_pool_free(generation->pool);
+#endif
     if (output->egl_surface != EGL_NO_SURFACE)
         vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface);
     vivid_wayland_close_fd(&generation->drm_fd);
@@ -135,6 +138,9 @@ vivid_wayland_output_destroy_layer(VividWaylandOutput* output)
     if (output->app)
         vivid_wayland_input_output_destroying(output->app, output);
     vivid_wayland_output_retire_generation(output, "layer-destroy");
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     if (output->frame_callback) {
         wl_callback_destroy(output->frame_callback);
         output->frame_callback = NULL;
@@ -256,6 +262,17 @@ output_destroy_frame_callback(VividWaylandOutput* output)
 static void vivid_wayland_output_commit_swap(VividWaylandOutput* output);
 
 static void
+apply_configure(VividWaylandOutput* output)
+{
+    apply_surface_scale(output);
+    if (output->pending_configure_serial && output->layer_surface) {
+        zwlr_layer_surface_v1_ack_configure(output->layer_surface,
+                                            output->pending_configure_serial);
+        output->pending_configure_serial = 0;
+    }
+}
+
+static void
 handle_surface_frame(void* data, struct wl_callback* callback, uint32_t time)
 {
     VividWaylandOutput* output = data;
@@ -319,12 +336,7 @@ vivid_wayland_output_commit_swap(VividWaylandOutput* output)
         return;
     }
 
-    apply_surface_scale(output);
-    if (output->pending_configure_serial && output->layer_surface) {
-        zwlr_layer_surface_v1_ack_configure(output->layer_surface,
-                                            output->pending_configure_serial);
-        output->pending_configure_serial = 0;
-    }
+    apply_configure(output);
 
     /*
      * linux-wallpaperengine's WaylandOutputViewport::swapOutput sequence:
@@ -408,11 +420,63 @@ flush_pending_swaps(VividWaylandApp* app)
     }
 }
 
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+static bool
+present_direct(VividWaylandOutput* output)
+{
+    VividWaylandGeneration* generation = &output->generation;
+    const VividWaylandLayout* layout = &generation->layout;
+    int32_t width, height;
+    vivid_wayland_output_buffer_size(output, &width, &height);
+    /* SET_CONFIG uses the canvas before rotation. The child must cover
+     * the opaque layer after rotation, including at fractional scale. */
+    const bool swap = layout->transform & 1u;
+    if (layout->dest.x != 0 || layout->dest.y != 0 ||
+        layout->dest.w != (swap ? height : width) || layout->dest.h != (swap ? width : height))
+        return false;
+    const VividWaylandRect destination = {
+        0, 0, swap ? output->configured_h : output->configured_w,
+        swap ? output->configured_w : output->configured_h,
+    };
+    const size_t slot = output->pending_buffer - generation->buffers;
+    const bool first = !output->view;
+    if (!vivid_wayland_view_present(&output->view, output->surface, generation->pool, slot,
+                                    &layout->source, &destination, layout->transform,
+                                    output->pending_acquire_fd, output->pending_release_fd))
+        return false;
+
+    /* The compositor owns the release now. Do not signal it locally, even
+     * if this output is removed before the next frame arrives. */
+    vivid_wayland_close_fd(&output->pending_acquire_fd);
+    vivid_wayland_close_fd(&output->pending_release_fd);
+    output->pending_buffer = NULL;
+    output->swap_pending = false;
+    if (first || output->pending_configure_serial) {
+        set_wallpaper_regions(output, true);
+        apply_configure(output);
+        wl_surface_commit(output->surface);
+    }
+    if (first)
+        vivid_wayland_log("presenting direct Wayland DMA-BUF on %s", output->name);
+    output->present_count++;
+    return true;
+}
+#endif
+
 void
 vivid_wayland_output_present(VividWaylandOutput* output)
 {
     if (!output || !output->app || !output->pending_buffer)
         return;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (output->generation.pool && output->configured) {
+        if (present_direct(output))
+            return;
+        vivid_wayland_log("direct presentation declined on %s, using EGL", output->name);
+        vivid_wayland_pool_free(output->generation.pool);
+        output->generation.pool = NULL;
+    }
+#endif
     vivid_wayland_output_ensure_egl(output);
     if (output->egl_surface == EGL_NO_SURFACE)
         return;
@@ -519,6 +583,9 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     }
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_buffer = NULL;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     if (!output->showing_wallpaper)
         set_wallpaper_regions(output, true);
     output->swap_pending = true;
@@ -547,6 +614,9 @@ vivid_wayland_output_clear(VividWaylandOutput* output)
 {
     if (!output->showing_wallpaper)
         return;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     set_wallpaper_regions(output, false);
     draw_clear_placeholder(output);
 }
@@ -1066,6 +1136,9 @@ vivid_wayland_app_init(VividWaylandApp* app,
         return false;
     if (!vivid_wayland_egl_init(&app->egl, app->display))
         return false;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    app->direct = vivid_wayland_direct_new(app->display, app->egl.identity.render_node);
+#endif
 
     /*
      * Configure may have arrived before EGL was ready. Retry the first commit
@@ -1107,6 +1180,9 @@ vivid_wayland_app_finish(VividWaylandApp* app)
             wl_output_destroy(app->outputs[i].wl_output);
     }
     vivid_wayland_input_finish(app);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_direct_free(app->direct);
+#endif
     vivid_wayland_egl_finish(&app->egl);
     if (app->fractional_manager)
         wp_fractional_scale_manager_v1_destroy(app->fractional_manager);

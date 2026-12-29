@@ -191,7 +191,7 @@ make_hello(void)
 static bool
 send_hello_and_caps(VividWaylandApp* app)
 {
-    json_object* caps = vivid_wayland_egl_build_dmabuf_caps(&app->egl);
+    json_object* caps = vivid_wayland_egl_build_dmabuf_caps(&app->egl, app->direct);
     if (!caps) {
         vivid_wayland_error("consumer DMA-BUF capabilities are incomplete; stopping");
         app->running = false;
@@ -204,7 +204,7 @@ send_hello_and_caps(VividWaylandApp* app)
 
     json_object* envelope = json_object_new_object();
     json_object_object_add(envelope, VIVID_JSON_CONSUMER_CAPS_DMABUF_CAPS, caps);
-    vivid_wayland_log("sending consumer caps backend=wayland-egl-gles-shadow render-node=%s",
+    vivid_wayland_log("sending consumer caps backend=wayland-egl-gles render-node=%s",
                       app->egl.identity.render_node[0] ? app->egl.identity.render_node : "(unknown)");
     bool caps_sent = hello_sent && send_json(app, VIVID_DISPLAY_REQ_CONSUMER_CAPS, envelope);
     json_object_put(envelope);
@@ -587,11 +587,12 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
             app, &generation, 1, "BIND_BUFFERS exceeds the consumer buffer limit");
         return;
     }
-    if (strcmp(generation.presentation_path, "shadow-copy") != 0) {
+    const bool direct = strcmp(generation.presentation_path, VIVID_DISPLAY_PRESENTATION_DIRECT) == 0;
+    if (!direct && strcmp(generation.presentation_path, VIVID_DISPLAY_PRESENTATION_SHADOW) != 0) {
         char message[160];
         snprintf(message,
                  sizeof(message),
-                 "wayland consumer supports only shadow-copy presentation; producer selected '%s'",
+                 "unsupported Wayland presentation path '%s'",
                  generation.presentation_path[0] ? generation.presentation_path : "(missing)");
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(app, &generation, 1, message);
@@ -663,6 +664,24 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
      * BIND_BUFFERS transactional from the output's point of view: rejecting a
      * malformed replacement cannot blank an otherwise usable wallpaper.
      */
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (direct && generation.drm_fd >= 0) {
+        VividWaylandBuffer imports[VIVID_WAYLAND_MAX_BUFFERS] = {0};
+        for (size_t i = 0; i < n_buffers; i++) {
+            const VividWaylandBoundBuffer* buffer = &generation.buffers[i];
+            imports[i].n_planes = buffer->n_planes;
+            for (size_t p = 0; p < buffer->n_planes; p++) {
+                imports[i].planes[p].fd = buffer->planes[p].fd;
+                imports[i].planes[p].offset = buffer->planes[p].offset;
+                imports[i].planes[p].stride = buffer->planes[p].stride;
+            }
+        }
+        generation.pool = vivid_wayland_pool_import(app->direct, generation.width, generation.height,
+            vivid_wayland_opaque_fourcc(generation.fourcc), generation.modifier, true, imports, n_buffers);
+        if (!generation.pool)
+            vivid_wayland_log("direct import declined on output=%u, using EGL", output_id);
+    }
+#endif
     vivid_wayland_output_retire_generation(output, "bind-replaced");
     output->generation = generation;
     vivid_wayland_log(
@@ -902,6 +921,12 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
         app->outputs[i].registered = false;
         app->outputs[i].producer_output_id = 0;
         vivid_wayland_output_retire_generation(&app->outputs[i], "transport-close");
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+        /* A topology restart can rejoin another client's running clone.
+         * Let the compositor release every old attachment before asking
+         * that same pool for a new image. */
+        vivid_wayland_view_clear(&app->outputs[i].view);
+#endif
     }
     if (schedule_reconnect) {
         if (app->reconnect_delay_ms < VIVID_WAYLAND_RECONNECT_INITIAL_MS)

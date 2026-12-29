@@ -3,6 +3,7 @@
 #include "vivid_wayland_egl.h"
 
 #include "vivid_gbm.h"
+#include "vivid_display_protocol_json.h"
 #include "vivid_drm_sync.h"
 #include "vivid_wayland_drm_fourcc.h"
 #include "vivid_wayland_log.h"
@@ -432,7 +433,7 @@ dmabuf_requirements_available(VividWaylandEgl* egl)
 }
 
 struct json_object*
-vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
+vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* direct)
 {
     /*
      * display-v1 caps are authoritative: every tuple and synchronization mode
@@ -453,7 +454,8 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
     json_object* color = json_object_new_array();
     json_object* extent = json_object_new_object();
 
-    json_object_array_add(relay, json_object_new_string("shadow-copy-v1"));
+    bool has_direct = false;
+    json_object_array_add(relay, json_object_new_string(VIVID_DISPLAY_RELAY_CAP_SHADOW));
     json_object_array_add(memory, json_object_new_string("host-visible"));
     json_object_array_add(sync, json_object_new_string("implicit"));
     json_object_array_add(sync, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD));
@@ -516,7 +518,18 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
                         continue;
                     }
                     json_array_add_u32_unique(fourccs, fourcc);
-                    json_object_array_add(modifiers, modifier_entry(fourcc, modifier, (uint32_t)planes));
+                    json_object* entry = modifier_entry(fourcc, modifier, (uint32_t)planes);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+                    const uint32_t opaque = vivid_wayland_opaque_fourcc(fourcc);
+                    if (vivid_wayland_direct_supports(direct, opaque, modifier, true) &&
+                        (opaque == fourcc || vivid_gbm_rgba_plane_count(gbm, opaque, modifier) == planes)) {
+                        json_object_object_add(entry, VIVID_JSON_DMABUF_CAPS_DIRECT, json_object_new_boolean(true));
+                        has_direct = true;
+                    }
+#else
+                    (void)direct;
+#endif
+                    json_object_array_add(modifiers, entry);
                 }
                 free(mods);
                 free(external);
@@ -525,6 +538,13 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
         free(formats);
     }
     vivid_gbm_close(gbm);
+    if (has_direct) {
+        json_object* releases = json_object_new_array();
+        json_object_array_add(releases, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ));
+        json_object_object_add(caps, VIVID_JSON_DMABUF_CAPS_DIRECT_RELEASE_CAPS, releases);
+        json_object_array_add(relay, json_object_new_string(VIVID_DISPLAY_RELAY_CAP_DIRECT));
+        json_object_array_add(memory, json_object_new_string("device-local"));
+    }
 
     if (json_object_array_length(implicit) > 0)
         json_object_array_add(memory, json_object_new_string("implicit-linear"));
@@ -544,7 +564,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
     }
 
     json_object_object_add(caps, "version", json_object_new_int(3));
-    json_object_object_add(caps, "backend", json_object_new_string("wayland-egl-gles-shadow"));
+    json_object_object_add(caps, "backend", json_object_new_string("wayland-egl-gles"));
     json_object_object_add(caps, "probe", json_object_new_string(probe));
     json_object_object_add(caps, "relayModes", relay);
     json_object_object_add(caps, "renderNode", json_object_new_string(egl->identity.render_node));

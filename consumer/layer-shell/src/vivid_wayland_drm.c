@@ -24,6 +24,21 @@ vivid_wayland_fourcc_supported(uint32_t fourcc)
     return ww_drm_fourcc_supported(fourcc);
 }
 
+/* The wallpaper layer is opaque and the EGL path disables blending. Use
+ * the corresponding packed RGB view so a compositor need not interpret
+ * straight alpha. Check modifier and plane compatibility before offering it. */
+uint32_t
+vivid_wayland_opaque_fourcc(uint32_t fourcc)
+{
+    switch (fourcc) {
+    case WW_DRM_FORMAT_ABGR8888: return WW_DRM_FORMAT_XBGR8888;
+    case WW_DRM_FORMAT_ARGB8888: return WW_DRM_FORMAT_XRGB8888;
+    case WW_DRM_FORMAT_RGBA8888: return WW_DRM_FORMAT_RGBX8888;
+    case WW_DRM_FORMAT_BGRA8888: return WW_DRM_FORMAT_BGRX8888;
+    default: return fourcc;
+    }
+}
+
 void
 vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ...)
 {
