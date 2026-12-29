@@ -21,6 +21,7 @@
 #    define _GNU_SOURCE
 
 #    include "vivid_vulkan_backend.h"
+#    include "../../common/vivid_vulkan_sync.h"
 #    include "vivid_drm_fourcc.h"
 #    include "log_internal.h"
 
@@ -238,8 +239,22 @@ int ww_vk_backend_load(ww_vk_backend_t* backend, VkInstance instance,
     /* Extension: VK_KHR_external_memory_fd. */
     RESOLVE(
         vkGetMemoryFdPropertiesKHR, PFN_vkGetMemoryFdPropertiesKHR, "vkGetMemoryFdPropertiesKHR");
-    /* Extension: VK_KHR_external_semaphore_fd. */
-    RESOLVE(vkImportSemaphoreFdKHR, PFN_vkImportSemaphoreFdKHR, "vkImportSemaphoreFdKHR");
+    /* A host-owned VkDevice may enable either, both, or neither transport.
+     * Check the physical device's SYNC_FD capabilities as well as the actual
+     * device dispatch table. Import and export are independent operations. */
+    const VkExternalSemaphoreFeatureFlags features = vivid_vk_semaphore_features(
+        physical_device, (PFN_vkGetPhysicalDeviceExternalSemaphoreProperties)gipa(
+            instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+    if (features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)
+        backend->vkImportSemaphoreFdKHR =
+            (PFN_vkImportSemaphoreFdKHR)gdpa(device, "vkImportSemaphoreFdKHR");
+    if (features & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT)
+        backend->vkGetSemaphoreFdKHR =
+            (PFN_vkGetSemaphoreFdKHR)gdpa(device, "vkGetSemaphoreFdKHR");
+    if (!backend->vkGetSemaphoreFdKHR && vivid_vk_can_export_fence(
+            physical_device, (PFN_vkGetPhysicalDeviceExternalFenceProperties)gipa(
+                instance, "vkGetPhysicalDeviceExternalFenceProperties")))
+        backend->vkGetFenceFdKHR = (PFN_vkGetFenceFdKHR)gdpa(device, "vkGetFenceFdKHR");
 
 #    undef RESOLVE
 
@@ -641,6 +656,8 @@ int ww_vk_import_sync_fd(const ww_vk_backend_t* backend, VkSemaphore sem, int sy
         ww_log(WAYWALLEN_LOG_ERROR, "vk import_sync_fd: backend not loaded");
         return -ENOSYS;
     }
+    if (!backend->vkImportSemaphoreFdKHR)
+        return -ENOTSUP;
     if (sem == VK_NULL_HANDLE || sync_fd < 0) {
         ww_log(WAYWALLEN_LOG_ERROR,
                "vk import_sync_fd: invalid arg (sem=%p sync_fd=%d)",
@@ -948,15 +965,22 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
     }
     vkEnumeratePhysicalDevices(out->instance, &pd_count, pds);
 
-    const char* want[] = {
+    static const char* const required[] = {
         "VK_EXT_external_memory_dma_buf",
         "VK_EXT_queue_family_foreign",
         "VK_KHR_image_format_list",
         "VK_EXT_image_drm_format_modifier",
         "VK_KHR_external_memory_fd",
-        "VK_KHR_external_semaphore_fd",
     };
-    const uint32_t want_n = (uint32_t)(sizeof(want) / sizeof(want[0]));
+    static const char* const optional[] = {
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
+    };
+    enum { required_count = sizeof(required) / sizeof(required[0]),
+           optional_count = sizeof(optional) / sizeof(optional[0]) };
+    const char* enabled[required_count + optional_count];
+    memcpy(enabled, required, sizeof(required));
+    uint32_t enabled_count = required_count;
 
     int      picked_pd             = -1;
     uint32_t picked_qfi            = 0;
@@ -983,12 +1007,17 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
         vkEnumerateDeviceExtensionProperties(pds[i], NULL, &ec, eprops);
 
         bool all = true;
-        for (uint32_t w = 0; w < want_n; w++) {
-            if (! ext_present(eprops, ec, want[w])) {
-                ww_log(WAYWALLEN_LOG_DEBUG, "vk owned: device %u lacks %s", i, want[w]);
+        for (uint32_t w = 0; w < required_count; w++) {
+            if (! ext_present(eprops, ec, required[w])) {
+                ww_log(WAYWALLEN_LOG_DEBUG, "vk owned: device %u lacks %s", i, required[w]);
                 all = false;
                 break;
             }
+        }
+        enabled_count = required_count;
+        for (uint32_t w = 0; w < optional_count; w++) {
+            if (ext_present(eprops, ec, optional[w]))
+                enabled[enabled_count++] = optional[w];
         }
         free(eprops);
         if (! all) continue;
@@ -1045,8 +1074,8 @@ static int ww_vk_create_owned_internal(ww_vk_owned_t* out,
         .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount    = 1,
         .pQueueCreateInfos       = &qci,
-        .enabledExtensionCount   = want_n,
-        .ppEnabledExtensionNames = want,
+        .enabledExtensionCount   = enabled_count,
+        .ppEnabledExtensionNames = enabled,
     };
     vr = vkCreateDevice(out->physical_device, &dci, NULL, &out->device);
     if (vr != VK_SUCCESS) {

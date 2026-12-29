@@ -41,7 +41,21 @@ typedef enum
     VIVID_DMABUF_SYNC_CAP_IMPLICIT = 1u << 0,
     VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY = 1u << 1,
     VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE = 1u << 2,
+    VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE = 1u << 3,
+    VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY = 1u << 4,
+    VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD = 1u << 5,
 } VividDmaBufSyncCap;
+
+/* Immutable for a bound generation. Acquire always accepts real sync_files.
+ * Ready lets the producer omit the FD only for an already completed write.
+ * The release transport is chosen independently for every recipient. */
+typedef struct
+{
+    gboolean acquire_ready;
+    VividDmaBufSyncCap release;
+} VividFrameSync;
+
+gboolean vivid_frame_sync_negotiate(guint32 producer, guint32 consumer, VividFrameSync* sync);
 
 typedef enum
 {
@@ -56,8 +70,8 @@ typedef enum
     VIVID_DMABUF_COLOR_CAP_ALPHA_STRAIGHT = 1u << 8,
 } VividDmaBufColorCap;
 
-#define VIVID_DMABUF_REQUIRED_SYNC_CAPS \
-    (VIVID_DMABUF_SYNC_CAP_IMPLICIT | VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
+#define VIVID_DMABUF_LEGACY_SYNC_CAPS \
+    (VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD | VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
 
 #define VIVID_DMABUF_DEFAULT_COLOR_CAPS \
     (VIVID_DMABUF_COLOR_CAP_SRGB | \
@@ -116,6 +130,7 @@ typedef struct
     guint32 memory_hint;
     guint32 relay_mode;
     gboolean same_device;
+    VividFrameSync sync;
 } VividDmaBufNegotiatedScheme;
 
 typedef enum

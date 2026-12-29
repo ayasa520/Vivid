@@ -108,11 +108,6 @@ static void vivid_display_consumer_buffer_paintable_iface_init(
     GdkPaintableInterface* iface);
 static void clear_state(VividDisplayConsumerBufferPaintable* self,
                         gboolean                             invalidate);
-static gboolean signal_release_syncobj_fd(gint         drm_fd,
-                                          gint         release_syncobj_fd,
-                                          guint64      generation,
-                                          guint32      buffer_index,
-                                          const gchar* context);
 static gboolean ensure_vulkan_relay(VividDisplayConsumerBufferPaintable* self,
                                      const guint8 expected_device_uuid[VK_UUID_SIZE],
                                      GError**                             error);
@@ -340,69 +335,27 @@ find_buffer(VividDmaBufGeneration* generation,
     return NULL;
 }
 
-static gboolean
-signal_release_syncobj_fd(gint         drm_fd,
-                          gint         release_syncobj_fd,
-                          guint64      generation,
-                          guint32      buffer_index,
-                          const gchar* context)
+static int
+finish_release(gint drm_fd, gint token_fd, gint sync_file_fd,
+               guint64 generation, guint32 buffer_index, const gchar* reason)
 {
-    const int rc = vivid_drm_sync_release(drm_fd, release_syncobj_fd, -1);
-    if (rc < 0) {
-        g_warning("VividDisplayConsumer: release syncobj signal failed "
-                  "generation=%" G_GUINT64_FORMAT " buffer=%u context=%s: %s",
-                  generation,
-                  buffer_index,
-                  context ? context : "unknown",
-                  g_strerror(-rc));
-        return FALSE;
-    }
-
-    return TRUE;
+    const int rc = vivid_frame_sync_release(drm_fd, token_fd, sync_file_fd);
+    if (rc < 0)
+        g_warning("VividDisplayConsumer: release failed generation=%" G_GUINT64_FORMAT
+                  " buffer=%u context=%s: %s", generation, buffer_index, reason, g_strerror(-rc));
+    return rc;
 }
 
 static int
-blitter_signal_release_syncobj(int release_syncobj_fd,
-                               void* user_data)
+blitter_finish_release(int release_fd, int sync_file_fd, void* user_data)
 {
     const VividReleaseSignalContext* context = user_data;
     if (!context)
         return -EINVAL;
 
-    return signal_release_syncobj_fd(context->drm_fd,
-                                     release_syncobj_fd,
-                                     context->generation,
-                                     context->buffer_index,
-                                     context->context)
-        ? 0
-        : -EIO;
+    return finish_release(context->drm_fd, release_fd, sync_file_fd, context->generation,
+                          context->buffer_index, context->context);
 }
-
-static int
-blitter_attach_release_sync_file(int   release_syncobj_fd,
-                                 int   sync_file_fd,
-                                 void* user_data)
-{
-    const VividReleaseSignalContext* context = user_data;
-    if (!context)
-        return -EINVAL;
-
-    const int rc = vivid_drm_sync_release(context->drm_fd, release_syncobj_fd, sync_file_fd);
-    if (rc < 0) {
-        g_warning("VividDisplayConsumer: attaching shadow-copy fence to release syncobj "
-                  "failed generation=%" G_GUINT64_FORMAT " buffer=%u: %s",
-                  context->generation,
-                  context->buffer_index,
-                  g_strerror(-rc));
-        return -EIO;
-    }
-    return 0;
-}
-
-static const ww_vk_blit_release_ops_t blitter_release_ops = {
-    .signal_release = blitter_signal_release_syncobj,
-    .import_release_sync_file = blitter_attach_release_sync_file,
-};
 
 /*
  * Shadow copies complete asynchronously and keep reading the imported
@@ -828,13 +781,15 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
     generation->modifier = modifier;
     const gchar* render_node =
         json_object_get_string_member_default(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
-    generation->drm_fd = vivid_drm_sync_open(render_node);
-    if (generation->drm_fd < 0) {
+    const gchar* sync_mode =
+        json_object_get_string_member_default(object, VIVID_JSON_BIND_BUFFERS_SYNC_MODE, "");
+    const int bind_rc = vivid_frame_sync_bind(sync_mode, render_node, &generation->drm_fd);
+    if (bind_rc < 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                    "cannot open %s for frame releases: %s",
-                    render_node, g_strerror(-generation->drm_fd));
+                    "cannot bind sync mode %s on %s: %s",
+                    sync_mode, render_node, g_strerror(-bind_rc));
         generation_free(generation);
         return FALSE;
     }
@@ -1163,7 +1118,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     guint64                               generation_id,
     guint32                               buffer_index,
     gint                                  acquire_sync_fd,
-    gint                                  release_syncobj_fd,
+    gint                                  release_fd,
     GError**                              error)
 {
     g_return_val_if_fail(VIVID_DISPLAY_CONSUMER_IS_BUFFER_PAINTABLE(self), FALSE);
@@ -1171,17 +1126,14 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     VividDmaBufGeneration* generation = find_generation(self, generation_id);
     VividDmaBufBuffer* buffer = find_buffer(generation, buffer_index);
     if (!generation || !buffer) {
-        if (generation && release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->drm_fd,
-                                      release_syncobj_fd,
-                                      generation_id,
-                                      buffer_index,
-                                      "shadow-copy-missing-buffer");
+        if (generation && release_fd >= 0) {
+            finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                           buffer_index, "shadow-copy-missing-buffer");
         }
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);
-        if (release_syncobj_fd >= 0)
-            close(release_syncobj_fd);
+        if (release_fd >= 0)
+            close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
@@ -1190,37 +1142,32 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
                     buffer_index);
         return FALSE;
     }
-    if (acquire_sync_fd < 0 || release_syncobj_fd < 0) {
+    if (acquire_sync_fd < -1 || release_fd < 0) {
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);
-        if (release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->drm_fd,
-                                      release_syncobj_fd,
-                                      generation_id,
-                                      buffer_index,
-                                      "missing-shadow-sync-fd");
+        if (release_fd >= 0) {
+            finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                           buffer_index, "missing-shadow-sync-fd");
         }
-        if (release_syncobj_fd >= 0)
-            close(release_syncobj_fd);
+        if (release_fd >= 0)
+            close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
-                    "shadow-copy FRAME_READY requires acquire sync_file and release syncobj "
+                    "shadow-copy FRAME_READY has invalid sync descriptors "
                     "generation=%" G_GUINT64_FORMAT " buffer=%u acquire=%d release=%d",
                     generation_id,
                     buffer_index,
                     acquire_sync_fd,
-                    release_syncobj_fd);
+                    release_fd);
         return FALSE;
     }
     if (!buffer->has_vk_image || buffer->vk_image.image == VK_NULL_HANDLE) {
-        close(acquire_sync_fd);
-        signal_release_syncobj_fd(generation->drm_fd,
-                                  release_syncobj_fd,
-                                  generation_id,
-                                  buffer_index,
-                                  "shadow-copy-missing-import");
-        close(release_syncobj_fd);
+        if (acquire_sync_fd >= 0)
+            close(acquire_sync_fd);
+        finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                       buffer_index, "shadow-copy-missing-import");
+        close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
@@ -1239,11 +1186,9 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     };
 
     /*
-     * This runs on the GTK main thread. The blitter imports the acquire
-     * sync_file into a semaphore, submits the copy with a GPU-side wait on it,
-     * and attaches the copy's completion fence to the shadow DMA-BUF and to
-     * the release syncobj, so nothing here waits for the producer's GPU work.
-     * Both fds are owned by the blitter from this point on.
+     * The blitter imports the acquire on the GPU or checks the signaled
+     * fence after GLib wakes the main loop. An already completed frame
+     * needs no acquire FD. The copy fence orders GDK reads and slot reuse.
      */
     ww_vk_blitter_tick_pending_destroys(&self->vk_blitter);
     const int blit_rc = ww_vk_blitter_blit(&self->vk_blitter,
@@ -1251,11 +1196,11 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
                                            generation->width,
                                            generation->height,
                                            acquire_sync_fd,
-                                           release_syncobj_fd,
-                                           &blitter_release_ops,
+                                           release_fd,
+                                           blitter_finish_release,
                                            &release_context);
     acquire_sync_fd = -1;
-    release_syncobj_fd = -1;
+    release_fd = -1;
     if (blit_rc < 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,

@@ -1415,11 +1415,6 @@ struct WebFrameRing
     {
         clear_images();
 
-        if (!gpu.render_node[0]) {
-            g_warning("VividWebProducer: resolved GPU has no DRM render node");
-            return false;
-        }
-
         vulkan_ready = vulkan.ensure(gpu, next_request);
         if (!vulkan_ready)
             return false;

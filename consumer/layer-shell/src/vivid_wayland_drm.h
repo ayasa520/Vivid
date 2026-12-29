@@ -17,10 +17,8 @@ typedef struct {
 } VividWaylandGpuIdentity;
 
 bool vivid_wayland_fourcc_supported(uint32_t fourcc);
-void vivid_wayland_signal_release_syncobj(int drm_fd, int syncobj_fd, const char* context);
-bool vivid_wayland_finish_release(int drm_fd, int syncobj_fd, int sync_file_fd, const char* context);
-bool vivid_wayland_release_syncobj_supported(const char* render_node,
-                                             const char* context);
+void vivid_wayland_signal_release(int drm_fd, int token_fd, const char* context);
+bool vivid_wayland_finish_release(int drm_fd, int token_fd, int sync_file_fd, const char* context);
 void vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity);
 void vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ...);
 

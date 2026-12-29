@@ -166,9 +166,14 @@ consumer_dmabuf_caps_parse_sync_caps(VividConsumerDmaBufCaps* caps, JsonObject* 
         const gchar* cap = json_node_get_string(node);
         if (g_strcmp0(cap, "implicit") == 0) {
             caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_IMPLICIT;
-        } else if (g_strcmp0(cap, "explicit-sync-fd") == 0) {
-            caps->sync_explicit_acquire = TRUE;
-        } else if (g_strcmp0(cap, "drm-syncobj-release") == 0 || g_strcmp0(cap, "release-syncobj") == 0 ||
+        } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD) == 0) {
+            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD;
+        } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY) == 0) {
+            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY;
+        } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE) == 0) {
+            caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+        } else if (g_strcmp0(cap, VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ) == 0 ||
+                   g_strcmp0(cap, "release-syncobj") == 0 ||
                    g_strcmp0(cap, "syncobj-binary") == 0) {
             caps->peer_caps.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
         } else if (g_strcmp0(cap, "syncobj-timeline") == 0) {
@@ -612,18 +617,14 @@ vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error)
         return NULL;
     }
 
-    if (!caps->sync_explicit_acquire ||
-        (caps->peer_caps.sync_caps & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY) == 0) {
-        vivid_set_buffer_error(
-            error,
-            "consumer backend=%s dmabufCaps.version=%u lacks required "
-            "explicit acquire sync_file and drm_syncobj release support "
-            "syncCaps=0x%x explicitAcquire=%s releaseSyncobj=%s",
-            caps->backend && *caps->backend ? caps->backend : "(unknown)",
-            version,
-            caps->peer_caps.sync_caps,
-            caps->sync_explicit_acquire ? "true" : "false",
-            (caps->peer_caps.sync_caps & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY) ? "true" : "false");
+    const guint32 sync = caps->peer_caps.sync_caps;
+    if (!(sync & VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD) ||
+        !(sync & (VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY | VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE))) {
+        vivid_set_buffer_error(error,
+                               "consumer backend=%s dmabufCaps.version=%u requires explicit-sync-fd "
+                               "and drm-syncobj-release or sync-file-release (syncCaps=0x%x)",
+                               caps->backend && *caps->backend ? caps->backend : "(unknown)",
+                               version, sync);
         return NULL;
     }
 

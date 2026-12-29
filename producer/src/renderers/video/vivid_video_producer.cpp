@@ -11,6 +11,7 @@
 #include "vivid_video_vulkan_backend.hpp"
 #include "Video/Decode.hpp"
 
+#include <gio/gio.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
@@ -1636,6 +1637,14 @@ gboolean
 vivid_video_producer_next_frame(VividVideoProducer*      self,
                                  VividVideoProducerFrame* out_frame)
 {
+    return vivid_video_producer_next_frame_with_error(self, out_frame, nullptr);
+}
+
+gboolean
+vivid_video_producer_next_frame_with_error(VividVideoProducer*      self,
+                                            VividVideoProducerFrame* out_frame,
+                                            GError**                 error)
+{
     g_return_val_if_fail(self != nullptr, FALSE);
     g_return_val_if_fail(out_frame != nullptr, FALSE);
 
@@ -1694,6 +1703,12 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
     const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
     gst_sample_unref(latest_sample);
     if (!uploaded) {
+        // Switching decoders retains the Vulkan pool. A failed completion
+        // belongs to that pool, so even the first frame needs a new worker.
+        if (const char* failure = self->vulkan.upload_failure()) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, failure);
+            return FALSE;
+        }
         retry_first_frame(self);
         return FALSE;
     }

@@ -12,8 +12,8 @@
  * the imported image to a shadow on the host queue. Qt samples the optimal
  * image directly. GTK imports a linear export through GDK.
  *
- * The GPU waits on the producer's acquire fence. The completion fence is
- * attached to the release syncobj for slot reuse and to the shadow DMA-BUF
+ * Acquire is either complete or imported as a GPU wait. The completion
+ * fence goes to the producer for slot reuse and to the shadow DMA-BUF
  * when exported. A small command ring allows copies to overlap without
  * stalling the UI or render thread. A full ring drops the incoming frame
  * and releases the source slot.
@@ -57,6 +57,9 @@ typedef struct ww_vk_blit_slot {
     VkCommandPool   pool;
     VkCommandBuffer cb;
     VkFence         fence;
+    /* Owned until the slot retires. A successful VkFence SYNC_FD export
+     * resets the fence, so waiting on the VkFence itself would never finish. */
+    int completion_fd;
     /* True while a submission that signals `fence` may still be executing. */
     bool armed;
 
@@ -70,9 +73,8 @@ typedef struct ww_vk_blit_slot {
      * for the still-pending copy. We ioctl-import it into the shadow
      * dmabuf's dma_resv as a DMA_BUF_SYNC_WRITE fence (GSK's later sample
      * submission then waits for the copy via kernel implicit DMA-BUF sync,
-     * the pattern in gsk/gpu/gskgpudownloadop.c) and into the daemon's
-     * release syncobj (the producer's release gate opens when the copy is
-     * done). SYNC_FD export has copy transference, so the semaphore is
+     * the pattern in gsk/gpu/gskgpudownloadop.c) and deliver it to the
+     * producer's release gate. SYNC_FD export has copy transference, so the semaphore is
      * reset by the export and reusable for the slot's next submission. */
     VkSemaphore export_sem;
     /* Set when a submission signaled `export_sem` but the export failed, so
@@ -106,7 +108,6 @@ typedef struct ww_vk_blitter {
      * relay path was never used. Required only for DMABUF_RELAY. */
     PFN_vkGetMemoryFdKHR            vkGetMemoryFdKHR;
     PFN_vkGetImageSubresourceLayout vkGetImageSubresourceLayout;
-    PFN_vkGetSemaphoreFdKHR         vkGetSemaphoreFdKHR;
 
     ww_vk_blit_slot_t ring[WW_VK_BLIT_RING_SIZE];
     /* Index of the slot the next blit will use; always the oldest one. */
@@ -221,25 +222,13 @@ int ww_vk_blitter_get_export(const ww_vk_blitter_t* b, int* out_fd, uint32_t* ou
                              uint64_t* out_modifier);
 
 /*
- * Host callbacks through which the blitter hands the source DMA-BUF back to
- * the daemon. Both receive the release syncobj fd owned by the caller of
- * ww_vk_blitter_blit; neither closes it.
- *
- * `signal_release` signals the syncobj from the host. The blitter uses it
- * when no GPU work references the source image (frame dropped, failure
- * before submit) and as the fallback after a bounded CPU wait when the
- * copy's completion could not be exported as a sync_file.
- *
- * `import_release_sync_file` attaches `sync_file_fd` (the pending copy's
- * completion fence) to the syncobj, so the daemon's release wait completes
- * on the GPU without this thread waiting. It must not close `sync_file_fd`.
- * Return 0 on success, negative errno on failure; on failure the blitter
- * falls back to the bounded wait plus `signal_release`.
+ * Return a source slot to the producer through the negotiated transport.
+ * The callback borrows both descriptors. A real sync_file describes the
+ * pending copy. -1 means no GPU work remains (including a skipped frame).
+ * If attaching a pending fence fails, the blitter can retry with -1 only
+ * after a successful bounded wait for actual GPU completion.
  */
-typedef struct ww_vk_blit_release_ops {
-    int (*signal_release)(int release_syncobj_fd, void* user_data);
-    int (*import_release_sync_file)(int release_syncobj_fd, int sync_file_fd, void* user_data);
-} ww_vk_blit_release_ops_t;
+typedef int (*ww_vk_blit_release_fn)(int token_fd, int sync_file_fd, void* user_data);
 
 typedef enum ww_vk_blit_status {
     /* The copy was submitted; the shadow will hold this frame once it lands. */
@@ -256,15 +245,17 @@ typedef enum ww_vk_blit_status {
  * releases the image back to FOREIGN/GENERAL before completing.
  *
  * `acquire_sync_fd` is the producer's explicit acquire fence; ownership
- * transfers in (it is consumed by the semaphore import or closed). The copy
- * waits for it on the GPU. Pass -1 to copy without an acquire wait.
+ * transfers in (it is consumed by the semaphore import or closed). With
+ * no GPU import support, dispatch after the FD becomes readable. The
+ * blitter then checks the fence status without blocking. Pass -1 if the
+ * frame is already known to be complete.
  *
- * `release_syncobj_fd` ownership transfers in: the blitter routes it through
- * `release_ops` (see above) and always closes it before returning. Pass -1
- * if the caller has no syncobj to release.
+ * `release_token_fd` ownership transfers in: the blitter routes it through
+ * `release` (see above) and always closes it before returning. Pass -1
+ * if the caller has no token to release.
  *
- * Never blocks on GPU progress unless sync_file export is unavailable on
- * this driver. The caller must keep `imported` alive until
+ * A bounded CPU wait is needed only if exporting or delivering the
+ * completion fence fails. The caller must keep `imported` alive until
  * ww_vk_blitter_drain() has returned successfully or the blitter is shut
  * down, because the submission may still be executing when this returns.
  *
@@ -272,8 +263,8 @@ typedef enum ww_vk_blit_status {
  * errno on failure.
  */
 int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_t h,
-                       int acquire_sync_fd, int release_syncobj_fd,
-                       const ww_vk_blit_release_ops_t* release_ops, void* release_user_data);
+                       int acquire_sync_fd, int release_token_fd,
+                       ww_vk_blit_release_fn release, void* release_user_data);
 
 /*
  * Wait until every in-flight copy has completed, bounded by `timeout_ns`.

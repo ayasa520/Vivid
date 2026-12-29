@@ -392,7 +392,7 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
         HASH_TEXT(vivid_scene_shader_source(renderer->use_library_shaders));
     if (vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-assets-directory"))
         HASH_TEXT(renderer->resolved_assets_directory);
-    HASH_TEXT(renderer->resolved_gpu.render_node);
+    HASH_TEXT(renderer->resolved_gpu.selector);
     g_checksum_update(checksum,
                       renderer->resolved_gpu.uuid,
                       sizeof(renderer->resolved_gpu.uuid));
@@ -1406,7 +1406,7 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
             memory_source);
         vivid_renderer_wire_write_u32(
             payload + VIVID_RENDERER_NEGOTIATE_BUFFERS_SYNC_MODE_OFFSET,
-            VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE);
+            caps->sync_caps);
         vivid_renderer_wire_write_u64(
             payload + VIVID_RENDERER_NEGOTIATE_BUFFERS_MODIFIER_OFFSET,
             modifier);
@@ -1774,6 +1774,59 @@ renderer_signal_point(VividProducerRenderer* renderer,
     return vivid_renderer_process_signal_release_point(renderer->process,
                                                        release_point,
                                                        error);
+}
+
+typedef struct
+{
+    VividProducerRenderer* renderer;
+    guint64 instance_id;
+    guint64 point;
+} FailedRelease;
+
+static gboolean
+retire_failed_pool(gpointer data)
+{
+    FailedRelease* failure = data;
+    VividProducerRenderer* renderer = failure->renderer;
+    /* The control thread may already have retired or replaced this pool
+     * while the reaper waited. A late failure must never stop the new one. */
+    g_mutex_lock(&renderer->release_lock);
+    const gboolean outstanding = renderer->process &&
+        vivid_renderer_process_instance_id(renderer->process) == failure->instance_id &&
+        renderer->last_signaled_release_point < failure->point;
+    g_mutex_unlock(&renderer->release_lock);
+    if (outstanding) {
+        g_autoptr(GError) error = NULL;
+        if (!vivid_producer_renderer_invalidate_dmabuf_pool(renderer,
+                "consumer did not complete its frame release", &error))
+            g_warning("VividProducerRenderer: cannot retire pool after release failure: %s",
+                      error->message);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+failed_release_free(gpointer data)
+{
+    FailedRelease* failure = data;
+    vivid_producer_renderer_free(failure->renderer);
+    g_free(failure);
+}
+
+void
+vivid_producer_renderer_fail_frame_release(VividProducerRenderer* renderer,
+                                           guint64 renderer_instance_id,
+                                           guint64 release_point)
+{
+    /* Quiescing and UNBIND are main-loop operations. Let the reaper keep
+     * servicing other routes while the failed pool follows that barrier. */
+    FailedRelease* failure = g_new(FailedRelease, 1);
+    *failure = (FailedRelease) {
+        .renderer = vivid_producer_renderer_ref(renderer),
+        .instance_id = renderer_instance_id,
+        .point = release_point,
+    };
+    g_idle_add_full(G_PRIORITY_DEFAULT, retire_failed_pool, failure, failed_release_free);
 }
 
 gboolean

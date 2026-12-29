@@ -45,6 +45,7 @@ typedef struct {
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd;
     /* EGL_ANDROID_native_fence_sync is exposed by the display, so a fence
      * inserted after the shadow draw can be exported as a sync_file. */
+    bool native_fence_import;
     bool native_fence_export;
     bool native_fence_export_logged;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;

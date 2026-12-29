@@ -200,6 +200,12 @@ def _parse_messages(
         if fd_rule == "exact":
             fd_count = int(fds["count"])
             fd_max = fd_count
+        elif fd_rule == "unless-flag":
+            field = field_by_name.get(fds["field"])
+            if field is None or field.type != "u32" or not constants.get(fds["mask"]):
+                raise ValueError(f"invalid conditional FD field or mask for {name}")
+            fd_fields = (field.name, fds["mask"])
+            fd_max = 1
         elif fd_rule == "product":
             fd_fields = tuple(fds["fields"])
             if not fd_fields:
@@ -335,6 +341,12 @@ def _emit_fd_case(message: WireMessage) -> list[str]:
         ]
 
     fields = {field.name: field for field in message.fields}
+    if message.fd_rule == "unless-flag":
+        field, mask = message.fd_fields
+        return [
+            f"    case VIVID_RENDERER_MSG_{token}:",
+            f"        return n_fds == (({_read_expr(fields[field])} & VIVID_RENDERER_{mask}) ? 0u : 1u);",
+        ]
     lines = [
         f"    case VIVID_RENDERER_MSG_{token}: {{",
         "        size_t expected = 1u;",
@@ -635,9 +647,8 @@ def emit_renderer_c(spec: dict[str, Any]) -> str:
     lines.extend(
         [
             "/*",
-            " * SCM_RIGHTS cardinality is part of the wire contract. BIND_BUFFERS is",
-            " * the only dynamic case: one moved descriptor is required for every",
-            " * serialized buffer/plane tuple. This check runs while all received FDs",
+            " * SCM_RIGHTS cardinality depends on the buffer/plane count for a pool",
+            " * and on the acquire flag for a frame. Check while all received FDs",
             " * still have a single temporary owner, allowing the caller to close the",
             " * whole set atomically on any mismatch.",
             " */",
@@ -705,6 +716,8 @@ def emit_renderer_docs(spec: dict[str, Any]) -> str:
     for message in messages:
         if message.fd_rule == "exact":
             fd_rule = f"exactly {message.fd_count}"
+        elif message.fd_rule == "unless-flag":
+            fd_rule = f"1 unless `{message.fd_fields[1]}` is set, then 0"
         else:
             fd_rule = " × ".join(f"`{field}`" for field in message.fd_fields)
         lines.append(

@@ -17,7 +17,9 @@
  *   VK_EXT_queue_family_foreign
  *   VK_KHR_image_format_list (Vulkan 1.1)
  *   VK_EXT_image_drm_format_modifier
- *   VK_KHR_external_semaphore_fd
+ *
+ * SYNC_FD import/export are optional. The blitter prefers a semaphore,
+ * then an exportable fence, then a bounded host completion wait.
  *
  * All Vulkan entry points are resolved at runtime: the loader prefers a
  * host-provided vkGetInstanceProcAddr callback when available, and
@@ -72,6 +74,8 @@ typedef struct ww_vk_backend {
     /* Extension functions. */
     PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR;
     PFN_vkImportSemaphoreFdKHR     vkImportSemaphoreFdKHR;
+    PFN_vkGetSemaphoreFdKHR        vkGetSemaphoreFdKHR;
+    PFN_vkGetFenceFdKHR            vkGetFenceFdKHR;
 
     /* Instance-level functions used for diagnostics. Resolved via
      * vkGetInstanceProcAddr(instance, ...). */

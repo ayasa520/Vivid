@@ -21,6 +21,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 constexpr guint64 VIVID_VIDEO_DMABUF_MODIFIER = DRM_FORMAT_MOD_LINEAR;
@@ -176,6 +177,7 @@ struct VividVideoVulkanBackend
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
     VividVulkanDmaBufImporter importer {};
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
+    PFN_vkGetFenceFdKHR get_fence_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr
     };
@@ -188,6 +190,8 @@ struct VividVideoVulkanBackend
         VkFence fence { VK_NULL_HANDLE };
         VkSemaphore acquire { VK_NULL_HANDLE };
         bool pending { false };
+        int completion_fd { -1 };
+        std::string failure;
 
         bool wait(VkDevice device);
     };
@@ -246,6 +250,7 @@ struct VividVideoVulkanBackend
     VividVideoVulkanExportImage& in_progress_image();
     guint32 in_progress_buffer_index() const { return in_progress_index; }
     void mark_frame_ready();
+    const char* upload_failure() const;
 
     const auto& export_images() const { return images; }
     guint32 drm_fourcc() const { return target_fourcc; }

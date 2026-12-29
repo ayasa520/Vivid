@@ -73,6 +73,18 @@ gnome.generate_gir(
   install_dir_typelib: display_consumer_typelib_install_dir,
 )
 
+vivid_frame_sync_test = executable(
+  'vivid_frame_sync_test',
+  files('../../../common/tests/vivid_frame_sync_test.c'),
+  include_directories: [
+    include_directories('../../../common'),
+    vivid_display_protocol_inc,
+  ],
+  dependencies: vivid_display_consumer_deps,
+  link_with: [vivid_display_consumer_lib, vivid_display_protocol_lib],
+)
+test('vivid_frame_sync', vivid_frame_sync_test)
+
 vivid_display_consumer_receiver_test = executable(
   'vivid_display_consumer_receiver_test',
   files(

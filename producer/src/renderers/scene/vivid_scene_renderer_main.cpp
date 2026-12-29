@@ -174,7 +174,7 @@ bool configure_scene(SceneWorker* worker, GError** error)
         worker->gfx_postprocessing,
         worker->gfx_antialiasing,
         worker->gfx_texture_resolution,
-        worker->common.render_node,
+        worker->common.gpu.selector,
         &worker->common.gpu);
     if (configured)
         vivid_scene_producer_set_playing(worker->producer, worker->playing);
@@ -233,7 +233,7 @@ bool publish_scene_caps(SceneWorker* worker,
     LOG_INFO("VividSceneRenderer: publishing %u GPU-filtered DMA-BUF capabilities "
               "render-node=%s memory-hints=0x%x",
               gpu.scene_dmabuf_n_caps,
-              worker->common.render_node,
+              worker->common.gpu.selector,
               memory_hints);
     return vivid_renderer_worker_common_publish_handshake(
         &worker->common,

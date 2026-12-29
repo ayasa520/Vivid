@@ -191,11 +191,11 @@ find_render_node(const VkPhysicalDeviceDrmPropertiesEXT*         drm,
 }
 
 static gint
-compare_gpu_devices_by_render_node(gconstpointer left, gconstpointer right)
+compare_gpu_devices_by_selector(gconstpointer left, gconstpointer right)
 {
     const VividGpuDevice* lhs = left;
     const VividGpuDevice* rhs = right;
-    return g_strcmp0(lhs->render_node, rhs->render_node);
+    return g_strcmp0(lhs->selector, rhs->selector);
 }
 
 typedef struct {
@@ -480,6 +480,31 @@ uuid_is_zero(const guint8* uuid)
     return memcmp(uuid, zeros, VIVID_GPU_DEVICE_UUID_BYTES) == 0;
 }
 
+gchar*
+vivid_gpu_uuid_selector(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES])
+{
+    if (uuid_is_zero(uuid))
+        return NULL;
+
+    GString* selector = g_string_new("uuid:");
+    for (guint i = 0; i < VIVID_GPU_DEVICE_UUID_BYTES; i++)
+        g_string_append_printf(selector, "%02x", uuid[i]);
+    return g_string_free(selector, FALSE);
+}
+
+static gboolean
+gpu_matches_selector(const VividGpuDevice* gpu, const gchar* selector)
+{
+    if (g_str_equal(gpu->selector, selector))
+        return TRUE;
+    /* A persisted UUID remains valid when a DRM node subsequently becomes
+     * visible. Keep the verified node as the preferred display label. */
+    if (!g_str_has_prefix(selector, "uuid:"))
+        return FALSE;
+    g_autofree gchar* identity = vivid_gpu_uuid_selector(gpu->uuid);
+    return g_strcmp0(identity, selector) == 0;
+}
+
 static gboolean
 uuid_equal(const guint8* left, const guint8* right)
 {
@@ -611,10 +636,10 @@ gpu_devices_add(VividGpuDeviceList* list, SceneCapsProbe* pending,
 static void
 log_gpu_device(guint index, const VividGpuDevice* device)
 {
-    g_message("VividGpuDevices: device[%u] node=%s pci=%s name=%s "
+    g_message("VividGpuDevices: device[%u] selector=%s pci=%s name=%s "
               "vendor=%s (0x%04x) discrete=%s",
               index,
-              device->render_node,
+              device->selector,
               device->pci_address[0] ? device->pci_address : "(unknown)",
               device->name,
               vivid_gpu_vendor_name(device->vendor_id),
@@ -634,7 +659,7 @@ log_gpu_device(guint index, const VividGpuDevice* device)
 
 gboolean
 vivid_gpu_devices_query(VividGpuDeviceList* out_list,
-                        const gchar*        render_node,
+                        const gchar*        selector,
                         VividGpuQuery       query)
 {
     g_return_val_if_fail(out_list != NULL, FALSE);
@@ -681,7 +706,7 @@ vivid_gpu_devices_query(VividGpuDeviceList* out_list,
         return FALSE;
     }
 
-    const gchar* requested_node = render_device_value_is_auto(render_node) ? NULL : render_node;
+    const gboolean filter = !render_device_value_is_auto(selector);
     SceneCapsProbe pending[VIVID_GPU_DEVICES_MAX] = {0};
     for (uint32_t i = 0; i < count; i++) {
         VkPhysicalDeviceDriverProperties driver_props = {
@@ -737,23 +762,27 @@ vivid_gpu_devices_query(VividGpuDeviceList* out_list,
                VIVID_GPU_DEVICE_UUID_BYTES);
 
         find_render_node(&drm_props, extensions.pci_bus_info ? &pci : NULL, &device);
-
-        /*
-         * The selected GPU must be expressible as a DRM render node because the
-         * consumer/helper side aligns itself from that protocol field. A Vulkan
-         * device without a confirmed render node cannot satisfy the end-to-end
-         * same-card invariant, so keep it out of WebUI and auto resolution.
-         */
-        if (!device.render_node[0]) {
-            g_warning("VividGpuDevices: skipping Vulkan GPU '%s' vendor=%s "
-                      "(0x%04x) because no DRM render node could be confirmed",
-                      device.name,
-                      vivid_gpu_vendor_name(device.vendor_id),
-                      device.vendor_id);
-            continue;
+        /* A DRM path is optional for Vulkan external memory. An unverified
+         * path must stay empty: guessing from the first visible render node
+         * could bind an unrelated GPU in a container or multi-device system.
+         * Require a stable UUID and the DMA-BUF transport capabilities when
+         * a PCI/DRM mapping is unavailable. */
+        if (device.render_node[0]) {
+            g_strlcpy(device.selector, device.render_node, sizeof(device.selector));
+        } else {
+            g_autofree gchar* identity = vivid_gpu_uuid_selector(device.uuid);
+            if (!identity || !extensions.external_memory_fd || !extensions.dma_buf) {
+                g_debug("VividGpuDevices: skipping '%s' without DRM mapping or "
+                        "UUID-addressable DMA-BUF support", device.name);
+                continue;
+            }
+            g_strlcpy(device.selector, identity, sizeof(device.selector));
+            g_debug("VividGpuDevices: no verified node for %s drm-properties=%d "
+                    "has-render=%d pci-properties=%d",
+                    identity, extensions.drm_properties, drm_props.hasRender, extensions.pci_bus_info);
         }
 
-        if (requested_node && !g_str_equal(device.render_node, requested_node))
+        if (filter && !gpu_matches_selector(&device, selector))
             continue;
 
         gpu_devices_add(out_list, pending, &device, (SceneCapsProbe){gpus[i], extensions});
@@ -769,7 +798,7 @@ vivid_gpu_devices_query(VividGpuDeviceList* out_list,
     qsort(out_list->devices,
           out_list->n_devices,
           sizeof(out_list->devices[0]),
-          compare_gpu_devices_by_render_node);
+          compare_gpu_devices_by_selector);
 
     if (out_list->n_devices == 0) {
         g_warning("VividGpuDevices: Vulkan reported devices but none is usable");
@@ -804,8 +833,7 @@ vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
 
     if (!render_device_value_is_auto(render_device_value)) {
         for (guint i = 0; i < list->n_devices; i++) {
-            if (list->devices[i].render_node[0] &&
-                g_strcmp0(list->devices[i].render_node, render_device_value) == 0) {
+            if (gpu_matches_selector(&list->devices[i], render_device_value)) {
                 *out_device = list->devices[i];
                 return TRUE;
             }

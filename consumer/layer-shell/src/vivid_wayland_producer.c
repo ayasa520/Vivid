@@ -563,9 +563,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
     generation.modifier = json_u64(object, VIVID_JSON_BIND_BUFFERS_MODIFIER,
                                    VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID);
     generation.planes_per_buffer = json_u32(object, VIVID_JSON_BIND_BUFFERS_PLANES_PER_BUFFER, 0);
-    const char* render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, "");
-    if (!*render_node)
-        render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
+    const char* release_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE,
+        json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, ""));
     vivid_wayland_strlcpy(generation.presentation_path,
                           json_str(object, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH, ""),
                           sizeof(generation.presentation_path));
@@ -598,11 +597,11 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         vivid_wayland_producer_send_bind_failed(app, &generation, 1, message);
         return;
     }
-    generation.drm_fd = vivid_drm_sync_open(render_node);
-    if (generation.drm_fd < 0) {
+    const char* mode = json_str(object, VIVID_JSON_BIND_BUFFERS_SYNC_MODE, "");
+    if (vivid_frame_sync_bind(mode, release_node, &generation.drm_fd) < 0) {
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(
-            app, &generation, 1, "producer render node cannot import and signal release syncobjs");
+            app, &generation, 1, "unsupported frame synchronization mode");
         return;
     }
 
@@ -668,7 +667,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
     output->generation = generation;
     vivid_wayland_log(
         "bound output=%u generation=%llu size=%dx%d fourcc=0x%08x modifier=0x%016llx "
-        "planes=%u buffers=%u presentation=%s producer-render-node=%s",
+        "planes=%u buffers=%u presentation=%s release-node=%s",
         generation.output_id,
         (unsigned long long)generation.id,
         generation.width,
@@ -678,7 +677,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         generation.planes_per_buffer,
         generation.n_buffers,
         generation.presentation_path,
-        render_node);
+        release_node);
 }
 
 static uint32_t
@@ -760,15 +759,7 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         close_recv_fds(state);
         return;
     }
-    if (!state || state->n_fds != VIVID_DISPLAY_FRAME_READY_FD_COUNT) {
-        vivid_wayland_warn("FRAME_READY invalid explicit sync fd count=%zu expected=%zu",
-                           state ? state->n_fds : 0,
-                           (size_t)VIVID_DISPLAY_FRAME_READY_FD_COUNT);
-        close_recv_fds(state);
-        return;
-    }
-    int acquire_fd = vivid_display_recv_state_steal_fd(state, 0);
-    int release_fd = vivid_display_recv_state_steal_fd(state, 1);
+    int acquire_fd, release_fd;
     uint32_t output_id = 0;
     uint64_t generation_id = 0;
     uint32_t buffer_index = 0;
@@ -776,9 +767,10 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     uint64_t target_time = 0;
     uint32_t flags = 0;
     if (vivid_display_frame_ready_body_read(body, body_len, &output_id, &generation_id,
-                                            &buffer_index, &sequence, &target_time, &flags) < 0) {
-        vivid_wayland_close_fd(&acquire_fd);
-        vivid_wayland_close_fd(&release_fd);
+                                            &buffer_index, &sequence, &target_time, &flags) < 0 ||
+        vivid_frame_sync_take(state, flags, &acquire_fd, &release_fd) < 0) {
+        vivid_wayland_warn("FRAME_READY invalid synchronization descriptors");
+        close_recv_fds(state);
         return;
     }
 
@@ -786,10 +778,11 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     VividWaylandGeneration* generation =
         output && output->generation.id == generation_id ? &output->generation : NULL;
     VividWaylandBoundBuffer* buffer = find_buffer(generation, buffer_index);
-    if (!buffer) {
-        if (generation)
-            vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd,
-                                                 "unknown-or-retired-generation");
+    const bool reply = (flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE) != 0;
+    if (!buffer || reply != (generation->drm_fd < 0)) {
+        if (reply || (generation && generation->drm_fd >= 0))
+            vivid_wayland_signal_release(reply ? -1 : generation->drm_fd, release_fd,
+                                         "unknown-or-retired-generation");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
@@ -798,7 +791,7 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         vivid_wayland_warn("FRAME_READY rejected before SET_CONFIG output=%u generation=%llu",
                            output_id,
                            (unsigned long long)generation_id);
-        vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd, "pending-config");
+        vivid_wayland_signal_release(generation->drm_fd, release_fd, "pending-config");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
@@ -892,7 +885,7 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
             const VividWaylandGeneration* pool = &app->outputs[i].generation;
             if (!pool->id)
                 continue;
-            const int rc = vivid_drm_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
+            const int rc = vivid_frame_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
             if (rc < 0)
                 vivid_wayland_warn("failed to release queued frames: %s", strerror(-rc));
             break;

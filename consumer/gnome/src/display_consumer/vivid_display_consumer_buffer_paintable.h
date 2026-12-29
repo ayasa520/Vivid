@@ -36,7 +36,7 @@ gboolean vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     guint64                               generation,
     guint32                               buffer_index,
     gint                                  acquire_sync_fd,
-    gint                                  release_syncobj_fd,
+    gint                                  release_fd,
     GError**                              error);
 
 void vivid_display_consumer_buffer_paintable_set_config(

@@ -135,7 +135,7 @@ bool configure_web(WebWorker* worker, GError** error)
         worker->volume,
         worker->content_fit,
         worker->fps,
-        worker->common.render_node,
+        worker->common.gpu.selector,
         &worker->common.gpu);
     if (configured)
         vivid_web_producer_set_playing(worker->producer, worker->playing);

@@ -1,4 +1,5 @@
 #include "vivid_renderer_process.h"
+#include "vivid_renderer_sync.h"
 
 #include <gio/gio.h>
 #include <glib-unix.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <xf86drm.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -63,6 +65,7 @@ struct _VividRendererProcess
     gint timeline_fd;
     gint timeline_drm_fd;
     guint32 timeline_handle;
+    guint64 counter_point;
     VividRendererProcessFrame frames[VIVID_RENDERER_MAX_POOL_BUFFERS];
     guint frame_head;
     guint frame_count;
@@ -409,8 +412,10 @@ store_ready(VividRendererProcess* process, const VividRendererPacket* packet)
     g_autofree gchar* render_node = g_strndup(
         (const gchar*)packet->payload + VIVID_RENDERER_READY_FIXED_BYTES,
         render_node_length);
+    /* An explicit node must match exactly. With UUID-only INIT, READY may
+     * describe a node visible only to the worker. Its UUID must still match. */
     if (!process->expected_render_node ||
-        g_strcmp0(render_node, process->expected_render_node) != 0 ||
+        (*process->expected_render_node && !g_str_equal(render_node, process->expected_render_node)) ||
         memcmp(packet->payload + VIVID_RENDERER_READY_DEVICE_UUID_OFFSET,
                process->expected_device_uuid,
                VIVID_RENDERER_UUID_BYTES) != 0) {
@@ -428,8 +433,9 @@ store_ready(VividRendererProcess* process, const VividRendererPacket* packet)
         packet->payload + VIVID_RENDERER_READY_DRM_RENDER_MINOR_OFFSET);
     g_free(process->actual_render_node);
     process->actual_render_node = g_steal_pointer(&render_node);
-    return process->actual_drm_render_major != 0 ||
-        process->actual_drm_render_minor != 0;
+    /* A reported node and its device numbers must occur together. */
+    return (*process->actual_render_node != '\0') ==
+        (process->actual_drm_render_major != 0 || process->actual_drm_render_minor != 0);
 }
 
 static gboolean
@@ -439,8 +445,8 @@ store_format_caps(VividRendererProcess* process,
     VividRendererProcessFormatCaps caps = {
         .memory_hints = vivid_renderer_wire_read_u32(
             packet->payload + VIVID_RENDERER_FORMAT_CAPS_MEMORY_HINTS_OFFSET),
-        .sync_caps = vivid_renderer_wire_read_u32(
-            packet->payload + VIVID_RENDERER_FORMAT_CAPS_SYNC_CAPS_OFFSET),
+        .sync_caps = vivid_renderer_sync_mode_from_caps(vivid_renderer_wire_read_u32(
+            packet->payload + VIVID_RENDERER_FORMAT_CAPS_SYNC_CAPS_OFFSET)),
         .color_caps = vivid_renderer_wire_read_u32(
             packet->payload + VIVID_RENDERER_FORMAT_CAPS_COLOR_CAPS_OFFSET),
         .relay_modes = vivid_renderer_wire_read_u32(
@@ -459,7 +465,7 @@ store_format_caps(VividRendererProcess* process,
     if (caps.n_caps == 0 || caps.n_caps > VIVID_RENDERER_MAX_FORMAT_CAPS ||
         caps.pool_size_min == 0 || caps.pool_size_min > caps.pool_size_max ||
         caps.pool_size_max > VIVID_RENDERER_MAX_POOL_BUFFERS ||
-        (caps.sync_caps & VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE) == 0) {
+        !caps.sync_caps) {
         return FALSE;
     }
     for (guint32 i = 0; i < caps.n_caps; i++) {
@@ -487,12 +493,27 @@ static gboolean
 store_release_timeline(VividRendererProcess* process,
                        VividRendererPacket* packet)
 {
-    if (!process->actual_render_node || process->timeline_handle != 0)
+    if (!process->actual_render_node || !process->format_caps_seen || process->timeline_fd >= 0)
         return FALSE;
     gint timeline_fd = vivid_renderer_packet_steal_fd(packet, 0);
     if (timeline_fd < 0)
         return FALSE;
-    const gint drm_fd = open(process->actual_render_node, O_RDWR | O_CLOEXEC);
+    if (process->format_caps.sync_caps & VIVID_RENDERER_SYNC_CAP_EVENTFD_TIMELINE) {
+        const gint flags = fcntl(timeline_fd, F_GETFL);
+        if (flags < 0 || !(flags & O_NONBLOCK)) {
+            close(timeline_fd);
+            return FALSE;
+        }
+        process->timeline_fd = timeline_fd;
+        process->counter_point = 0;
+        return TRUE;
+    }
+    /* Never try to open a worker-local path learned from READY. */
+    if (!*process->expected_render_node) {
+        close(timeline_fd);
+        return FALSE;
+    }
+    const gint drm_fd = open(process->expected_render_node, O_RDWR | O_CLOEXEC);
     if (drm_fd < 0) {
         close(timeline_fd);
         return FALSE;
@@ -635,7 +656,10 @@ store_frame(VividRendererProcess* process, VividRendererPacket* packet)
     };
     if (frame->pool_generation != process->pool.generation ||
         frame->buffer_index >= process->pool.n_buffers ||
-        frame->acquire_sync_fd < 0 ||
+        (frame->flags & ~VIVID_RENDERER_FRAME_ACQUIRE_READY) ||
+        ((frame->flags & VIVID_RENDERER_FRAME_ACQUIRE_READY) &&
+         !(process->format_caps.sync_caps & VIVID_RENDERER_SYNC_CAP_ACQUIRE_READY)) ||
+        ((frame->acquire_sync_fd < 0) != !!(frame->flags & VIVID_RENDERER_FRAME_ACQUIRE_READY)) ||
         frame->sequence <= process->last_frame_sequence ||
         frame->release_point <= process->last_release_point) {
         vivid_renderer_process_frame_clear(frame);
@@ -1395,7 +1419,9 @@ vivid_renderer_process_send_init(VividRendererProcess* process,
     if (!vivid_renderer_payload_length_valid(VIVID_RENDERER_MSG_INIT,
                                              bytes,
                                              payload_length) ||
-        render_node_length == 0) {
+        (!render_node_length &&
+         memcmp(bytes + VIVID_RENDERER_INIT_EXPECTED_DEVICE_UUID_OFFSET,
+                (const guint8[VIVID_RENDERER_UUID_BYTES]){0}, VIVID_RENDERER_UUID_BYTES) == 0)) {
         g_set_error_literal(error,
                             G_IO_ERROR,
                             G_IO_ERROR_INVALID_DATA,
@@ -1749,9 +1775,22 @@ vivid_renderer_process_signal_release_point(VividRendererProcess* process,
     guint32 handle = process->timeline_handle;
     const gint drm_fd = process->timeline_drm_fd;
     errno = 0;
-    const gint result = handle != 0 && drm_fd >= 0
-        ? drmSyncobjTimelineSignal(drm_fd, &handle, &release_point, 1)
-        : -1;
+    gint result = -1;
+    if (handle != 0 && drm_fd >= 0) {
+        result = drmSyncobjTimelineSignal(drm_fd, &handle, &release_point, 1);
+    } else if (process->timeline_fd >= 0) {
+        /* The renderer has already merged out-of-order completions into a
+         * contiguous prefix. eventfd adds writes, so send only the increment.
+         * A final unbind may repeat the same high-water mark. */
+        result = 0;
+        if (release_point > process->counter_point) {
+            do {
+                result = eventfd_write(process->timeline_fd, release_point - process->counter_point);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0)
+                process->counter_point = release_point;
+        }
+    }
     const gint saved_errno = errno != 0 ? errno : EINVAL;
     g_mutex_unlock(&process->timeline_lock);
     if (result == 0)

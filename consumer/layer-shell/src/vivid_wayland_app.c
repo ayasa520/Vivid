@@ -5,6 +5,7 @@
 #include "vivid_wayland_input.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
+#include "../../../common/vivid_sync_file.h"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -96,9 +97,7 @@ vivid_wayland_output_discard_frame(VividWaylandOutput* output, const char* reaso
 {
     if (!output->pending_buffer)
         return;
-    vivid_wayland_signal_release_syncobj(output->generation.drm_fd,
-                                        output->pending_release_fd,
-                                        reason);
+    vivid_wayland_signal_release(output->generation.drm_fd, output->pending_release_fd, reason);
     vivid_wayland_close_fd(&output->pending_acquire_fd);
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_buffer = NULL;
@@ -313,8 +312,12 @@ vivid_wayland_output_commit_swap(VividWaylandOutput* output)
         output_destroy_frame_callback(output);
     }
 
-    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface)) {
+        /* No swap can run until the surface has a current context again.
+         * Leaving this set forces present_timeout_ms() to return zero. */
+        output->swap_pending = false;
         return;
+    }
 
     apply_surface_scale(output);
     if (output->pending_configure_serial && output->layer_surface) {
@@ -413,8 +416,13 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     vivid_wayland_output_ensure_egl(output);
     if (output->egl_surface == EGL_NO_SURFACE)
         return;
-    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface)) {
+        /* No draw has referenced the source. Return its slot now and
+         * remove the acquire FD from poll, since a signaled fence stays
+         * readable. A later frame will retry with the current surface. */
+        vivid_wayland_output_discard_frame(output, "make-current-failed");
         return;
+    }
 
     VividWaylandGeneration* generation = &output->generation;
     VividWaylandBoundBuffer* buffer = output->pending_buffer;
@@ -425,8 +433,16 @@ vivid_wayland_output_present(VividWaylandOutput* output)
              generation->output_id,
              (unsigned long long)generation->id,
              buffer->index);
-    bool acquired =
-        vivid_wayland_egl_wait_acquire(&output->app->egl, &output->pending_acquire_fd, context);
+    bool acquired = output->pending_acquire_fd < 0;
+    if (!acquired && output->app->egl.native_fence_import) {
+        acquired = vivid_wayland_egl_wait_acquire(&output->app->egl,
+                                                  &output->pending_acquire_fd, context);
+    } else if (!acquired) {
+        const int status = vivid_sync_file_wait(output->pending_acquire_fd, 0);
+        if (status == -ETIMEDOUT)
+            return; /* The main poll set watches this pending frame. */
+        acquired = status == 0;
+    }
     if (!acquired) {
         vivid_wayland_output_discard_frame(output, "acquire-wait-failed");
         return;
@@ -483,18 +499,10 @@ vivid_wayland_output_present(VividWaylandOutput* output)
         return;
     }
 
-    /*
-     * Hand the source slot back to the producer as soon as the GLES draw has
-     * finished reading it, but let the GPU decide when that is: the draw sits
-     * behind the producer's acquire fence, and on a GPU that is already busy
-     * with the wallpaper itself that can be tens of milliseconds. Attaching
-     * the draw's completion fence to the release syncobj keeps this
-     * single-threaded main loop free for Wayland events and the swap below.
-     * Only when no native fence can be exported do we fall back to glFinish()
-     * and a host-side signal. Never wait for compositor wl_surface.frame here:
-     * that would stall the DMA-BUF pipeline at 0–1 fps on wallpaper
-     * layer-shell surfaces.
-     */
+    /* The source is reusable when GLES finishes reading it. Forward a
+     * native draw fence through the negotiated release transport when
+     * possible. Otherwise finish the commands locally. The compositor's
+     * frame callback only controls presentation, never source ownership. */
     int draw_fence_fd = vivid_wayland_egl_export_draw_fence(&output->app->egl, context);
     bool released = false;
     if (draw_fence_fd >= 0) {
@@ -506,8 +514,8 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     }
     if (!released) {
         vivid_wayland_egl_wait_draw_idle(&output->app->egl);
-        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
-                                             "shadow-copy-complete");
+        vivid_wayland_signal_release(generation->drm_fd, output->pending_release_fd,
+                                     "shadow-copy-complete");
     }
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_buffer = NULL;
@@ -1144,7 +1152,7 @@ vivid_wayland_app_run(VividWaylandApp* app)
         }
         wl_display_flush(app->display);
 
-        struct pollfd fds[2];
+        struct pollfd fds[2 + VIVID_WAYLAND_MAX_OUTPUTS];
         nfds_t n = 0;
         fds[n].fd = wl_display_get_fd(app->display);
         fds[n].events = POLLIN;
@@ -1159,6 +1167,22 @@ vivid_wayland_app_run(VividWaylandApp* app)
                 fds[n].events |= POLLOUT;
             fds[n].revents = 0;
             n++;
+        }
+
+        /* An EGL display without native fence import can still consume a
+         * sync_file. Wait alongside Wayland and socket input, without stalling
+         * other outputs or a pending unbind on this connection. */
+        const nfds_t acquire_start = n;
+        VividWaylandOutput* waiting[VIVID_WAYLAND_MAX_OUTPUTS];
+        if (!app->egl.native_fence_import) {
+            for (uint32_t i = 0; i < app->n_outputs; ++i) {
+                VividWaylandOutput* output = &app->outputs[i];
+                if (!output->destroyed && output->pending_buffer &&
+                    output->egl_surface != EGL_NO_SURFACE && output->pending_acquire_fd >= 0) {
+                    waiting[n - acquire_start] = output;
+                    fds[n++] = (struct pollfd){ .fd = output->pending_acquire_fd, .events = POLLIN };
+                }
+            }
         }
 
         int timeout_ms = present_timeout_ms(app);
@@ -1195,6 +1219,12 @@ vivid_wayland_app_run(VividWaylandApp* app)
             vivid_wayland_error("wl_display_dispatch_pending failed");
             app->running = false;
             break;
+        }
+
+        for (nfds_t i = acquire_start; i < n; ++i) {
+            VividWaylandOutput* output = waiting[i - acquire_start];
+            if (fds[i].revents && !output->destroyed && output->pending_acquire_fd == fds[i].fd)
+                vivid_wayland_output_present(output);
         }
 
         if (producer_index >= 0) {

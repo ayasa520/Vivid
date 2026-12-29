@@ -190,6 +190,10 @@ vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void)
     json_builder_add_string_value(builder, device_uuid_text ? device_uuid_text : "");
     json_builder_set_member_name(builder, "driverUuid");
     json_builder_add_string_value(builder, driver_uuid_text ? driver_uuid_text : "");
+    json_builder_set_member_name(builder, "gpuAcquire");
+    json_builder_add_boolean_value(builder, backend.vkImportSemaphoreFdKHR != NULL);
+    json_builder_set_member_name(builder, "syncobjRelease");
+    json_builder_add_boolean_value(builder, vivid_drm_sync_supported(render_node));
     json_builder_set_member_name(builder, "supportsDeviceLocal");
     json_builder_add_boolean_value(builder, supports_device_local != 0);
     json_builder_set_member_name(builder, "wantFeatures");
@@ -235,7 +239,7 @@ release_syncobj(const gchar* render_node,
                 GError**     error)
 {
     const int fd = vivid_drm_sync_open(render_node);
-    const int rc = fd < 0 ? fd : vivid_drm_sync_release(fd, syncobj_fd, sync_file_fd);
+    const int rc = fd < 0 ? fd : vivid_frame_sync_release(fd, syncobj_fd, sync_file_fd);
     if (fd >= 0)
         close(fd);
     if (rc == 0)
@@ -249,9 +253,28 @@ release_syncobj(const gchar* render_node,
     return FALSE;
 }
 
+/* The JS helper owns the token until a frame is submitted to the blitter.
+ * Superseded, unbound and rejected frames never reach the GPU. */
+gboolean
+vivid_display_consumer_dmabuf_texture_skip_frame(const gchar* mode, const gchar* node,
+                                                 gint token_fd, GError** error)
+{
+    gint drm_fd = -1;
+    gint rc = vivid_frame_sync_bind(mode, node, &drm_fd);
+    if (rc == 0)
+        rc = vivid_frame_sync_release(drm_fd, token_fd, -1);
+    if (drm_fd >= 0)
+        close(drm_fd);
+    if (rc < 0)
+        g_set_error(error, VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR,
+                    VIVID_DISPLAY_CONSUMER_DMABUF_TEXTURE_ERROR_FAILED,
+                    "skipped frame release failed: %s", g_strerror(-rc));
+    return rc == 0;
+}
+
 /**
  * vivid_display_consumer_dmabuf_texture_signal_release_syncobj:
- * @render_node: producer render node named in BIND_BUFFERS
+ * @render_node: local DRM node for release tokens named in BIND_BUFFERS
  * @syncobj_fd: binary release syncobj fd received with FRAME_READY
  *
  * Signals the per-frame release syncobj from the host. Used when the
@@ -270,7 +293,7 @@ vivid_display_consumer_dmabuf_texture_signal_release_syncobj(const gchar* render
 
 /**
  * vivid_display_consumer_dmabuf_texture_attach_release_sync_file:
- * @render_node: producer render node named in BIND_BUFFERS
+ * @render_node: local DRM node for release tokens named in BIND_BUFFERS
  * @syncobj_fd: binary release syncobj fd received with FRAME_READY
  * @sync_file_fd: sync_file whose fence completes when the consumer's copy
  *   of the producer image has finished on the GPU; not consumed

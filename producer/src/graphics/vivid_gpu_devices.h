@@ -3,8 +3,8 @@
  *
  * Single source of truth for GPU device selection across the producer stack.
  *
- * The user-visible device identity is a DRM render node path such as
- * "/dev/dri/renderD128" (or "auto"). The internal identity used to pick the
+ * The configurable selector is a verified DRM path, a Vulkan UUID when
+ * no node can be verified, or "auto". The identity used to pick the
  * exact Vulkan physical device includes the deviceUUID and driverUUID. Multiple
  * Vulkan drivers can expose the same render node. The decoder route (NVDEC vs VA) is
  * derived from the Vulkan vendorID instead of being a separate user-facing knob.
@@ -50,6 +50,8 @@ typedef struct
 {
     /* DRM render node verified by device numbers or an exact PCI address. */
     gchar    render_node[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
+    /* Never pass a UUID selector to a DRM, GBM or decoder API as a path. */
+    gchar    selector[VIVID_GPU_DEVICE_RENDER_NODE_MAX];
     gchar    name[VIVID_GPU_DEVICE_NAME_MAX];
     gchar    pci_address[VIVID_GPU_DEVICE_PCI_ADDRESS_MAX];
     guint32  vendor_id;
@@ -85,7 +87,7 @@ gboolean vivid_gpu_devices_enumerate(VividGpuDeviceList* out_list);
 /*
  * Resolve a configured render-device value against an enumerated list.
  * NULL/""/"auto" picks the first discrete device, else the first device.
- * Any other value must match a render node. Unknown explicit values fail
+ * Any other value must match a selector. Unknown explicit values fail
  * instead of falling back to another GPU, preserving the same-card invariant.
  */
 gboolean vivid_gpu_devices_resolve(const VividGpuDeviceList* list,
@@ -98,10 +100,13 @@ typedef enum {
     VIVID_GPU_QUERY_SCENE_CAPS = 1 << 1,
 } VividGpuQuery;
 
-/* NULL or "auto" includes all render nodes. Workers only need their assigned
- * node, and only the scene backend consumes the scene export formats. */
+/* Caller owns the result. An all-zero UUID has no usable identity. */
+gchar* vivid_gpu_uuid_selector(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
+
+/* NULL or "auto" includes all devices. Workers only need their assigned
+ * selector, and only the scene backend consumes the scene export formats. */
 gboolean vivid_gpu_devices_query(VividGpuDeviceList* out_list,
-                                 const gchar*        render_node,
+                                 const gchar*        selector,
                                  VividGpuQuery       query);
 
 /* Display names do not affect the lifetime of renderer resources. */

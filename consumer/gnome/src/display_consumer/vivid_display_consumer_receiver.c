@@ -257,13 +257,10 @@ vivid_display_consumer_receiver_drain(VividDisplayConsumerReceiver* self,
 
     /* Application shutdown runs on the receiver's main context. Complete
      * unread releases without dispatching another frame into a closing window. */
-    const int fd = vivid_drm_sync_open(render_node);
-    if (fd < 0) {
-        g_warning("Cannot open %s for pending frame releases: %s", render_node, g_strerror(-fd));
-        return;
-    }
-    const int rc = vivid_drm_sync_drain(self->socket_fd, self->recv_state, fd);
-    close(fd);
+    const int fd = render_node && *render_node ? vivid_drm_sync_open(render_node) : -1;
+    const int rc = vivid_frame_sync_drain(self->socket_fd, self->recv_state, fd);
+    if (fd >= 0)
+        close(fd);
     if (rc < 0)
         g_warning("Cannot release queued display frames: %s", g_strerror(-rc));
 }

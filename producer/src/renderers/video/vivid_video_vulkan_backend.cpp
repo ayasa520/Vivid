@@ -6,6 +6,8 @@
  */
 
 #include "vivid_video_vulkan_backend.hpp"
+#include "../../../../common/vivid_sync_file.h"
+#include "../../../../common/vivid_vulkan_sync.h"
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
 #include "Video/DmaBufTransfer.hpp"
@@ -282,6 +284,7 @@ VividVideoVulkanBackend::reset()
     downsample_probe_format = VK_FORMAT_UNDEFINED;
     downsample_format_supported = false;
     for (auto& upload : uploads) {
+        if (upload.completion_fd >= 0) close(upload.completion_fd);
         if (upload.fence) vkDestroyFence(device, upload.fence, nullptr);
         if (upload.acquire) vkDestroySemaphore(device, upload.acquire, nullptr);
         upload = {};
@@ -304,6 +307,7 @@ VividVideoVulkanBackend::reset()
     get_memory_fd = nullptr;
     importer = {};
     get_semaphore_fd = nullptr;
+    get_fence_fd = nullptr;
     get_image_drm_format_modifier_properties = nullptr;
     target_format = VK_FORMAT_R8G8B8A8_UNORM;
     target_fourcc = DRM_FORMAT_ABGR8888;
@@ -434,6 +438,9 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
     if (backend.transfer.sync_fd)
         backend.get_semaphore_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
             vkGetDeviceProcAddr(backend.device, "vkGetSemaphoreFdKHR"));
+    else if (backend.transfer.fence_fd)
+        backend.get_fence_fd = reinterpret_cast<PFN_vkGetFenceFdKHR>(
+            vkGetDeviceProcAddr(backend.device, "vkGetFenceFdKHR"));
 
     VkCommandPoolCreateInfo pool_info {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -463,7 +470,14 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         return false;
     }
 
-    const VkFenceCreateInfo fence_info { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const VkExportFenceCreateInfo export_fence {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    const VkFenceCreateInfo fence_info {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = backend.get_fence_fd ? &export_fence : nullptr,
+    };
     const VkExportSemaphoreCreateInfo export_info {
         .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
@@ -475,12 +489,19 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
     for (uint32_t i = 0; i < count; ++i) {
         auto& upload = backend.uploads[i];
         upload.command = commands[i];
+        if ((backend.get_semaphore_fd || backend.get_fence_fd) &&
+            vkCreateFence(backend.device, &fence_info, nullptr, &upload.fence) != VK_SUCCESS) {
+            backend.get_semaphore_fd = nullptr;
+            backend.get_fence_fd = nullptr;
+        }
         if (backend.get_semaphore_fd &&
-            (vkCreateFence(backend.device, &fence_info, nullptr, &upload.fence) != VK_SUCCESS ||
-             vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &upload.acquire) != VK_SUCCESS))
+            vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &upload.acquire) != VK_SUCCESS)
             backend.get_semaphore_fd = nullptr;
     }
-    if (!backend.get_semaphore_fd)
+    if (backend.get_fence_fd)
+        g_message("VividVideoProducer: exporting acquire sync_file via VkFence on gpu=%s",
+                  backend.transfer.name.c_str());
+    else if (!backend.get_semaphore_fd)
         g_message("VividVideoProducer: SYNC_FD export unavailable on gpu=%s, using synchronous uploads",
                   backend.transfer.name.c_str());
 
@@ -770,6 +791,8 @@ VividVideoVulkanBackend::probe(const VividGpuDevice& gpu_device)
         transfer.extensions.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     if (transfer.sync_fd)
         transfer.extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    else if (transfer.fence_fd)
+        transfer.extensions.push_back(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
 #ifdef WP_VIDEO_HAS_CUDA
     async_cuda_capable = query_async_cuda_capability(*this);
     if (async_cuda_capable)
@@ -1189,18 +1212,55 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
            submit_rgba_buffer(staging_buffer, acquire_fd);
 }
 
+const char*
+VividVideoVulkanBackend::upload_failure() const
+{
+    for (const auto& upload : uploads) {
+        if (!upload.failure.empty())
+            return upload.failure.c_str();
+    }
+    return nullptr;
+}
+
 bool
 VividVideoVulkanBackend::Upload::wait(VkDevice device)
 {
+    // A terminal wait error leaves the command buffer and its inputs unsafe
+    // to reuse. Only backend teardown can drain and destroy this submission.
+    if (!failure.empty())
+        return false;
     if (!pending)
         return true;
+    if (completion_fd >= 0) {
+        const int rc = vivid_sync_file_wait(completion_fd, GST_SECOND);
+        if (rc == -ETIMEDOUT) {
+            g_debug("VividVideoProducer: upload sync_file still pending, deferring slot reuse");
+            return false;
+        }
+        // Export reset the VkFence. A failed sync_file will never become
+        // successful, and waiting on the original VkFence cannot recover it.
+        close(std::exchange(completion_fd, -1));
+        pending = false;
+        if (rc < 0) {
+            failure = std::string("upload sync_file wait failed: ") + g_strerror(-rc);
+            return false;
+        }
+        return true;
+    }
     const VkResult result = vkWaitForFences(device, 1, &fence, VK_TRUE, GST_SECOND);
-    if (result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: upload fence wait failed result=%s", vk_result_name(result));
+    if (result == VK_TIMEOUT) {
+        g_debug("VividVideoProducer: upload fence still pending, deferring slot reuse");
         return false;
     }
-    if (vkResetFences(device, 1, &fence) != VK_SUCCESS)
+    if (result != VK_SUCCESS) {
+        failure = std::string("upload fence wait failed: ") + vk_result_name(result);
         return false;
+    }
+    const VkResult reset = vkResetFences(device, 1, &fence);
+    if (reset != VK_SUCCESS) {
+        failure = std::string("upload fence reset failed: ") + vk_result_name(reset);
+        return false;
+    }
     pending = false;
     return true;
 }
@@ -1243,7 +1303,7 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
     }
 #endif
 
-    const bool async = submit.signalSemaphoreCount != 0;
+    const bool async = submit.signalSemaphoreCount != 0 || (get_fence_fd && !from_cuda);
     VkResult result = vkQueueSubmit(graphics_queue, 1, &submit, async ? upload.fence : VK_NULL_HANDLE);
     if (result != VK_SUCCESS) {
         g_warning("VividVideoProducer: upload submit failed result=%s", vk_result_name(result));
@@ -1261,6 +1321,25 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
     if (from_cuda)
         ++cuda_sync.copy_value;
 #endif
+    if (get_fence_fd) {
+        // A successful SYNC_FD export resets the Vulkan fence. Retain the
+        // original sync_file for staging/command reuse and give the worker
+        // a duplicate. VK_SUCCESS with -1 means the work already completed.
+        int fd = -1;
+        result = vivid_vk_export_fence(get_fence_fd, device, upload.fence, &fd);
+        if (result != VK_SUCCESS) {
+            g_warning("VividVideoProducer: vkGetFenceFdKHR failed: %s, waiting for upload",
+                      vk_result_name(result));
+            get_fence_fd = nullptr;
+            return upload.wait(device);
+        }
+        upload.completion_fd = fd;
+        upload.pending = fd >= 0;
+        if (fd < 0)
+            return true;
+        acquire_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        return acquire_fd >= 0 || upload.wait(device);
+    }
     // Export consumes the binary semaphore signal. Its fence protects
     // command-buffer reuse independently of the consumer's release gate.
     const VkSemaphoreGetFdInfoKHR info {
@@ -1269,7 +1348,7 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
     };
     result = get_semaphore_fd(device, &info, &acquire_fd);
-    if (result == VK_SUCCESS && acquire_fd >= 0)
+    if (result == VK_SUCCESS)
         return true;
 
     // An unsuccessful export can leave a signaled semaphore behind.

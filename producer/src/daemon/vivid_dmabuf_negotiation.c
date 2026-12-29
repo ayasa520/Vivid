@@ -31,17 +31,25 @@ drm_render_identity_is_known(const VividDmaBufDeviceIdentity* identity)
         (identity->drm_render_major != 0 || identity->drm_render_minor != 0);
 }
 
-static guint32
-pick_sync_mode(guint32 producer_sync, guint32 consumer_sync)
+gboolean
+vivid_frame_sync_negotiate(guint32 producer, guint32 consumer, VividFrameSync* sync)
 {
-    const guint32 common = producer_sync & consumer_sync;
-    if ((common & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE) != 0)
-        return VIVID_DMABUF_SYNC_CAP_SYNCOBJ_TIMELINE;
-    if ((common & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY) != 0)
-        return VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
-    if ((common & VIVID_DMABUF_SYNC_CAP_IMPLICIT) != 0)
-        return VIVID_DMABUF_SYNC_CAP_IMPLICIT;
-    return 0;
+    const guint32 common = producer & consumer;
+    *sync = (VividFrameSync){0};
+    if (!(common & VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD))
+        return FALSE;
+
+    /* Legacy receivers need a signaled sync_file even for a host-written
+     * buffer. Only a producer with binary syncobjs can synthesize that FD. */
+    sync->acquire_ready = !!(common & VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY);
+    if (!sync->acquire_ready && !(producer & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY))
+        return FALSE;
+
+    if (common & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
+        sync->release = VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    else if (common & VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE)
+        sync->release = VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    return sync->release != 0;
 }
 
 gboolean
@@ -312,9 +320,7 @@ vivid_dmabuf_negotiate_pick(const VividDmaBufPeerCaps* producer,
     const gboolean same_device =
         vivid_dmabuf_device_identity_same_device(&producer->identity,
                                                  &consumer->identity);
-    const guint32 sync_mode = pick_sync_mode(producer->sync_caps,
-                                             consumer->sync_caps);
-    if (sync_mode == 0) {
+    if (!vivid_frame_sync_negotiate(producer->sync_caps, consumer->sync_caps, &out_scheme->sync)) {
         if (out_error)
             *out_error = VIVID_DMABUF_NEGOTIATE_ERROR_NO_SYNC_INTERSECTION;
         return FALSE;

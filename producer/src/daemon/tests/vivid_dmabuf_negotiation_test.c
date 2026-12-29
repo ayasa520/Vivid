@@ -20,7 +20,7 @@ make_caps(guint8 uuid_byte, const VividDmaBufModifierCap* formats, guint32 count
     memset(caps.identity.device_uuid, uuid_byte, sizeof(caps.identity.device_uuid));
     caps.memory_hints =
         VIVID_DMABUF_MEMORY_HINT_DEVICE_LOCAL | VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
-    caps.sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
+    caps.sync_caps = VIVID_DMABUF_LEGACY_SYNC_CAPS;
     caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
     caps.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
     return caps;

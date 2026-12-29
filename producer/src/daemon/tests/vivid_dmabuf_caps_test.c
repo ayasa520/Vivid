@@ -37,6 +37,22 @@ test_linear_import(void)
 }
 
 static void
+test_sync_file_release(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(VividConsumerDmaBufCaps) caps = parse_caps(
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"sync-file-release\",\"acquire-ready\"],"
+        "\"fourccs\":[875713112],\"implicitLinearFourccs\":[875713112]", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(caps);
+    g_assert_cmpuint(caps->peer_caps.sync_caps, ==,
+                     VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD |
+                     VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY |
+                     VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE);
+}
+
+static void
 test_explicit_modifier(void)
 {
     g_autoptr(GError) error = NULL;
@@ -78,7 +94,7 @@ test_large_format_list(void)
     const VividDmaBufModifierCap linear = {DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR, 1};
     VividDmaBufPeerCaps producer = {
         .formats = {.modifiers = &linear, .n_modifiers = 1},
-        .sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS,
+        .sync_caps = VIVID_DMABUF_LEGACY_SYNC_CAPS,
     };
     producer.identity.device_uuid[0] = 1;
     caps->peer_caps.identity = producer.identity;
@@ -114,6 +130,7 @@ main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/dmabuf-caps/linear", test_linear_import);
+    g_test_add_func("/dmabuf-caps/sync-file", test_sync_file_release);
     g_test_add_func("/dmabuf-caps/explicit", test_explicit_modifier);
     g_test_add_func("/dmabuf-caps/large-formats", test_large_format_list);
     g_test_add_func("/dmabuf-caps/incomplete", test_reject_incomplete_caps);

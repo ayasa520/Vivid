@@ -265,6 +265,7 @@ private:
         quint64 configGeneration { 0 };
         QVector<Buffer> buffers;
         EGLDisplay eglDisplay { EGL_NO_DISPLAY };
+        bool eglFenceImport { false };
         bool eglFenceExport { false };
         bool eglTexturesReady { false };
         QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
@@ -303,28 +304,16 @@ private:
         qreal scale { 1.0 };
     };
 
-    struct PendingVulkanFrame {
-        bool valid { false };
-        VividFrameInfo frame;
-        /* Producer acquire sync_file, carried to the render thread unimported.
-         * The blitter imports it into one of its ring semaphores right before
-         * the copy is submitted, so a semaphore is never re-imported while a
-         * previous copy still waits on it. */
-        int acquireSyncFd { -1 };
-        int releaseSyncobjFd { -1 };
-        int drmFd { -1 };
-    };
-
-    struct PendingEglFrame {
+    // A pending frame owns the acquire and release descriptors as one unit.
+    // The pool lends its DRM file until the frame is consumed or discarded.
+    struct PendingFrame {
         bool valid { false };
         VividFrameInfo frame;
         int acquireSyncFd { -1 };
-    };
-
-    struct PendingEglRelease {
-        VividFrameInfo frame;
-        int syncobjFd { -1 };
+        int releaseTokenFd { -1 };
         int drmFd { -1 };
+
+        void skip(const QString& reason);
     };
 
     QString effectiveSocketPath() const;
@@ -337,6 +326,7 @@ private:
     void configureSceneGraphForProtocol();
     void scheduleReconnect(int delayMs = 1200);
     void refreshSocketWatcher();
+    void drainQueuedFrames();
     void closeTransport(bool keepLastFrame);
     void tryConnect();
     void finishConnect();
@@ -346,6 +336,7 @@ private:
     void sendHello();
     void sendConsumerCaps();
     void sendBindFailed(const Generation& generation, quint32 reason, const QString& message);
+    void queueShadowCopyFailure(quint64 generation, const QString& message);
     void sendOutputGeometry(quint16 opcode);
     void sendWindowState();
     QString displayKeyForScreenName(const QString& screenName) const;
@@ -388,15 +379,13 @@ private:
     void renderThreadBlitEgl();
     bool ensureVulkanShadowCopy(Generation& generation,
                                 Buffer&     buffer,
-                                PendingVulkanFrame& pending);
+                                PendingFrame& pending);
     bool bindVulkanBackend();
     void shutdownVulkanBackend();
     VkFormat vkFormatForFourcc(quint32 fourcc) const;
-    void discardPendingEglFrame(quint64 generation);
-    void signalPendingEglRelease(const QString& reason,
-                                 quint64 generation = 0,
-                                 quint64 sequence = 0);
-    void signalPendingVulkanFrame(const QString& reason);
+    void discardPendingFrame(const QString& reason, quint64 generation = 0);
+    void queueFrameWhenReady(PendingFrame frame, bool gpuAcquire);
+    void frameReadyForRender();
 
     void setConnState(ConnState state);
     void setStreamState(StreamState state);
@@ -481,11 +470,9 @@ private:
     VkQueue m_vkQueue { VK_NULL_HANDLE };
     quint32 m_vkQueueFamilyIndex { 0 };
     ww_vk_get_instance_proc_addr_fn m_vkGetInstanceProcAddr { nullptr };
-    PendingEglFrame m_pendingEglFrame;
-    PendingEglRelease m_pendingEglRelease;
-    QMutex m_pendingEglMutex;
-    PendingVulkanFrame m_pendingVulkanFrame;
-    QMutex m_pendingVulkanMutex;
+    PendingFrame m_pendingFrame;
+    QSocketNotifier* m_acquireNotifier { nullptr };
+    QMutex m_pendingFrameMutex;
     quint64 m_currentGeneration { 0 };
     quint32 m_currentBuffer { 0 };
     QRectF m_sourceRect;

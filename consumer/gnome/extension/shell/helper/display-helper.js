@@ -29,6 +29,13 @@ import {
     VIVID_DISPLAY_EVT_UNBIND,
     VIVID_DISPLAY_EVT_WELCOME,
     VIVID_DISPLAY_FRAME_READY_FD_COUNT,
+    VIVID_DISPLAY_FRAME_ACQUIRE_READY,
+    VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE,
+    VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD,
+    VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
+    VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ,
+    VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE,
+    VIVID_DISPLAY_SYNC_MODE_SYNC_FILE,
     VIVID_DISPLAY_PROTOCOL_NAME,
     VIVID_DISPLAY_PROTOCOL_VERSION,
     VIVID_DISPLAY_REQ_AUDIO_SAMPLES_BIN,
@@ -220,6 +227,19 @@ function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1) {
     });
 }
 
+// The receiver owns unclaimed FDs until the signal handler returns. Even
+// frames for a retired output must acknowledge their own release token.
+// A reply endpoint is self-contained and needs no live buffer generation.
+function skipFrame(flags, token, renderNode) {
+    const mode = flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE
+        ? VIVID_DISPLAY_SYNC_MODE_SYNC_FILE : '';
+    try {
+        callDisplayConsumerFunction('dmabuf_texture_skip_frame', mode, renderNode ?? '', token);
+    } catch (error) {
+        log(`Cannot release skipped frame: ${error}`);
+    }
+}
+
 function callDisplayConsumerFunction(name, ...args) {
     const fn = DisplayConsumer?.[name];
     if (typeof fn !== 'function')
@@ -256,7 +276,7 @@ function queryVulkanRelayCaps() {
     }
 }
 
-function buildDmaBufCaps() {
+function buildDmaBufCaps(relayCaps) {
     const caps = {
         version: 3,
         backend: 'gnome-gtk4-vulkan-dmabuf-relay-gdk-shadow',
@@ -271,7 +291,9 @@ function buildDmaBufCaps() {
         modifiers: [],
         implicitLinearFourccs: [],
         memoryHints: [],
-        syncCaps: ['implicit', 'explicit-sync-fd', 'drm-syncobj-release'],
+        syncCaps: ['implicit', VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
+            VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE,
+            ...(relayCaps?.syncobjRelease ? [VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ] : [])],
         colorCaps: ['srgb', 'limited-range', 'premultiplied-alpha'],
         extentMax: { width: 0, height: 0 },
         textureTarget: 'VulkanRelayShadowGdkDmabufTexture',
@@ -286,7 +308,6 @@ function buildDmaBufCaps() {
      * direct GDK import fallback because producer-owned textures must never
      * enter GSK's presentation lifetime.
      */
-    const relayCaps = queryVulkanRelayCaps();
     if (relayCaps?.available && Array.isArray(relayCaps.formats)) {
         const relayFormats = relayCaps.formats
             .filter(entry => isVividRgbaFourcc(Number(entry?.fourcc)));
@@ -1976,43 +1997,80 @@ class OutputWindow {
         return generations.length > 0 ? generations[0][1] : null;
     }
 
-    _signalReleaseSyncobj(generation, releaseFd, context) {
-        const renderNode = generation?.payload?.producerRenderNode ?? '';
-        const ok = callDisplayConsumerFunction(
-            'dmabuf_texture_signal_release_syncobj',
-            renderNode,
-            releaseFd
-        );
-        if (ok !== true) {
-            log(`output ${this.backendOutputId}: release syncobj signal failed ` +
-                `context=${context} renderNode=${renderNode || '(missing)'}`);
-        }
+    _cancelAcquire() {
+        const pending = this._pendingAcquire;
+        if (!pending)
+            return;
+        this._pendingAcquire = null;
+        GLib.source_remove(pending.source);
+        pending.skip();
+        GLib.close(pending.acquireFd);
+        GLib.close(pending.releaseFd);
     }
 
-    showFrame(frame, fdList) {
-        const frameStartUsec = GLib.get_monotonic_time();
-        const previousFrameUsec = this._lastFrameUsec;
-        const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
+    showFrame(frame, fdList, gpuAcquire, renderNode) {
         const generation = this._bufferGenerations.get(Number(frame.generation));
+        const node = generation?.payload[J.BIND_BUFFERS.renderNode] ?? renderNode;
+        const skip = token => skipFrame(frame.flags, token, node);
         if (!generation) {
+            skip(fdList.peek_fds().at(-1));
             log(`output ${this.backendOutputId}: FRAME_READY has no texture ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-generations=${formatGenerationKeys(this._bufferGenerations)}`);
             return;
         }
+        const reply = Boolean(frame.flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE);
+        if (reply !== (generation.payload[J.BIND_BUFFERS.syncMode] === VIVID_DISPLAY_SYNC_MODE_SYNC_FILE)) {
+            skip(fdList.peek_fds().at(-1));
+            log('FRAME_READY release transport disagrees with BIND_BUFFERS');
+            return;
+        }
         if (!generation.configured) {
-            this._signalReleaseSyncobj(generation, fdList.peek_fds()[1], 'pending-config');
+            skip(fdList.peek_fds().at(-1));
             log(`output ${this.backendOutputId}: FRAME_READY rejected before SET_CONFIG ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}`);
             return;
         }
 
+        this._cancelAcquire();
+        const fds = fdList.steal_fds();
+        const acquireFd = fds.length === 2 ? fds[0] : -1;
+        const releaseFd = fds.at(-1);
+        if (gpuAcquire || acquireFd < 0) {
+            this._submitFrame(frame, generation, acquireFd, releaseFd);
+            return;
+        }
+
+        // The receiver closes unclaimed descriptors after signal delivery.
+        // Keep only the newest pending frame and let GLib wake us on GPU
+        // completion. No poll or Vulkan wait blocks GTK's main thread.
+        const source = GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, acquireFd,
+            GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL,
+            (_fd, conditions) => {
+                this._pendingAcquire = null;
+                if (conditions === GLib.IOCondition.IN) {
+                    // The native blitter verifies the final fence status and
+                    // consumes the FD. A failed GPU operation also wakes GLib.
+                    this._submitFrame(frame, generation, acquireFd, releaseFd);
+                } else {
+                    GLib.close(acquireFd);
+                    log(`Acquire fence failed for output=${frame.outputId} conditions=${conditions}`);
+                    skip(releaseFd);
+                    GLib.close(releaseFd);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        this._pendingAcquire = {generation, source, acquireFd, releaseFd, skip: () => skip(releaseFd)};
+    }
+
+    _submitFrame(frame, generation, acquireFd, releaseFd) {
+        const frameStartUsec = GLib.get_monotonic_time();
+        const previousFrameUsec = this._lastFrameUsec;
+        const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
         let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
-            // The blitter consumes both descriptors even when submission fails.
-            // Leave rejected frames in the list for the receiver to close.
-            const [acquireFd, releaseFd] = fdList.steal_fds();
+            // The blitter consumes the tokens even when submission fails.
             this.paintable.show_frame_with_sync(frame.generation, frame.bufferIndex, acquireFd, releaseFd);
             textureRefreshUsec = GLib.get_monotonic_time() - textureStartUsec;
             this._currentGeneration = Number(frame.generation);
@@ -2085,6 +2143,8 @@ class OutputWindow {
             return;
         }
 
+        if (this._pendingAcquire?.generation === generation)
+            this._cancelAcquire();
         const wasCurrent = this._currentGeneration === Number(generationId);
         try {
             this.paintable.unbind(generationId);
@@ -2219,7 +2279,7 @@ class DisplayConnection {
         this._outputsByConsumerId = new Map();
         this._pendingLayout = null;
         this._outputsByBackendId = new Map();
-        this._producerRenderNode = null;
+        this._releaseRenderNode = null;
         this._socketClient = null;
         this._connection = null;
         this._output = null;
@@ -2284,8 +2344,8 @@ class DisplayConnection {
 
     stop() {
         this._clearReconnect();
-        if (this._producerRenderNode)
-            this._receiver?.drain(this._producerRenderNode);
+        if (this._releaseRenderNode !== null)
+            this._receiver?.drain(this._releaseRenderNode);
         this._mediaRuntime.stop();
         try {
             this._cancellable.cancel();
@@ -2425,7 +2485,7 @@ class DisplayConnection {
         for (const output of this._outputs)
             output.clear();
         this._outputsByBackendId.clear();
-        this._producerRenderNode = null;
+        this._releaseRenderNode = null;
 
         try {
             this._connection?.close(null);
@@ -2542,8 +2602,10 @@ class DisplayConnection {
     }
 
     _sendConsumerCaps() {
+        const relay = queryVulkanRelayCaps();
+        this._gpuAcquire = Boolean(relay?.gpuAcquire);
         this._queueFrame(encodeJsonFrame(REQ_CONSUMER_CAPS, {
-            [J.CONSUMER_CAPS.dmabufCaps]: buildDmaBufCaps(),
+            [J.CONSUMER_CAPS.dmabufCaps]: buildDmaBufCaps(relay),
         }));
     }
 
@@ -2787,8 +2849,13 @@ class DisplayConnection {
             return;
         }
 
-        // All outputs on the connection share the producer's synchronization device.
-        this._producerRenderNode = payload.producerRenderNode;
+        // Retain the last DRM device for late frames during teardown. The
+        // reply endpoint needs no device even when the allocator has one.
+        if (payload[J.BIND_BUFFERS.syncMode] !== VIVID_DISPLAY_SYNC_MODE_SYNC_FILE)
+            this._releaseRenderNode = payload[J.BIND_BUFFERS.renderNode] ??
+                payload[J.BIND_BUFFERS.producerRenderNode] ?? '';
+        else
+            this._releaseRenderNode ??= '';
         output.bindBuffers(payload, decoded.text, fdList);
     }
 
@@ -2805,18 +2872,20 @@ class DisplayConnection {
 
     _handleFrameReady(frame, fdList) {
         const fdCount = fdList.get_length();
-        if (fdCount !== FRAME_READY_FD_COUNT) {
-            log(`FRAME_READY invalid explicit sync fd count=${fdCount} expected=${FRAME_READY_FD_COUNT}`);
+        const expected = frame.flags & VIVID_DISPLAY_FRAME_ACQUIRE_READY ? 1 : FRAME_READY_FD_COUNT;
+        if (fdCount !== expected) {
+            log(`FRAME_READY invalid sync fd count=${fdCount} expected=${expected}`);
             return;
         }
         const output = this._outputsByBackendId.get(Number(frame.outputId));
         if (!output) {
+            skipFrame(frame.flags, fdList.peek_fds().at(-1), this._releaseRenderNode);
             log(`FRAME_READY for unknown output=${frame.outputId} ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-outputs=${[...this._outputsByBackendId.keys()].join(',') || '(none)'}`);
             return;
         }
-        output.showFrame(frame, fdList);
+        output.showFrame(frame, fdList, this._gpuAcquire, this._releaseRenderNode);
     }
 
     _handleUnbind(payload) {
