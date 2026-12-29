@@ -192,6 +192,9 @@ struct VividVideoVulkanBackend
         bool pending { false };
         int completion_fd { -1 };
         std::string failure;
+        // A CUDA mapping can point into the decoder's own surface pool.
+        // The upload fence follows the kernel on the interop timeline.
+        std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> decoded { nullptr, gst_buffer_unref };
 
         bool wait(VkDevice device);
     };
@@ -274,7 +277,8 @@ struct VividVideoVulkanBackend
     // Success transfers ownership of the acquire SYNC_FD to the caller.
     // Synchronous uploads leave it at -1 for the worker's signaled fence.
     bool submit_upload(Upload& upload, bool from_cuda, int& acquire_fd);
-    bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
+    void drain_decoder_inputs();
+    bool submit_rgba_buffer(VkBuffer rgba_buffer, GstBuffer* cuda_source, int& acquire_fd);
     bool submit_software_frame(wallpaper::video::FrameFormat& format,
                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);
 

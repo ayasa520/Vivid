@@ -29,6 +29,7 @@
 
 #ifdef WP_VIDEO_HAS_CUDA
 extern "C" {
+CUresult CUDAAPI CuCtxSynchronize(void);
 CUresult CUDAAPI CuImportExternalSemaphore(
     CUexternalSemaphore* extSem_out,
     const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC* semHandleDesc);
@@ -253,14 +254,21 @@ destroy_downsample_chain(VividVideoVulkanBackend& backend)
 } // namespace
 
 void
-VividVideoVulkanBackend::release_output()
+VividVideoVulkanBackend::drain_decoder_inputs()
 {
-    // UNBIND retires consumer access. A submitted copy may still reference
-    // a slot or the shared CUDA buffer, so also drain the device before
-    // releasing the resources whose size depends on the old output.
+    // Both a decoder switch and UNBIND can outlive the appsink sample.
+    // Stop GPU readers before returning their buffers to the old decoder.
     if (device)
         (void)vkDeviceWaitIdle(device);
     pending_import.reset();
+    for (auto& upload : uploads)
+        upload.decoded.reset();
+}
+
+void
+VividVideoVulkanBackend::release_output()
+{
+    drain_decoder_inputs();
     if (staging_mapped) vkUnmapMemory(device, staging_memory);
     if (staging_buffer) vkDestroyBuffer(device, staging_buffer, nullptr);
     if (staging_memory) vkFreeMemory(device, staging_memory, nullptr);
@@ -1120,6 +1128,10 @@ video_backend_invalidate_cuda_sync(VividVideoVulkanBackend& backend)
 {
     if (backend.graphics_queue != VK_NULL_HANDLE)
         (void)vkQueueWaitIdle(backend.graphics_queue);
+    // The caller still has the source CUDA context current. On a failed
+    // submit there is no Vulkan wait covering the last CUDA signal. Finish
+    // the outstanding waits and signals before destroying their semaphores.
+    (void)CuCtxSynchronize();
     backend.cuda_sync.reset();
     g_warning("VividVideoProducer: CUDA/Vulkan async sync failed; "
               "reverting to synchronous uploads");
@@ -1209,7 +1221,7 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
     // normally finishes during decode, well before the next write.
     return uploads.front().wait(device) && staging_mapped &&
            format.convert(buffer, staging_mapped, output) &&
-           submit_rgba_buffer(staging_buffer, acquire_fd);
+           submit_rgba_buffer(staging_buffer, nullptr, acquire_fd);
 }
 
 const char*
@@ -1366,14 +1378,16 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
 }
 
 bool
-VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd)
+VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, GstBuffer* cuda_source,
+                                            int& acquire_fd)
 {
     auto& target = in_progress_image();
-    const bool from_cuda = rgba_buffer != staging_buffer;
+    const bool from_cuda = cuda_source != nullptr;
     auto& upload = uploads[from_cuda && async_cuda_capable ? in_progress_index : 0];
     const VkCommandBuffer command_buffer = upload.command;
     if (!command_buffer || !rgba_buffer || !target || (from_cuda && !upload.wait(device)))
         return false;
+    upload.decoded.reset();
 
     if (vivid::vulkan::begin_transfer(command_buffer) != VK_SUCCESS)
         return false;
@@ -1411,6 +1425,8 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_f
 
     if (!submit_upload(upload, from_cuda, acquire_fd))
         return false;
+    if (from_cuda && upload.pending)
+        upload.decoded.reset(gst_buffer_ref(cuda_source));
     mark_frame_ready();
     return true;
 }
