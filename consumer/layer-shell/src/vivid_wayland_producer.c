@@ -918,14 +918,18 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     outbox_clear(app);
     vivid_display_recv_state_clear(&app->recv_state);
     for (uint32_t i = 0; i < app->n_outputs; i++) {
-        app->outputs[i].registered = false;
-        app->outputs[i].producer_output_id = 0;
-        vivid_wayland_output_retire_generation(&app->outputs[i], "transport-close");
+        VividWaylandOutput* output = &app->outputs[i];
+        output->registered = false;
+        output->producer_output_id = 0;
+        vivid_wayland_output_retire_generation(output, "transport-close");
 #ifdef VIVID_HAVE_WAYLAND_DIRECT
-        /* A topology restart can rejoin another client's running clone.
-         * Let the compositor release every old attachment before asking
-         * that same pool for a new image. */
-        vivid_wayland_view_clear(&app->outputs[i].view);
+        /* Removing the direct child leaves its parent mapped. Restore the
+         * transparent, input-free layer while waiting for a new connection.
+         * Closing surfaces must release the child without another swap. */
+        if (output->view && app->running && output_is_publishable(output))
+            vivid_wayland_output_clear(output);
+        else
+            vivid_wayland_view_clear(&output->view);
 #endif
     }
     if (schedule_reconnect) {
