@@ -59,8 +59,6 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 RENDERER_SUBMODULE = REPO_ROOT / "producer/third_party/wallpaper-scene-renderer"
 AUDIO_SAMPLE_COUNT = 128  # 64 left + 64 right spectrum bands, the renderer's ABI contract.
@@ -90,8 +88,11 @@ class DmaBufFormatCap(ctypes.Structure):
 
 
 class GpuDevice(ctypes.Structure):
+    # Keep the full array stride in sync with VividGpuDevice, including
+    # the selector even on GPUs whose selector equals their DRM node.
     _fields_ = [
         ("render_node", ctypes.c_char * 64),
+        ("selector", ctypes.c_char * 64),
         ("name", ctypes.c_char * 256),
         ("pci_address", ctypes.c_char * 32),
         ("vendor_id", ctypes.c_uint32),
@@ -187,6 +188,10 @@ class ReleaseGate(ctypes.Structure):
 def bind_abi(lib):
     lib.vivid_gpu_devices_enumerate.argtypes = [ctypes.POINTER(GpuDeviceList)]
     lib.vivid_gpu_devices_enumerate.restype = ctypes.c_int
+    lib.vivid_gpu_devices_resolve.argtypes = [
+        ctypes.POINTER(GpuDeviceList), ctypes.c_char_p, ctypes.POINTER(GpuDevice),
+    ]
+    lib.vivid_gpu_devices_resolve.restype = ctypes.c_int
 
     lib.vivid_scene_producer_new.restype = ctypes.c_void_p
     lib.vivid_scene_producer_free.argtypes = [ctypes.c_void_p]
@@ -333,27 +338,23 @@ def fontconfig_fingerprint():
     return hashlib.sha256("\n".join(sorted(listing.splitlines())).encode()).hexdigest()
 
 
-def device_render_node(device):
-    return bytes(device.render_node).split(b"\0", 1)[0]
-
-
-def choose_gpu(devices, render_node=None):
-    if render_node and render_node != "auto":
-        wanted = os.fsencode(render_node)
-        for index in range(devices.n_devices):
-            if device_render_node(devices.devices[index]) == wanted:
-                return index
+def choose_gpu(lib, selector):
+    # Use the producer's selection rules for auto, node paths and saved UUIDs.
+    devices = GpuDeviceList()
+    if not lib.vivid_gpu_devices_enumerate(ctypes.byref(devices)) or not devices.n_devices:
+        raise RuntimeError("no usable Vulkan render device was found")
+    device = GpuDevice()
+    if not lib.vivid_gpu_devices_resolve(
+        ctypes.byref(devices), os.fsencode(selector or "auto"), ctypes.byref(device)
+    ):
         available = ", ".join(
-            os.fsdecode(device_render_node(devices.devices[index]))
+            os.fsdecode(devices.devices[index].selector)
             for index in range(devices.n_devices)
         )
         raise RuntimeError(
-            f"render node {render_node} is not a usable Vulkan device (available: {available})"
+            f"render device {selector} is unavailable (available: {available})"
         )
-    for index in range(devices.n_devices):
-        if devices.devices[index].is_discrete:
-            return index
-    return 0
+    return device
 
 
 def steam_assets_path(library):
@@ -492,6 +493,8 @@ def wait_for_acquire_fence(frame):
 
 
 def save_frame(buffers, frame, output):
+    from PIL import Image
+
     selected = None
     for index in range(buffers.n_buffers):
         candidate = buffers.buffers[index]
@@ -697,7 +700,7 @@ def build_parser():
     parser.add_argument(
         "--render-node",
         default=os.environ.get("VIVID_CAPTURE_RENDER_NODE", ""),
-        help="DRM render node to render on (default: first discrete GPU, else device 0).",
+        help="DRM render node or uuid:<32 hex digits> (default: first discrete GPU, else device 0).",
     )
     parser.add_argument(
         "--modifier",
@@ -1054,15 +1057,9 @@ def main():
         kind == "audio" for step_events in events.values() for kind, _ in step_events
     )
 
-    devices = GpuDeviceList()
-    if not lib.vivid_gpu_devices_enumerate(ctypes.byref(devices)) or not devices.n_devices:
-        raise RuntimeError("no usable Vulkan render device was found")
-
-    device_index = choose_gpu(devices, args.render_node)
-    device = devices.devices[device_index]
-    render_node = device_render_node(device)
-    device_name = bytes(device.name).split(b"\0", 1)[0].decode(errors="replace")
-    print(f"rendering on {os.fsdecode(render_node)} ({device_name})", flush=True)
+    device = choose_gpu(lib, args.render_node)
+    device_name = device.name.decode(errors="replace")
+    print(f"rendering on {os.fsdecode(device.selector)} ({device_name})", flush=True)
 
     # Older reference libraries can still run captures using their defaults.
     can_set_assets = hasattr(lib, "vivid_scene_producer_set_assets")
@@ -1125,7 +1122,7 @@ def main():
             args.postprocessing,
             args.antialiasing,
             args.texture_resolution,
-            render_node,
+            device.selector,
             ctypes.byref(device),
         ):
             raise RuntimeError("failed to configure the scene producer")
@@ -1273,7 +1270,7 @@ def main():
                 "repository": git_describe(REPO_ROOT),
                 "gpu": {
                     "name": device_name,
-                    "render_node": os.fsdecode(render_node),
+                    "render_node": os.fsdecode(device.render_node),
                     "vendor_id": device.vendor_id,
                     "vulkan_driver_id": device.vulkan_driver_id,
                     "driver_uuid": bytes(device.driver_uuid).hex(),

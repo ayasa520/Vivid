@@ -28,7 +28,6 @@ typedef struct
     GArray* modifiers;               /* VividDmaBufModifierCap */
     VividDmaBufPeerCaps peer_caps;
     gboolean skips_external_only_modifiers;
-    gboolean sync_explicit_acquire;
 } VividConsumerDmaBufCaps;
 
 VividConsumerDmaBufCaps* vivid_consumer_dmabuf_caps_parse(JsonObject* root, GError** error);

@@ -16,7 +16,8 @@ Kept producer routes:
 - `webui`: controller UI under `src/webui`
 - `third_party/wallpaper-scene-renderer`: scene renderer source submodule
 
-The old GNOME-extension-side renderer tree is not part of this directory.
+See [DMA-BUF frame synchronization](../docs/frame-synchronization.md) for
+GPU selection, acquire and release negotiation, and the worker timeline.
 
 ## Direct Run
 

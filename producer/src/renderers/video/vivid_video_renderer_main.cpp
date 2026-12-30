@@ -110,7 +110,7 @@ bool configure_video(VideoWorker* worker, const char* json, GError** error)
         worker->volume,
         worker->content_fit,
         worker->fps,
-        worker->common.render_node,
+        worker->common.gpu.selector,
         &worker->common.gpu);
     if (configured) {
         vivid_video_producer_set_upscale(worker->producer, worker->upscale);
@@ -272,13 +272,26 @@ gpointer video_frame_thread(gpointer user_data)
 
         VividVideoProducerFrame frame {};
         frame.acquire_sync_fd = -1;
+        g_autoptr(GError) error = nullptr;
         g_mutex_lock(&worker->backend_lock);
         const gint64 now = g_get_monotonic_time();
         const int fps = worker->fps;
-        const gboolean ready = vivid_video_producer_next_frame(worker->producer, &frame);
+        const gboolean ready =
+            vivid_video_producer_next_frame_with_error(worker->producer, &frame, &error);
         VividFrameUpscaleStatus upscale {};
-        upscale.video = vivid_video_producer_upscale_status(worker->producer);
+        if (ready)
+            upscale.video = vivid_video_producer_upscale_status(worker->producer);
         g_mutex_unlock(&worker->backend_lock);
+        if (error) {
+            // Let the daemon unbind every consumer before publishing a
+            // replacement pool. Never reuse a slot after a failed GPU wait.
+            vivid_renderer_host_report_error(worker->common.host,
+                                             VIVID_RENDERER_ERROR_FRAME_PRODUCTION,
+                                             VIVID_RENDERER_STAGE_RUNNING,
+                                             error->message);
+            vivid_renderer_frame_pump_stop(&worker->pump);
+            break;
+        }
         if (!ready)
             continue;
 
@@ -291,7 +304,6 @@ gpointer video_frame_thread(gpointer user_data)
             next_frame_usec = now;
         next_frame_usec += interval_usec;
 
-        g_autoptr(GError) error = nullptr;
         if (!vivid_renderer_worker_common_publish_frame(
                 &worker->common,
                 frame.buffer_index,

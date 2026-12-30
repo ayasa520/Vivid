@@ -12,9 +12,12 @@
 #include "vivid_vulkan_backend.h"
 #include "vivid_vulkan_blit.h"
 #include "vivid_display_protocol_json.h"
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+#include "vivid_wayland_direct.h"
+#include <gdk/wayland/gdkwayland.h>
+#endif
 
 #include <errno.h>
-#include <fcntl.h>
 #include <graphene.h>
 #include <gtk/gtk.h>
 #include <json-glib/json-glib.h>
@@ -47,6 +50,7 @@ typedef struct
 typedef struct
 {
     guint32 index;
+    guint   slot;
     guint64 size;
     guint   n_planes;
     VividDmaBufPlane planes[MAX_DMABUF_PLANES];
@@ -64,6 +68,10 @@ typedef struct
     guint64   modifier;
     gint      drm_fd;
     gboolean  premultiplied;
+    guint8    device_uuid[VK_UUID_SIZE];
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    VividWaylandPool* pool;
+#endif
     GPtrArray* buffers;
     GdkDmabufTextureBuilder* shadow_builder;
     GUnixFDList* shadow_fds;
@@ -90,6 +98,11 @@ struct _VividDisplayConsumerBufferPaintable
 
     GPtrArray*  generations;
     GdkTexture* texture;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    GdkSurface* surface;
+    VividWaylandDirect* direct;
+    VividWaylandView* view;
+#endif
 
     guint32 current_width;
     guint32 current_height;
@@ -108,11 +121,6 @@ static void vivid_display_consumer_buffer_paintable_iface_init(
     GdkPaintableInterface* iface);
 static void clear_state(VividDisplayConsumerBufferPaintable* self,
                         gboolean                             invalidate);
-static gboolean signal_release_syncobj_fd(gint         drm_fd,
-                                          gint         release_syncobj_fd,
-                                          guint64      generation,
-                                          guint32      buffer_index,
-                                          const gchar* context);
 static gboolean ensure_vulkan_relay(VividDisplayConsumerBufferPaintable* self,
                                      const guint8 expected_device_uuid[VK_UUID_SIZE],
                                      GError**                             error);
@@ -197,6 +205,9 @@ generation_free(gpointer data)
     if (!generation)
         return;
 
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_pool_free(generation->pool);
+#endif
     g_clear_object(&generation->shadow_builder);
     g_clear_object(&generation->shadow_fds);
     g_clear_pointer(&generation->buffers, g_ptr_array_unref);
@@ -340,69 +351,27 @@ find_buffer(VividDmaBufGeneration* generation,
     return NULL;
 }
 
-static gboolean
-signal_release_syncobj_fd(gint         drm_fd,
-                          gint         release_syncobj_fd,
-                          guint64      generation,
-                          guint32      buffer_index,
-                          const gchar* context)
+static int
+finish_release(gint drm_fd, gint token_fd, gint sync_file_fd,
+               guint64 generation, guint32 buffer_index, const gchar* reason)
 {
-    const int rc = vivid_drm_sync_release(drm_fd, release_syncobj_fd, -1);
-    if (rc < 0) {
-        g_warning("VividDisplayConsumer: release syncobj signal failed "
-                  "generation=%" G_GUINT64_FORMAT " buffer=%u context=%s: %s",
-                  generation,
-                  buffer_index,
-                  context ? context : "unknown",
-                  g_strerror(-rc));
-        return FALSE;
-    }
-
-    return TRUE;
+    const int rc = vivid_frame_sync_release(drm_fd, token_fd, sync_file_fd);
+    if (rc < 0)
+        g_warning("VividDisplayConsumer: release failed generation=%" G_GUINT64_FORMAT
+                  " buffer=%u context=%s: %s", generation, buffer_index, reason, g_strerror(-rc));
+    return rc;
 }
 
 static int
-blitter_signal_release_syncobj(int release_syncobj_fd,
-                               void* user_data)
+blitter_finish_release(int release_fd, int sync_file_fd, void* user_data)
 {
     const VividReleaseSignalContext* context = user_data;
     if (!context)
         return -EINVAL;
 
-    return signal_release_syncobj_fd(context->drm_fd,
-                                     release_syncobj_fd,
-                                     context->generation,
-                                     context->buffer_index,
-                                     context->context)
-        ? 0
-        : -EIO;
+    return finish_release(context->drm_fd, release_fd, sync_file_fd, context->generation,
+                          context->buffer_index, context->context);
 }
-
-static int
-blitter_attach_release_sync_file(int   release_syncobj_fd,
-                                 int   sync_file_fd,
-                                 void* user_data)
-{
-    const VividReleaseSignalContext* context = user_data;
-    if (!context)
-        return -EINVAL;
-
-    const int rc = vivid_drm_sync_release(context->drm_fd, release_syncobj_fd, sync_file_fd);
-    if (rc < 0) {
-        g_warning("VividDisplayConsumer: attaching shadow-copy fence to release syncobj "
-                  "failed generation=%" G_GUINT64_FORMAT " buffer=%u: %s",
-                  context->generation,
-                  context->buffer_index,
-                  g_strerror(-rc));
-        return -EIO;
-    }
-    return 0;
-}
-
-static const ww_vk_blit_release_ops_t blitter_release_ops = {
-    .signal_release = blitter_signal_release_syncobj,
-    .import_release_sync_file = blitter_attach_release_sync_file,
-};
 
 /*
  * Shadow copies complete asynchronously and keep reading the imported
@@ -717,30 +686,10 @@ import_shadow_buffer(VividDisplayConsumerBufferPaintable* self,
         !shadow_buffer_planes_share_dmabuf(generation, buffer, error))
         return FALSE;
 
-    /*
-     * The Vulkan external-memory import consumes the fd it receives on
-     * success. Keep the protocol generation's original fd alive for error
-     * reporting and cleanup by importing a duplicate, matching waywallen's
-     * ownership contract without coupling the direct GDK path to relay state.
-     */
-    import.fds[0] = fcntl(buffer->planes[0].fd, F_DUPFD_CLOEXEC, 0);
-    if (import.fds[0] < 0) {
-        g_set_error(error,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
-                    VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                    "failed to duplicate DMA-BUF fd for Vulkan relay buffer=%u: %s",
-                    buffer->index,
-                    g_strerror(errno));
-        return FALSE;
-    }
-
     const int rc = ww_vk_import_dmabuf(&self->vk_blitter.backend,
                                        &import,
                                        &buffer->vk_image);
     if (rc != 0) {
-        errno = 0;
-        if (fcntl(import.fds[0], F_GETFD) != -1 || errno != EBADF)
-            close(import.fds[0]);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
@@ -756,10 +705,105 @@ import_shadow_buffer(VividDisplayConsumerBufferPaintable* self,
         return FALSE;
     }
 
+    /* The backend consumes the first plane only after a successful bind.
+     * All other plane descriptors still belong to this generation. */
+    buffer->planes[0].fd = -1;
     buffer->vk_backend = &self->vk_blitter.backend;
     buffer->has_vk_image = TRUE;
     return TRUE;
 }
+
+static gboolean
+prepare_shadow(VividDisplayConsumerBufferPaintable* self,
+               VividDmaBufGeneration* generation, GError** error)
+{
+    if (!ensure_vulkan_relay(self, generation->device_uuid, error) ||
+        !ensure_shadow_export(self, generation, error))
+        return FALSE;
+    for (guint i = 0; i < generation->buffers->len; i++) {
+        VividDmaBufBuffer* buffer = g_ptr_array_index(generation->buffers, i);
+        if (!import_shadow_buffer(self, generation, buffer, error))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+static gboolean
+prepare_direct(VividDisplayConsumerBufferPaintable* self,
+               VividDmaBufGeneration* generation, const gchar* node)
+{
+    GdkDisplay* display = gdk_display_get_default();
+    if (generation->drm_fd < 0 || !GDK_IS_WAYLAND_DISPLAY(display))
+        return FALSE;
+    /* Feedback and acquire timelines belong to the probed DRM device. A
+     * rebind can select a different node while an older pool is still in
+     * use. Keep that pool alive until UNBIND and use the relay meanwhile. */
+    if (self->direct && g_strcmp0(node, vivid_wayland_direct_render_node(self->direct))) {
+        if (self->generations->len)
+            return FALSE;
+        g_clear_pointer(&self->direct, vivid_wayland_direct_free);
+    }
+    if (!self->direct)
+        self->direct = vivid_wayland_direct_new(gdk_wayland_display_get_wl_display(display), node);
+    if (!self->direct)
+        return FALSE;
+
+    const guint count = generation->buffers->len;
+    g_autofree VividWaylandBuffer* buffers = g_new0(VividWaylandBuffer, count);
+    for (guint i = 0; i < count; i++) {
+        VividDmaBufBuffer* buffer = g_ptr_array_index(generation->buffers, i);
+        buffers[i].n_planes = buffer->n_planes;
+        for (guint p = 0; p < buffer->n_planes; p++) {
+            buffers[i].planes[p].fd = buffer->planes[p].fd;
+            buffers[i].planes[p].stride = buffer->planes[p].stride;
+            buffers[i].planes[p].offset = buffer->planes[p].offset;
+        }
+    }
+    generation->pool = vivid_wayland_pool_import(self->direct,
+        generation->width, generation->height, generation->fourcc, generation->modifier,
+        generation->premultiplied, buffers, count);
+    return generation->pool != NULL;
+}
+
+static gboolean
+present_direct(VividDisplayConsumerBufferPaintable* self, VividDmaBufGeneration* generation,
+               VividDmaBufBuffer* buffer, gint acquire_fd, gint release_fd)
+{
+    if (!self->have_config || !self->surface || gdk_surface_is_destroyed(self->surface))
+        return FALSE;
+    struct wl_surface* parent = gdk_wayland_surface_get_wl_surface(self->surface);
+    const VividWaylandRect source = {
+        self->source[0], self->source[1], self->source[2], self->source[3],
+    };
+    const VividWaylandRect dest = {
+        self->dest[0], self->dest[1], self->dest[2], self->dest[3],
+    };
+    const gboolean first = !self->view;
+    if (!vivid_wayland_view_present(&self->view, parent, generation->pool, buffer->slot,
+                                    &source, &dest, self->transform, acquire_fd, release_fd))
+        return FALSE;
+    if (acquire_fd >= 0)
+        close(acquire_fd);
+    close(release_fd);
+    /* GTK owns only the clear color behind the child. Do not invalidate
+     * the parent on each frame: that would trigger an extra full redraw. */
+    const gboolean resized = self->current_width != generation->width ||
+        self->current_height != generation->height;
+    g_clear_object(&self->texture);
+    self->current_width = generation->width;
+    self->current_height = generation->height;
+    if (resized)
+        gdk_paintable_invalidate_size(GDK_PAINTABLE(self));
+    if (first || resized) {
+        g_message("VividDisplayConsumer: presenting direct Wayland DMA-BUF generation=%"
+                  G_GUINT64_FORMAT " size=%ux%u", generation->generation,
+                  generation->width, generation->height);
+        gdk_paintable_invalidate_contents(GDK_PAINTABLE(self));
+    }
+    return TRUE;
+}
+#endif
 
 static gboolean
 append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
@@ -800,11 +844,12 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
             object,
             VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH,
             "");
-    if (g_strcmp0(presentation_path, "shadow-copy") != 0) {
+    const gboolean direct = g_strcmp0(presentation_path, VIVID_DISPLAY_PRESENTATION_DIRECT) == 0;
+    if (!direct && g_strcmp0(presentation_path, VIVID_DISPLAY_PRESENTATION_SHADOW) != 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
-                    "GNOME consumer supports only shadow-copy presentation; received %s",
+                    "unsupported GNOME presentation path %s",
                     presentation_path && *presentation_path
                         ? presentation_path
                         : "(missing)");
@@ -828,13 +873,15 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
     generation->modifier = modifier;
     const gchar* render_node =
         json_object_get_string_member_default(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
-    generation->drm_fd = vivid_drm_sync_open(render_node);
-    if (generation->drm_fd < 0) {
+    const gchar* sync_mode =
+        json_object_get_string_member_default(object, VIVID_JSON_BIND_BUFFERS_SYNC_MODE, "");
+    const int bind_rc = vivid_frame_sync_bind(sync_mode, render_node, &generation->drm_fd);
+    if (bind_rc < 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
-                    "cannot open %s for frame releases: %s",
-                    render_node, g_strerror(-generation->drm_fd));
+                    "cannot bind sync mode %s on %s: %s",
+                    sync_mode, render_node, g_strerror(-bind_rc));
         generation_free(generation);
         return FALSE;
     }
@@ -842,11 +889,7 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
         json_member_get_boolean_default(object, "premultiplied", FALSE);
     generation->buffers = g_ptr_array_new_with_free_func(buffer_free);
 
-    if (!ensure_vulkan_relay(self, consumer_device_uuid, error) ||
-        !ensure_shadow_export(self, generation, error)) {
-        generation_free(generation);
-        return FALSE;
-    }
+    memcpy(generation->device_uuid, consumer_device_uuid, VK_UUID_SIZE);
 
     for (guint buffer_i = 0; buffer_i < json_array_get_length(buffers); buffer_i++) {
         JsonObject* buffer_object = json_array_get_object_element(buffers, buffer_i);
@@ -874,6 +917,7 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
         }
 
         VividDmaBufBuffer* buffer = g_new0(VividDmaBufBuffer, 1);
+        buffer->slot = buffer_i;
         for (guint i = 0; i < MAX_DMABUF_PLANES; i++)
             buffer->planes[i].fd = -1;
 
@@ -945,13 +989,20 @@ append_generation_from_json(VividDisplayConsumerBufferPaintable* self,
             buffer->planes[plane_i].offset = offset;
         }
 
-        if (!import_shadow_buffer(self, generation, buffer, error)) {
-            buffer_free(buffer);
-            generation_free(generation);
-            return FALSE;
-        }
-
         g_ptr_array_add(generation->buffers, buffer);
+    }
+
+    gboolean imported = FALSE;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (direct)
+        imported = prepare_direct(self, generation, render_node);
+#endif
+    if (direct && !imported)
+        g_message("VividDisplayConsumer: direct import unavailable for generation=%"
+                  G_GUINT64_FORMAT ", using Vulkan shadow-copy", generation_id);
+    if (!imported && !prepare_shadow(self, generation, error)) {
+        generation_free(generation);
+        return FALSE;
     }
 
     remove_generation(self, generation_id);
@@ -1123,6 +1174,27 @@ vivid_display_consumer_buffer_paintable_new(void)
     return g_object_new(VIVID_DISPLAY_CONSUMER_TYPE_BUFFER_PAINTABLE, NULL);
 }
 
+void
+vivid_display_consumer_buffer_paintable_set_surface(
+    VividDisplayConsumerBufferPaintable* self, GdkSurface* surface)
+{
+    g_return_if_fail(VIVID_DISPLAY_CONSUMER_IS_BUFFER_PAINTABLE(self));
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (surface && (!GDK_IS_WAYLAND_SURFACE(surface) || gdk_surface_is_destroyed(surface)))
+        surface = NULL;
+    if (surface != self->surface) {
+        /* Realize runs before GTK maps the new parent. Reattach here so a
+         * paused wallpaper is visible on its very first parent commit. */
+        struct wl_surface* parent = surface ? gdk_wayland_surface_get_wl_surface(surface) : NULL;
+        if (self->view && !vivid_wayland_view_set_parent(self->view, self->direct, parent))
+            vivid_wayland_view_clear(&self->view);
+        g_set_object(&self->surface, surface);
+    }
+#else
+    (void)surface;
+#endif
+}
+
 gboolean
 vivid_display_consumer_buffer_paintable_bind_json(
     VividDisplayConsumerBufferPaintable* self,
@@ -1163,7 +1235,7 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     guint64                               generation_id,
     guint32                               buffer_index,
     gint                                  acquire_sync_fd,
-    gint                                  release_syncobj_fd,
+    gint                                  release_fd,
     GError**                              error)
 {
     g_return_val_if_fail(VIVID_DISPLAY_CONSUMER_IS_BUFFER_PAINTABLE(self), FALSE);
@@ -1171,17 +1243,14 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     VividDmaBufGeneration* generation = find_generation(self, generation_id);
     VividDmaBufBuffer* buffer = find_buffer(generation, buffer_index);
     if (!generation || !buffer) {
-        if (generation && release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->drm_fd,
-                                      release_syncobj_fd,
-                                      generation_id,
-                                      buffer_index,
-                                      "shadow-copy-missing-buffer");
+        if (generation && release_fd >= 0) {
+            finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                           buffer_index, "shadow-copy-missing-buffer");
         }
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);
-        if (release_syncobj_fd >= 0)
-            close(release_syncobj_fd);
+        if (release_fd >= 0)
+            close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
@@ -1190,37 +1259,51 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
                     buffer_index);
         return FALSE;
     }
-    if (acquire_sync_fd < 0 || release_syncobj_fd < 0) {
+    if (acquire_sync_fd < -1 || release_fd < 0) {
         if (acquire_sync_fd >= 0)
             close(acquire_sync_fd);
-        if (release_syncobj_fd >= 0) {
-            signal_release_syncobj_fd(generation->drm_fd,
-                                      release_syncobj_fd,
-                                      generation_id,
-                                      buffer_index,
-                                      "missing-shadow-sync-fd");
+        if (release_fd >= 0) {
+            finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                           buffer_index, "missing-shadow-sync-fd");
         }
-        if (release_syncobj_fd >= 0)
-            close(release_syncobj_fd);
+        if (release_fd >= 0)
+            close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_PROTOCOL,
-                    "shadow-copy FRAME_READY requires acquire sync_file and release syncobj "
+                    "shadow-copy FRAME_READY has invalid sync descriptors "
                     "generation=%" G_GUINT64_FORMAT " buffer=%u acquire=%d release=%d",
                     generation_id,
                     buffer_index,
                     acquire_sync_fd,
-                    release_syncobj_fd);
+                    release_fd);
         return FALSE;
     }
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (generation->pool) {
+        if (present_direct(self, generation, buffer, acquire_sync_fd, release_fd))
+            return TRUE;
+        /* No commit was issued and the descriptors are still ours. Fall
+         * back once for the whole generation, including the current frame. */
+        g_message("VividDisplayConsumer: direct presentation unavailable for generation=%"
+                  G_GUINT64_FORMAT ", using Vulkan shadow-copy", generation_id);
+        g_clear_pointer(&generation->pool, vivid_wayland_pool_free);
+        if (!prepare_shadow(self, generation, error)) {
+            if (acquire_sync_fd >= 0)
+                close(acquire_sync_fd);
+            finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                           buffer_index, "shadow-fallback-failed");
+            close(release_fd);
+            return FALSE;
+        }
+    }
+#endif
     if (!buffer->has_vk_image || buffer->vk_image.image == VK_NULL_HANDLE) {
-        close(acquire_sync_fd);
-        signal_release_syncobj_fd(generation->drm_fd,
-                                  release_syncobj_fd,
-                                  generation_id,
-                                  buffer_index,
-                                  "shadow-copy-missing-import");
-        close(release_syncobj_fd);
+        if (acquire_sync_fd >= 0)
+            close(acquire_sync_fd);
+        finish_release(generation->drm_fd, release_fd, -1, generation_id,
+                       buffer_index, "shadow-copy-missing-import");
+        close(release_fd);
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR_DMABUF,
@@ -1239,11 +1322,9 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     };
 
     /*
-     * This runs on the GTK main thread. The blitter imports the acquire
-     * sync_file into a semaphore, submits the copy with a GPU-side wait on it,
-     * and attaches the copy's completion fence to the shadow DMA-BUF and to
-     * the release syncobj, so nothing here waits for the producer's GPU work.
-     * Both fds are owned by the blitter from this point on.
+     * The blitter imports the acquire on the GPU or checks the signaled
+     * fence after GLib wakes the main loop. An already completed frame
+     * needs no acquire FD. The copy fence orders GDK reads and slot reuse.
      */
     ww_vk_blitter_tick_pending_destroys(&self->vk_blitter);
     const int blit_rc = ww_vk_blitter_blit(&self->vk_blitter,
@@ -1251,11 +1332,11 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
                                            generation->width,
                                            generation->height,
                                            acquire_sync_fd,
-                                           release_syncobj_fd,
-                                           &blitter_release_ops,
+                                           release_fd,
+                                           blitter_finish_release,
                                            &release_context);
     acquire_sync_fd = -1;
-    release_syncobj_fd = -1;
+    release_fd = -1;
     if (blit_rc < 0) {
         g_set_error(error,
                     VIVID_DISPLAY_CONSUMER_BUFFER_PAINTABLE_ERROR,
@@ -1291,6 +1372,9 @@ vivid_display_consumer_buffer_paintable_show_frame_with_sync(
         self->current_width != generation->width ||
         self->current_height != generation->height;
 
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&self->view);
+#endif
     g_clear_object(&self->texture);
     self->texture = texture;
     self->current_width = generation->width;
@@ -1346,12 +1430,8 @@ vivid_display_consumer_buffer_paintable_unbind(
 {
     g_return_if_fail(VIVID_DISPLAY_CONSUMER_IS_BUFFER_PAINTABLE(self));
 
-    /*
-     * Match waywallen's renderer behavior: unbinding a generation releases the
-     * protocol pool but keeps the last already-built GdkTexture on screen. This
-     * avoids white flashes when producer switches content and sends UNBIND after
-     * the first frame of the new generation.
-     */
+    /* Keep the committed child surface or GdkTexture visible until a
+     * replacement frame arrives. Neither requires the retired pool. */
     remove_generation(self, generation);
 }
 
@@ -1368,6 +1448,10 @@ static void
 clear_state(VividDisplayConsumerBufferPaintable* self,
             gboolean                             invalidate)
 {
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&self->view);
+    g_clear_object(&self->surface);
+#endif
     g_clear_object(&self->texture);
     if (self->generations) {
         for (guint i = 0; i < self->generations->len; i++) {
@@ -1376,6 +1460,9 @@ clear_state(VividDisplayConsumerBufferPaintable* self,
         }
         g_ptr_array_set_size(self->generations, 0);
     }
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    g_clear_pointer(&self->direct, vivid_wayland_direct_free);
+#endif
     /* Unlike UNBIND, a full clear ends presentation. Drop the device after
      * its imports so a disconnected monitor does not hold GPU resources
      * until the next GJS collection. A later bind can select a new GPU. */

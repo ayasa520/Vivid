@@ -28,6 +28,7 @@ typedef struct
     guint32 pool_size;
     VividRendererMemorySource memory_source;
     guint32 sync_mode;
+    gboolean acquire_ready;
     guint64 modifier;
 } VividRendererWorkerNegotiation;
 
@@ -36,13 +37,12 @@ typedef struct
     VividRendererHost* host;
     VividGpuDevice gpu;
     gchar* project_path;
-    gchar* render_node;
     gchar* settings_json;
     gchar* properties_json;
     gint drm_fd;
     gint signaled_sync_fd;
+    gboolean acquire_ready;
     VividRendererReleaseTimeline release_timeline;
-    gboolean release_timeline_initialized;
     guint64 pool_generation;
     guint32 pool_buffer_count;
     guint64 next_frame_sequence;

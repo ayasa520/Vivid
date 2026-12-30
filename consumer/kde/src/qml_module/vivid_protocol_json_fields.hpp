@@ -84,6 +84,8 @@ struct DMABUF_CAPS {
     static inline const QString colorCaps{QStringLiteral("colorCaps")};
     static inline const QString deviceUuid{QStringLiteral("deviceUuid")};
     static inline const QString diagnostics{QStringLiteral("diagnostics")};
+    static inline const QString direct{QStringLiteral("direct")};
+    static inline const QString directReleaseCaps{QStringLiteral("directReleaseCaps")};
     static inline const QString driverUuid{QStringLiteral("driverUuid")};
     static inline const QString extentMax{QStringLiteral("extentMax")};
     static inline const QString fourcc{QStringLiteral("fourcc")};

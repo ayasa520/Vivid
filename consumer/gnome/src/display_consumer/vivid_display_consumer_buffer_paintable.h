@@ -25,6 +25,18 @@ G_DECLARE_FINAL_TYPE(VividDisplayConsumerBufferPaintable,
 VividDisplayConsumerBufferPaintable*
 vivid_display_consumer_buffer_paintable_new(void);
 
+/**
+ * vivid_display_consumer_buffer_paintable_set_surface:
+ * @self: the paintable
+ * @surface: (nullable): parent surface, or %NULL before destroying the window
+ *
+ * Detaching preserves the last frame. Set the new surface during realization
+ * so a paused direct view is visible when the parent first maps. Call
+ * vivid_display_consumer_buffer_paintable_clear() to end presentation.
+ */
+void vivid_display_consumer_buffer_paintable_set_surface(
+    VividDisplayConsumerBufferPaintable* self, GdkSurface* surface);
+
 gboolean vivid_display_consumer_buffer_paintable_bind_json(
     VividDisplayConsumerBufferPaintable* self,
     const gchar*                          bind_json,
@@ -36,7 +48,7 @@ gboolean vivid_display_consumer_buffer_paintable_show_frame_with_sync(
     guint64                               generation,
     guint32                               buffer_index,
     gint                                  acquire_sync_fd,
-    gint                                  release_syncobj_fd,
+    gint                                  release_fd,
     GError**                              error);
 
 void vivid_display_consumer_buffer_paintable_set_config(

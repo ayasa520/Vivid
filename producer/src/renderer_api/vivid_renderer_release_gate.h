@@ -17,8 +17,8 @@ typedef struct _VividRendererReleaseGate VividRendererReleaseGate;
 
 /*
  * Internal producer/renderer ABI used to move consumer-release back-pressure to
- * the slot reuse point. The core producer owns the DRM syncobj timeline and
- * exposes this small gate to renderer DMA-BUF producers; renderer code calls it
+ * the slot reuse point. The worker host owns the negotiated release timeline
+ * and exposes this gate to DMA-BUF producers. Renderer code calls it
  * immediately before writing into a reusable export slot. Returning FALSE means
  * the slot is still owned by a slow consumer after timeout_ms and the current
  * renderer frame must be skipped without publishing that slot again.

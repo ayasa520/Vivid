@@ -24,6 +24,21 @@ vivid_wayland_fourcc_supported(uint32_t fourcc)
     return ww_drm_fourcc_supported(fourcc);
 }
 
+/* The wallpaper layer is opaque and the EGL path disables blending. Use
+ * the corresponding packed RGB view so a compositor need not interpret
+ * straight alpha. Check modifier and plane compatibility before offering it. */
+uint32_t
+vivid_wayland_opaque_fourcc(uint32_t fourcc)
+{
+    switch (fourcc) {
+    case WW_DRM_FORMAT_ABGR8888: return WW_DRM_FORMAT_XBGR8888;
+    case WW_DRM_FORMAT_ARGB8888: return WW_DRM_FORMAT_XRGB8888;
+    case WW_DRM_FORMAT_RGBA8888: return WW_DRM_FORMAT_RGBX8888;
+    case WW_DRM_FORMAT_BGRA8888: return WW_DRM_FORMAT_BGRX8888;
+    default: return fourcc;
+    }
+}
+
 void
 vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ...)
 {
@@ -42,31 +57,18 @@ vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ..
 }
 
 bool
-vivid_wayland_release_syncobj_supported(const char* render_node, const char* context)
+vivid_wayland_finish_release(int drm_fd, int token_fd, int sync_file_fd, const char* context)
 {
-    const int fd = vivid_drm_sync_open(render_node);
-    if (fd < 0) {
-        vivid_wayland_warn("cannot open %s for frame releases context=%s: %s",
-                           render_node, context, strerror(-fd));
-        return false;
-    }
-    close(fd);
-    return true;
-}
-
-bool
-vivid_wayland_finish_release(int drm_fd, int syncobj_fd, int sync_file_fd, const char* context)
-{
-    const int rc = vivid_drm_sync_release(drm_fd, syncobj_fd, sync_file_fd);
+    const int rc = vivid_frame_sync_release(drm_fd, token_fd, sync_file_fd);
     if (rc < 0)
         vivid_wayland_warn("frame release failed context=%s: %s", context, strerror(-rc));
     return rc == 0;
 }
 
 void
-vivid_wayland_signal_release_syncobj(int drm_fd, int syncobj_fd, const char* context)
+vivid_wayland_signal_release(int drm_fd, int token_fd, const char* context)
 {
-    vivid_wayland_finish_release(drm_fd, syncobj_fd, -1, context);
+    vivid_wayland_finish_release(drm_fd, token_fd, -1, context);
 }
 
 static char*

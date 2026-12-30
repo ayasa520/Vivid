@@ -73,6 +73,8 @@ J = {
         "colorCaps": "colorCaps",
         "deviceUuid": "deviceUuid",
         "diagnostics": "diagnostics",
+        "direct": "direct",
+        "directReleaseCaps": "directReleaseCaps",
         "driverUuid": "driverUuid",
         "extentMax": "extentMax",
         "fourcc": "fourcc",

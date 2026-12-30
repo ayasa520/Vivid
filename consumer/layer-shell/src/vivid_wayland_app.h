@@ -59,6 +59,7 @@ typedef struct {
     bool premultiplied;
     bool has_config;
     VividWaylandLayout layout;
+    VividWaylandPool* pool;
     GLenum texture_target;
     uint32_t n_buffers;
     VividWaylandBoundBuffer buffers[VIVID_WAYLAND_MAX_BUFFERS];
@@ -70,6 +71,7 @@ typedef struct VividWaylandOutput {
     struct wl_output* wl_output;
     struct zxdg_output_v1* xdg_output;
     struct wl_surface* surface;
+    VividWaylandView* view;
     struct zwlr_layer_surface_v1* layer_surface;
     struct wp_viewport* viewport;
     struct wp_fractional_scale_v1* fractional_scale;
@@ -141,6 +143,7 @@ typedef struct VividWaylandApp {
     struct wp_fractional_scale_manager_v1* fractional_manager;
 
     VividWaylandEgl egl;
+    VividWaylandDirect* direct;
     VividWaylandOutput outputs[VIVID_WAYLAND_MAX_OUTPUTS];
     uint32_t n_outputs;
 

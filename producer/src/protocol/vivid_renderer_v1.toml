@@ -22,6 +22,7 @@ MAX_STATE_JSON_BYTES = 65536
 MAX_DIAGNOSTIC_BYTES = 4096
 MAX_FORMAT_CAPS = 128
 MAX_POOL_BUFFERS = 8
+FRAME_ACQUIRE_READY = 1
 MAX_PLANES = 4
 MAX_AUDIO_SAMPLES = 128
 UUID_BYTES = 16
@@ -67,6 +68,10 @@ members = [
   { name = "IMPLICIT", value = 1 },
   { name = "SYNCOBJ_BINARY", value = 2 },
   { name = "SYNCOBJ_TIMELINE", value = 4 },
+  # RELEASE_TIMELINE carries a nonblocking eventfd instead of a DRM handle.
+  { name = "EVENTFD_TIMELINE", value = 8 },
+  # Negotiated independently of the worker's release timeline transport.
+  { name = "ACQUIRE_READY", value = 16 },
 ]
 
 [enums.memory-hint]
@@ -186,7 +191,7 @@ fields = [
 tail = [
   { name = "renderer_id", type = "utf8", length-field = "renderer_id_length", min = 1, max = "MAX_RENDERER_ID_BYTES" },
   { name = "project_path", type = "utf8", length-field = "project_path_length", min = 1, max = "MAX_PROJECT_PATH_BYTES" },
-  { name = "render_node", type = "utf8", length-field = "render_node_length", min = 1, max = "MAX_RENDER_NODE_BYTES" },
+  { name = "render_node", type = "utf8", length-field = "render_node_length", min = 0, max = "MAX_RENDER_NODE_BYTES" },
   { name = "settings_json", type = "utf8", length-field = "settings_json_length", max = "MAX_SETTINGS_JSON_BYTES" },
   { name = "properties_json", type = "utf8", length-field = "properties_json_length", max = "MAX_PROPERTIES_JSON_BYTES" },
 ]
@@ -356,7 +361,7 @@ fields = [
   { name = "render_node_length", type = "u32" },
 ]
 tail = [
-  { name = "render_node", type = "utf8", length-field = "render_node_length", min = 1, max = "MAX_RENDER_NODE_BYTES" },
+  { name = "render_node", type = "utf8", length-field = "render_node_length", min = 0, max = "MAX_RENDER_NODE_BYTES" },
 ]
 
 [messages.format-caps]
@@ -417,7 +422,7 @@ name = "FRAME_READY"
 opcode = 0x8006
 direction = "worker-to-daemon"
 request-id = "zero"
-fds = { rule = "exact", count = 1 }
+fds = { rule = "unless-flag", field = "flags", mask = "FRAME_ACQUIRE_READY" }
 fields = [
   { name = "pool_generation", type = "u64" },
   { name = "buffer_index", type = "u32" },

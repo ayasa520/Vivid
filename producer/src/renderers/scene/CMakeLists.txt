@@ -122,10 +122,25 @@ if(VIVID_BUILD_SCENE_CAPTURE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     ${LIBDRM_LIBRARIES}
     wescene-renderer
   )
+  # Golden loads this library directly from the build tree. Keep CMake's
+  # runtime paths to staged dependencies such as DXC. Only the packaged
+  # worker gets a copy of libdxcompiler.so beside its executable.
   set_target_properties(VividScene PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/out
     OUTPUT_NAME VividScene
-    INSTALL_RPATH "$ORIGIN"
-    BUILD_WITH_INSTALL_RPATH TRUE
+    BUILD_RPATH "$ORIGIN"
+    BUILD_RPATH_USE_ORIGIN TRUE
   )
+
+  if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    # Compare the host Python layout with the capture library's native ABI
+    # without enumerating a GPU or passing an unchecked buffer to C.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME golden_gpu_abi
+      COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/producer/golden/check_gpu_abi.py"
+              "$<TARGET_FILE:VividScene>" "${CMAKE_C_COMPILER}"
+              "-I${CMAKE_CURRENT_SOURCE_DIR}/../../graphics" ${GLIB_CFLAGS}
+    )
+  endif()
 endif()

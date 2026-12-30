@@ -2,20 +2,26 @@
 #define VIVID_RENDERER_RELEASE_TIMELINE_H
 
 #include <glib.h>
+#include "vivid_renderer_protocol.h"
 
 G_BEGIN_DECLS
 
 typedef struct
 {
+    VividRendererSyncCap mode;
     gint drm_fd;
     guint32 handle;
+    gint event_fd;
+    guint64 completed;
+    GCond changed;
+    gboolean polling;
     guint64 next_point;
     gboolean export_taken;
     GMutex lock;
 } VividRendererReleaseTimeline;
 
 /*
- * Initialize an unsignaled DRM timeline syncobj on drm_fd. The render-node FD
+ * Initialize a DRM timeline, or an eventfd counter if unavailable or -1. The DRM FD
  * remains borrowed and must outlive the timeline.
  */
 gboolean vivid_renderer_release_timeline_init(
@@ -24,7 +30,7 @@ gboolean vivid_renderer_release_timeline_init(
     GError** error);
 
 /*
- * Export the timeline exactly once. On success, out_fd owns a CLOEXEC syncobj
+ * Export the timeline exactly once. On success, out_fd owns a CLOEXEC timeline
  * descriptor intended to move into RELEASE_TIMELINE's SCM_RIGHTS transaction.
  */
 gboolean vivid_renderer_release_timeline_take_export_fd(
@@ -43,8 +49,8 @@ gboolean vivid_renderer_release_timeline_wait(
     guint timeout_ms,
     GError** error);
 
-/* Complete a point locally when its frame could not be published. */
-gboolean vivid_renderer_release_timeline_signal(
+/* Roll back the latest reservation only if publication failed. */
+gboolean vivid_renderer_release_timeline_cancel(
     VividRendererReleaseTimeline* timeline,
     guint64 release_point,
     GError** error);

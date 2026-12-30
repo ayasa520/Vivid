@@ -6,7 +6,7 @@
  */
 
 /*
- * libwaywallen_display — Vulkan dmabuf -> shadow blitter.
+ * Vulkan DMA-BUF ownership transitions and shadow copies.
  *
  * Compiled only when WW_HAVE_VULKAN is defined. Reuses
  * ww_vk_backend_t for the device-level fns shared with the dmabuf
@@ -17,6 +17,8 @@
 #ifdef WW_HAVE_VULKAN
 
 #    include "vivid_vulkan_blit.h"
+#    include "../../common/vivid_sync_file.h"
+#    include "../../common/vivid_vulkan_sync.h"
 #    include "log_internal.h"
 
 #    include <errno.h>
@@ -115,8 +117,13 @@ static int create_slot_objects(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot) {
         return -EIO;
     }
 
+    VkExportFenceCreateInfo export_fence = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
     VkFenceCreateInfo fci = {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = b->backend.vkGetFenceFdKHR ? &export_fence : NULL,
         .flags = 0,
     };
     vr = b->vkCreateFence(b->backend.device, &fci, NULL, &slot->fence);
@@ -130,13 +137,17 @@ static int create_slot_objects(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot) {
     VkSemaphoreCreateInfo acquire_sci = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     };
-    vr = b->backend.vkCreateSemaphore(b->backend.device, &acquire_sci, NULL, &slot->acquire_sem);
+    if (b->backend.vkImportSemaphoreFdKHR)
+        vr = b->backend.vkCreateSemaphore(b->backend.device, &acquire_sci, NULL, &slot->acquire_sem);
     if (vr != VK_SUCCESS) {
         ww_log(WAYWALLEN_LOG_ERROR,
                "vk blitter: vkCreateSemaphore(acquire) failed: %s",
                ww_vk_result_str(vr));
         return -EIO;
     }
+
+    if (!b->backend.vkGetSemaphoreFdKHR)
+        return 0;
 
     /* Exportable signal semaphore (SYNC_FD). Pattern matches GTK's
      * gsk/gpu/gskgpudownloadop.c — signal in submit, vkGetSemaphoreFdKHR
@@ -160,6 +171,10 @@ static int create_slot_objects(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot) {
 }
 
 static void destroy_slot_objects(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot) {
+    if (slot->completion_fd >= 0) {
+        close(slot->completion_fd);
+        slot->completion_fd = -1;
+    }
     if (slot->export_sem != VK_NULL_HANDLE && b->backend.vkDestroySemaphore) {
         b->backend.vkDestroySemaphore(b->backend.device, slot->export_sem, NULL);
         slot->export_sem = VK_NULL_HANDLE;
@@ -187,59 +202,56 @@ static int create_cmd_objects(ww_vk_blitter_t* b) {
     }
     b->next_slot = 0;
 
-    b->vkGetSemaphoreFdKHR = (PFN_vkGetSemaphoreFdKHR)b->backend.vkGetDeviceProcAddr(
-        b->backend.device, "vkGetSemaphoreFdKHR");
-    if (! b->vkGetSemaphoreFdKHR) {
-        ww_log(WAYWALLEN_LOG_ERROR, "vk blitter: vkGetSemaphoreFdKHR not resolvable");
-        return -ENOSYS;
-    }
+    ww_log(WAYWALLEN_LOG_INFO, "vk blitter: acquire=%s release=%s",
+           b->backend.vkImportSemaphoreFdKHR ? "semaphore" : "host",
+           b->backend.vkGetSemaphoreFdKHR ? "semaphore" :
+           b->backend.vkGetFenceFdKHR ? "fence" : "host");
     return 0;
 }
 
-/*
- * Bounded wait for every armed slot. Fences that signaled are reset so the
- * slots are immediately reusable; a slot whose fence is still pending after
- * the timeout stays armed because resetting or recycling it would be
- * undefined behaviour while the GPU may still execute its command buffer.
- */
+/* Use a single retirement operation for normal ring reuse, teardown and
+ * export failures. After copy-transference export only the sync_file tracks
+ * the submission. Without an export the original fence is still armed. */
+static VkResult retire_slot(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot, uint64_t timeout_ns)
+{
+    if (!slot->armed)
+        return VK_SUCCESS;
+    if (slot->completion_fd >= 0) {
+        const int status = vivid_sync_file_wait(slot->completion_fd, timeout_ns);
+        if (status == -ETIMEDOUT)
+            return VK_TIMEOUT;
+        if (status < 0)
+            return VK_ERROR_DEVICE_LOST;
+        close(slot->completion_fd);
+        slot->completion_fd = -1;
+    } else {
+        VkResult vr = timeout_ns
+            ? b->vkWaitForFences(b->backend.device, 1, &slot->fence, VK_TRUE, timeout_ns)
+            : b->vkGetFenceStatus(b->backend.device, slot->fence);
+        if (vr != VK_SUCCESS)
+            return vr == VK_NOT_READY ? VK_TIMEOUT : vr;
+        vr = b->vkResetFences(b->backend.device, 1, &slot->fence);
+        if (vr != VK_SUCCESS)
+            return vr;
+    }
+    slot->armed = false;
+    return VK_SUCCESS;
+}
+
 int ww_vk_blitter_drain(ww_vk_blitter_t* b, uint64_t timeout_ns) {
-    if (! b || ! b->initialized) return -EINVAL;
-
-    VkFence  pending[WW_VK_BLIT_RING_SIZE];
-    uint32_t pending_count = 0;
-    for (unsigned i = 0; i < WW_VK_BLIT_RING_SIZE; i++) {
-        if (b->ring[i].armed) pending[pending_count++] = b->ring[i].fence;
+    if (!b || !b->initialized) return -EINVAL;
+    const int64_t deadline = vivid_monotonic_ns() + (int64_t)timeout_ns;
+    int result = 0;
+    for (unsigned i = 0; i < WW_VK_BLIT_RING_SIZE; ++i) {
+        if (!b->ring[i].armed) continue;
+        const int64_t remaining = deadline - vivid_monotonic_ns();
+        const VkResult vr = retire_slot(b, &b->ring[i], remaining > 0 ? remaining : 0);
+        if (vr == VK_TIMEOUT)
+            result = -ETIMEDOUT;
+        else if (vr != VK_SUCCESS)
+            return -EIO;
     }
-    if (pending_count == 0) return 0;
-
-    VkResult vr =
-        b->vkWaitForFences(b->backend.device, pending_count, pending, VK_TRUE, timeout_ns);
-    if (vr == VK_TIMEOUT) {
-        /* Reclaim whatever did finish so a wedged copy does not pin the
-         * whole ring. */
-        for (unsigned i = 0; i < WW_VK_BLIT_RING_SIZE; i++) {
-            ww_vk_blit_slot_t* slot = &b->ring[i];
-            if (! slot->armed) continue;
-            if (b->vkGetFenceStatus(b->backend.device, slot->fence) == VK_SUCCESS) {
-                b->vkResetFences(b->backend.device, 1, &slot->fence);
-                slot->armed = false;
-            }
-        }
-        return -ETIMEDOUT;
-    }
-    if (vr != VK_SUCCESS) {
-        ww_log(WAYWALLEN_LOG_WARN,
-               "vk blitter: drain vkWaitForFences failed: %s",
-               ww_vk_result_str(vr));
-        return -EIO;
-    }
-    for (unsigned i = 0; i < WW_VK_BLIT_RING_SIZE; i++) {
-        ww_vk_blit_slot_t* slot = &b->ring[i];
-        if (! slot->armed) continue;
-        b->vkResetFences(b->backend.device, 1, &slot->fence);
-        slot->armed = false;
-    }
-    return 0;
+    return result;
 }
 
 int ww_vk_blitter_init(ww_vk_blitter_t* b, VkInstance instance, VkPhysicalDevice physical_device,
@@ -258,6 +270,9 @@ int ww_vk_blitter_init(ww_vk_blitter_t* b, VkInstance instance, VkPhysicalDevice
         return -EINVAL;
     }
     memset(b, 0, sizeof(*b));
+    b->shadow_export_fd = -1;
+    for (unsigned i = 0; i < WW_VK_BLIT_RING_SIZE; ++i)
+        b->ring[i].completion_fd = -1;
 
     int rc = ww_vk_backend_load(&b->backend,
                                 instance,
@@ -712,10 +727,10 @@ static VkImageSubresourceRange full_color_range(void) {
     return r;
 }
 
-static void close_release_syncobj_fd(int* release_syncobj_fd) {
-    if (release_syncobj_fd && *release_syncobj_fd >= 0) {
-        close(*release_syncobj_fd);
-        *release_syncobj_fd = -1;
+static void close_release_token_fd(int* release_token_fd) {
+    if (release_token_fd && *release_token_fd >= 0) {
+        close(*release_token_fd);
+        *release_token_fd = -1;
     }
 }
 
@@ -726,23 +741,23 @@ static void close_acquire_sync_fd(int* acquire_sync_fd) {
     }
 }
 
-/* Host-signal the release syncobj and close it. Used whenever no GPU work
+/* Host-signal the release token and close it. Used whenever no GPU work
  * references the source image any more (or never did). */
-static void finish_release_syncobj_fd(int* release_syncobj_fd,
-                                      const ww_vk_blit_release_ops_t* release_ops,
+static void finish_release_token_fd(int* release_token_fd,
+                                      ww_vk_blit_release_fn release,
                                       void* release_user_data, const char* context) {
-    if (! release_syncobj_fd || *release_syncobj_fd < 0) return;
+    if (! release_token_fd || *release_token_fd < 0) return;
 
-    if (release_ops && release_ops->signal_release) {
-        int rc = release_ops->signal_release(*release_syncobj_fd, release_user_data);
+    if (release) {
+        int rc = release(*release_token_fd, -1, release_user_data);
         if (rc != 0) {
             ww_log(WAYWALLEN_LOG_WARN,
-                   "vk blitter: release syncobj signal failed rc=%d context=%s",
+                   "vk blitter: release token signal failed rc=%d context=%s",
                    rc,
                    context ? context : "unknown");
         }
     }
-    close_release_syncobj_fd(release_syncobj_fd);
+    close_release_token_fd(release_token_fd);
 }
 
 /*
@@ -776,28 +791,22 @@ static void recreate_export_semaphore(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slo
 }
 
 /*
- * Fallback for drivers where the copy's completion cannot be exported as a
- * sync_file: wait for the slot's fence on the CPU (bounded) and then
- * host-signal the release. This is the pre-ring behaviour and is only taken
- * after an export failure, so the steady state never blocks the caller.
+ * A host wait covers both missing export support and a failure to deliver
+ * the fence to either reader. A submitted copy is not yet safe to present
+ * when the shadow DMA-BUF has no reservation fence. Report a failed wait
+ * to the toolkit as well as withholding the producer's release.
  */
-static void finish_release_after_cpu_wait(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot,
-                                          int* release_syncobj_fd,
-                                          const ww_vk_blit_release_ops_t* release_ops,
-                                          void* release_user_data) {
-    /* 2 s is well above any plausible copy duration on a healthy GPU; a
-     * longer wait means the device is wedged and the daemon's own release
-     * reaper will force the slot free. */
+static int finish_release_after_cpu_wait(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot,
+                                         int* release_token_fd,
+                                         ww_vk_blit_release_fn release,
+                                         void* release_user_data) {
     static const uint64_t WW_BLIT_FALLBACK_WAIT_NS = 2ull * 1000ull * 1000ull * 1000ull;
-    VkResult vr = b->vkWaitForFences(
-        b->backend.device, 1, &slot->fence, VK_TRUE, WW_BLIT_FALLBACK_WAIT_NS);
+    const VkResult vr = retire_slot(b, slot, WW_BLIT_FALLBACK_WAIT_NS);
     if (vr == VK_SUCCESS) {
-        b->vkResetFences(b->backend.device, 1, &slot->fence);
-        slot->armed = false;
         if (slot->export_sem_stale) recreate_export_semaphore(b, slot);
-        finish_release_syncobj_fd(
-            release_syncobj_fd, release_ops, release_user_data, "shadow-copy-complete-cpu-wait");
-        return;
+        finish_release_token_fd(
+            release_token_fd, release, release_user_data, "shadow-copy-complete-cpu-wait");
+        return 0;
     }
     if (vr == VK_TIMEOUT) {
         ww_log(WAYWALLEN_LOG_WARN,
@@ -806,80 +815,83 @@ static void finish_release_after_cpu_wait(ww_vk_blitter_t* b, ww_vk_blit_slot_t*
                (unsigned long long)(WW_BLIT_FALLBACK_WAIT_NS / 1000000ull));
     } else {
         ww_log(WAYWALLEN_LOG_WARN,
-               "vk blitter: fallback vkWaitForFences failed: %s",
+               "vk blitter: fallback completion wait failed: %s",
                ww_vk_result_str(vr));
     }
     /* The GPU may still read the source image: do not host-signal. */
-    close_release_syncobj_fd(release_syncobj_fd);
+    close_release_token_fd(release_token_fd);
+    return vr == VK_TIMEOUT ? -ETIMEDOUT : -EIO;
 }
 
 /*
- * Export the pending copy's completion and hand it to both readers that
- * must order against the copy: the shadow dmabuf's dma_resv (GSK samples
- * the shadow through kernel implicit sync) and the daemon's release syncobj
- * (the producer's release gate waits on it before rendering into the source
- * slot again). Neither wait happens on this thread.
- *
- * Returns 0 when the release was attached to the fence (or no release
- * syncobj was supplied), -ENOSYS when the export itself failed (the slot's
- * export semaphore is now stale), -EIO when only the release attachment
- * failed. Callers fall back to a CPU wait for the release on any failure.
+ * The release callback orders source slot reuse. Only a copy to an
+ * exported shadow also needs a reservation fence for GSK sampling.
+ * Any failure requires a host wait before acknowledging slot reuse.
  */
-static int publish_copy_completion(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot,
-                                   int release_syncobj_fd,
-                                   const ww_vk_blit_release_ops_t* release_ops,
-                                   void* release_user_data) {
-    int                     sync_fd = -1;
-    VkSemaphoreGetFdInfoKHR get     = {
-        .sType      = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-        .semaphore  = slot->export_sem,
-        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-    };
-    VkResult er = b->vkGetSemaphoreFdKHR(b->backend.device, &get, &sync_fd);
-    if (er != VK_SUCCESS || sync_fd < 0) {
-        if (! b->sync_file_export_unavailable) {
-            ww_log(WAYWALLEN_LOG_WARN,
-                   "vk blitter: vkGetSemaphoreFdKHR(SYNC_FD) failed: %s; "
-                   "falling back to CPU fence waits for release signaling",
-                   ww_vk_result_str(er));
-            b->sync_file_export_unavailable = true;
+static int publish_completion(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot,
+                              int shadow_fd, int release_token_fd,
+                              ww_vk_blit_release_fn release, void* release_user_data) {
+    int sync_fd = -1;
+    VkResult er;
+    if (b->backend.vkGetFenceFdKHR) {
+        er = vivid_vk_export_fence(b->backend.vkGetFenceFdKHR, b->backend.device,
+                                   slot->fence, &sync_fd);
+        if (er == VK_SUCCESS) {
+            slot->completion_fd = sync_fd;
+            slot->armed = sync_fd >= 0;
         }
-        slot->export_sem_stale = true;
+    } else {
+        VkSemaphoreGetFdInfoKHR get = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            .semaphore = slot->export_sem,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        er = b->backend.vkGetSemaphoreFdKHR(b->backend.device, &get, &sync_fd);
+        slot->export_sem_stale = er != VK_SUCCESS;
+    }
+    if (er != VK_SUCCESS) {
+        ww_log(WAYWALLEN_LOG_WARN, "vk blitter: SYNC_FD export failed: %s; using host waits",
+               ww_vk_result_str(er));
+        b->sync_file_export_unavailable = true;
         return -ENOSYS;
     }
-    /* SYNC_FD export has copy transference and resets the semaphore. */
-    slot->export_sem_stale = false;
+    /* Vulkan allows -1 on success for an already signaled payload. The
+     * shadow is immediately readable and no descriptor needs transferring. */
+    if (sync_fd < 0) {
+        if (release_token_fd < 0) return 0;
+        return release ? release(release_token_fd, -1, release_user_data) : -EIO;
+    }
 
-    if (b->shadow_export_fd >= 0) {
+    if (shadow_fd >= 0) {
         struct ww_dma_buf_sync_file sf = {
             .flags = DMA_BUF_SYNC_WRITE,
             .fd    = sync_fd,
         };
-        if (ioctl(b->shadow_export_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &sf) != 0) {
+        if (ioctl(shadow_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &sf) != 0) {
             ww_log(WAYWALLEN_LOG_WARN,
                    "vk blitter: dma_buf import_sync_file(fd=%d shadow=%d) failed: %s",
                    sync_fd,
-                   b->shadow_export_fd,
+                   shadow_fd,
                    strerror(errno));
+            /* GDK relies on the shadow's reservation fence. If the kernel
+             * cannot attach it, wait before exposing any pixels to GDK. */
+            if (slot->completion_fd != sync_fd) close(sync_fd);
+            return -ENOSYS;
         }
     }
 
     int rc = 0;
-    if (release_syncobj_fd >= 0) {
-        rc = -ENOSYS;
-        if (release_ops && release_ops->import_release_sync_file) {
-            rc = release_ops->import_release_sync_file(
-                release_syncobj_fd, sync_fd, release_user_data);
-        }
+    if (release_token_fd >= 0) {
+        rc = release ? release(release_token_fd, sync_fd, release_user_data) : -ENOSYS;
         if (rc != 0) {
             ww_log(WAYWALLEN_LOG_WARN,
-                   "vk blitter: attaching copy fence to release syncobj failed rc=%d; "
+                   "vk blitter: attaching completion fence to release token failed rc=%d; "
                    "falling back to a CPU wait for this frame",
                    rc);
             rc = -EIO;
         }
     }
-    close(sync_fd);
+    if (slot->completion_fd != sync_fd) close(sync_fd);
     return rc;
 }
 
@@ -893,8 +905,8 @@ static ww_vk_blit_slot_t* acquire_ring_slot(ww_vk_blitter_t* b, bool* out_device
     *out_device_failed      = false;
     ww_vk_blit_slot_t* slot = &b->ring[b->next_slot];
     if (slot->armed) {
-        VkResult status = b->vkGetFenceStatus(b->backend.device, slot->fence);
-        if (status == VK_NOT_READY) return NULL;
+        VkResult status = retire_slot(b, slot, 0);
+        if (status == VK_TIMEOUT) return NULL;
         if (status != VK_SUCCESS) {
             ww_log(WAYWALLEN_LOG_ERROR,
                    "vk blitter: vkGetFenceStatus failed: %s",
@@ -902,8 +914,6 @@ static ww_vk_blit_slot_t* acquire_ring_slot(ww_vk_blitter_t* b, bool* out_device
             *out_device_failed = true;
             return NULL;
         }
-        b->vkResetFences(b->backend.device, 1, &slot->fence);
-        slot->armed = false;
     }
     if (slot->export_sem_stale) recreate_export_semaphore(b, slot);
     return slot;
@@ -915,7 +925,7 @@ static void log_dropped_frame(ww_vk_blitter_t* b) {
      * journal without flooding it at frame rate. */
     if (b->dropped_frames == 1 || b->dropped_frames - b->dropped_frames_logged >= 64) {
         ww_log(WAYWALLEN_LOG_WARN,
-               "vk blitter: all %u shadow copies still in flight; dropped frame "
+               "vk blitter: all %u submissions still in flight; dropped frame "
                "(total dropped=%" PRIu64 ")",
                (unsigned)WW_VK_BLIT_RING_SIZE,
                b->dropped_frames);
@@ -923,87 +933,8 @@ static void log_dropped_frame(ww_vk_blitter_t* b) {
     }
 }
 
-int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_t h,
-                       int acquire_sync_fd, int release_syncobj_fd,
-                       const ww_vk_blit_release_ops_t* release_ops, void* release_user_data) {
-    if (! b || ! b->initialized || b->shadow_image == VK_NULL_HANDLE) {
-        close_acquire_sync_fd(&acquire_sync_fd);
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "invalid-blitter");
-        return -EINVAL;
-    }
-    if (imported == VK_NULL_HANDLE || w == 0 || h == 0) {
-        close_acquire_sync_fd(&acquire_sync_fd);
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "invalid-frame");
-        return -EINVAL;
-    }
-    if (w != b->shadow_w || h != b->shadow_h) {
-        ww_log(WAYWALLEN_LOG_WARN,
-               "vk blitter: size mismatch (frame=%ux%u shadow=%ux%u)",
-               w,
-               h,
-               b->shadow_w,
-               b->shadow_h);
-        close_acquire_sync_fd(&acquire_sync_fd);
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "size-mismatch");
-        return -EINVAL;
-    }
-
-    bool               device_failed = false;
-    ww_vk_blit_slot_t* slot          = acquire_ring_slot(b, &device_failed);
-    if (! slot) {
-        /* Nothing was submitted for this frame, so the source slot can go
-         * straight back to the producer. The shadow keeps the last frame
-         * whose copy landed, which is the correct image to keep showing
-         * while the GPU catches up. */
-        close_acquire_sync_fd(&acquire_sync_fd);
-        finish_release_syncobj_fd(&release_syncobj_fd,
-                                  release_ops,
-                                  release_user_data,
-                                  device_failed ? "fence-status-failed" : "blit-ring-full");
-        if (device_failed) return -EIO;
-        log_dropped_frame(b);
-        return WW_VK_BLIT_DROPPED;
-    }
-    /* Only signal the export semaphore when the export path is usable;
-     * otherwise every submission would leave it signaled. */
-    const bool use_export_sem =
-        ! b->sync_file_export_unavailable && slot->export_sem != VK_NULL_HANDLE;
-
-    /* The queue wait consumed the previous temporary payload when this
-     * slot's earlier submission executed, so importing again is legal. The
-     * import consumes the fd on success. */
-    VkSemaphore wait_sem = VK_NULL_HANDLE;
-    if (acquire_sync_fd >= 0) {
-        int import_rc = ww_vk_import_sync_fd(&b->backend, slot->acquire_sem, acquire_sync_fd);
-        if (import_rc != 0) {
-            close_acquire_sync_fd(&acquire_sync_fd);
-            finish_release_syncobj_fd(
-                &release_syncobj_fd, release_ops, release_user_data, "acquire-import-failed");
-            return -EIO;
-        }
-        acquire_sync_fd = -1;
-        wait_sem        = slot->acquire_sem;
-    }
-
-    b->vkResetCommandPool(b->backend.device, slot->pool, 0);
-
-    VkCommandBufferBeginInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    VkResult vr = b->vkBeginCommandBuffer(slot->cb, &bi);
-    if (vr != VK_SUCCESS) {
-        ww_log(WAYWALLEN_LOG_ERROR,
-               "vk blitter: vkBeginCommandBuffer failed: %s",
-               ww_vk_result_str(vr));
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "begin-command-buffer-failed");
-        return -EIO;
-    }
-
+static void record_shadow_copy(ww_vk_blitter_t* b, ww_vk_blit_slot_t* slot,
+                               VkImage imported, uint32_t w, uint32_t h) {
     /* The producer releases DMA-BUF images to FOREIGN in GENERAL layout.
      * Acquiring from UNDEFINED would legally discard contents on drivers that
      * keep modifier metadata such as DCC, so mirror waywallen's ownership
@@ -1116,17 +1047,139 @@ int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_
                             NULL,
                             2,
                             post_bars);
+}
+
+/* The same queue submits Qt's draws between switches. The outgoing image
+ * can have been sampled any number of times, even on otherwise idle frames.
+ * Release it to FOREIGN only after those reads. The incoming image is
+ * acquired before the next render pass and keeps its shader-readable layout
+ * for as long as the scene graph points to it. */
+static void record_sample_switch(ww_vk_blitter_t* b, VkCommandBuffer cb,
+                                 VkImage previous, VkImage next) {
+    VkImageMemoryBarrier barriers[2];
+    uint32_t count = 0;
+    if (previous != VK_NULL_HANDLE) {
+        barriers[count++] = (VkImageMemoryBarrier) {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = b->backend.queue_family_index,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .image = previous,
+            .subresourceRange = full_color_range(),
+        };
+    }
+    if (next != VK_NULL_HANDLE) {
+        barriers[count++] = (VkImageMemoryBarrier) {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .dstQueueFamilyIndex = b->backend.queue_family_index,
+            .image = next,
+            .subresourceRange = full_color_range(),
+        };
+    }
+    b->vkCmdPipelineBarrier(cb,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            0, 0, NULL, 0, NULL, count, barriers);
+}
+
+/* Share the bounded submission ring, acquire semaphore and fence export.
+ * The two release cases have different ownership on pre-submit failure.
+ * release_token_fd is the new copy source, previous_token_fd is borrowed
+ * from a displayed texture and cannot be consumed until vkQueueSubmit. */
+static int submit_frame(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_t h,
+                        int acquire_sync_fd, int release_token_fd,
+                        VkImage previous, int* previous_token_fd,
+                        ww_vk_blit_release_fn release, void* release_user_data) {
+    bool               device_failed = false;
+    ww_vk_blit_slot_t* slot          = acquire_ring_slot(b, &device_failed);
+    if (! slot) {
+        /* Only an unconsumed copy source may be released on a drop.
+         * A sampled image stays with the scene graph until a real switch. */
+        close_acquire_sync_fd(&acquire_sync_fd);
+        finish_release_token_fd(&release_token_fd,
+                                  release,
+                                  release_user_data,
+                                  device_failed ? "fence-status-failed" : "blit-ring-full");
+        if (device_failed) return -EIO;
+        log_dropped_frame(b);
+        return WW_VK_BLIT_DROPPED;
+    }
+    /* Only signal the export semaphore when the export path is usable;
+     * otherwise every submission would leave it signaled. */
+    const bool use_export_sem =
+        (!previous_token_fd || *previous_token_fd >= 0) &&
+        !b->sync_file_export_unavailable && slot->export_sem != VK_NULL_HANDLE;
+
+    /* The queue wait consumed the previous temporary payload when this
+     * slot's earlier submission executed, so importing again is legal. The
+     * import consumes the fd on success. */
+    VkSemaphore wait_sem = VK_NULL_HANDLE;
+    if (acquire_sync_fd >= 0 && !b->backend.vkImportSemaphoreFdKHR) {
+        /* The UI loop has already observed readability. Verify completion
+         * without a second wait before permitting any reads from the image. */
+        const int rc = vivid_sync_file_check_signaled(acquire_sync_fd);
+        close_acquire_sync_fd(&acquire_sync_fd);
+        if (rc != 0) {
+            finish_release_token_fd(
+                &release_token_fd, release, release_user_data, "acquire-fence-failed");
+            return rc;
+        }
+    } else if (acquire_sync_fd >= 0) {
+        int import_rc = ww_vk_import_sync_fd(&b->backend, slot->acquire_sem, acquire_sync_fd);
+        if (import_rc != 0) {
+            close_acquire_sync_fd(&acquire_sync_fd);
+            finish_release_token_fd(
+                &release_token_fd, release, release_user_data, "acquire-import-failed");
+            return -EIO;
+        }
+        acquire_sync_fd = -1;
+        wait_sem        = slot->acquire_sem;
+    }
+
+    VkResult vr = b->vkResetCommandPool(b->backend.device, slot->pool, 0);
+    if (vr != VK_SUCCESS) {
+        ww_log(WAYWALLEN_LOG_ERROR, "vk blitter: vkResetCommandPool failed: %s", ww_vk_result_str(vr));
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "reset-command-pool-failed");
+        return -EIO;
+    }
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vr = b->vkBeginCommandBuffer(slot->cb, &bi);
+    if (vr != VK_SUCCESS) {
+        ww_log(WAYWALLEN_LOG_ERROR,
+               "vk blitter: vkBeginCommandBuffer failed: %s",
+               ww_vk_result_str(vr));
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "begin-command-buffer-failed");
+        return -EIO;
+    }
+
+    if (previous_token_fd)
+        record_sample_switch(b, slot->cb, previous, imported);
+    else
+        record_shadow_copy(b, slot, imported, w, h);
 
     vr = b->vkEndCommandBuffer(slot->cb);
     if (vr != VK_SUCCESS) {
         ww_log(
             WAYWALLEN_LOG_ERROR, "vk blitter: vkEndCommandBuffer failed: %s", ww_vk_result_str(vr));
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "end-command-buffer-failed");
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "end-command-buffer-failed");
         return -EIO;
     }
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags wait_stage = previous_token_fd ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+                                                       : VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo         si         = {
         .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount   = (wait_sem != VK_NULL_HANDLE) ? 1u : 0u,
@@ -1137,48 +1190,90 @@ int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_
         .signalSemaphoreCount = use_export_sem ? 1u : 0u,
         .pSignalSemaphores    = use_export_sem ? &slot->export_sem : NULL,
     };
-    /* Don't try to signal release_syncobj_fd from this submit via
-     * vkImportSemaphoreFdKHR(OPAQUE_FD): NVIDIA rejects drm_syncobj
-     * fds with "Failed to allocate semaphore device memory". Export
-     * the signal semaphore as a sync_file instead and attach it to the
-     * syncobj with a kernel ioctl below — works on every driver. */
+    /* Only Vulkan synchronization primitives participate in this submit.
+     * The caller's release token stays opaque to the Vulkan backend. */
     vr = b->vkQueueSubmit(b->queue, 1, &si, slot->fence);
     if (vr != VK_SUCCESS) {
         ww_log(WAYWALLEN_LOG_ERROR, "vk blitter: vkQueueSubmit failed: %s", ww_vk_result_str(vr));
-        finish_release_syncobj_fd(
-            &release_syncobj_fd, release_ops, release_user_data, "queue-submit-failed");
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "queue-submit-failed");
         return -EIO;
     }
     slot->armed  = true;
     b->next_slot = (b->next_slot + 1u) % WW_VK_BLIT_RING_SIZE;
 
-    if (! use_export_sem) {
-        /* Legacy path: nothing can wait on the GPU for us, so block here
-         * exactly like the original single-buffered blitter did. */
-        finish_release_after_cpu_wait(b, slot, &release_syncobj_fd, release_ops, release_user_data);
-        if (! slot->armed) b->shadow_has_content = true;
-        return WW_VK_BLIT_SUBMITTED;
+    if (previous_token_fd) {
+        release_token_fd = *previous_token_fd;
+        *previous_token_fd = -1;
+        /* The first acquire has no outgoing image. Submission order and the
+         * barrier suffice for the scene graph, so export no completion. */
+        if (release_token_fd < 0) return WW_VK_BLIT_SUBMITTED;
+    }
+    const bool use_export_fence = !b->sync_file_export_unavailable && b->backend.vkGetFenceFdKHR;
+    if ((use_export_sem || use_export_fence) &&
+        publish_completion(b, slot, previous_token_fd ? -1 : b->shadow_export_fd,
+                           release_token_fd, release, release_user_data) == 0) {
+        close_release_token_fd(&release_token_fd);
+    } else {
+        const int rc = finish_release_after_cpu_wait(
+            b, slot, &release_token_fd, release, release_user_data);
+        /* After a successful switch the new image belongs to the queue
+         * even if the old release could not be published. Its token must
+         * stay with the caller. A failed wait already withheld the old
+         * token, so the producer will retire that pool without reuse. */
+        if (rc < 0 && !previous_token_fd) {
+            b->shadow_has_content = false;
+            return rc;
+        }
+    }
+    if (!previous_token_fd) b->shadow_has_content = true;
+    return WW_VK_BLIT_SUBMITTED;
+}
+
+int ww_vk_blitter_blit(ww_vk_blitter_t* b, VkImage imported, uint32_t w, uint32_t h,
+                       int acquire_sync_fd, int release_token_fd,
+                       ww_vk_blit_release_fn release, void* release_user_data) {
+    if (! b || ! b->initialized || b->shadow_image == VK_NULL_HANDLE) {
+        close_acquire_sync_fd(&acquire_sync_fd);
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "invalid-blitter");
+        return -EINVAL;
+    }
+    if (imported == VK_NULL_HANDLE || w == 0 || h == 0) {
+        close_acquire_sync_fd(&acquire_sync_fd);
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "invalid-frame");
+        return -EINVAL;
+    }
+    if (w != b->shadow_w || h != b->shadow_h) {
+        ww_log(WAYWALLEN_LOG_WARN,
+               "vk blitter: size mismatch (frame=%ux%u shadow=%ux%u)",
+               w,
+               h,
+               b->shadow_w,
+               b->shadow_h);
+        close_acquire_sync_fd(&acquire_sync_fd);
+        finish_release_token_fd(
+            &release_token_fd, release, release_user_data, "size-mismatch");
+        return -EINVAL;
     }
 
-    /* The copy is queued behind the producer's frame on the GPU. Everything
-     * that must observe its completion waits on the exported fence, so this
-     * thread returns to its main loop immediately. Sampling the shadow is
-     * safe as soon as the dma_resv fence is attached in
-     * publish_copy_completion(): GSK orders its read after the pending write. */
-    const int publish_rc =
-        publish_copy_completion(b, slot, release_syncobj_fd, release_ops, release_user_data);
-    if (publish_rc == 0) {
-        b->shadow_has_content = true;
-        close_release_syncobj_fd(&release_syncobj_fd);
-        return WW_VK_BLIT_SUBMITTED;
+    return submit_frame(b, imported, w, h, acquire_sync_fd, release_token_fd,
+                        VK_NULL_HANDLE, NULL, release, release_user_data);
+}
+
+int ww_vk_blitter_switch_sample(ww_vk_blitter_t* b, VkImage previous, VkImage next,
+                                int acquire_sync_fd, int* previous_token_fd,
+                                ww_vk_blit_release_fn release, void* release_user_data) {
+    if (!b || !b->initialized || !previous_token_fd || previous == next ||
+        (previous != VK_NULL_HANDLE && !release) || acquire_sync_fd < -1 ||
+        (previous != VK_NULL_HANDLE) != (*previous_token_fd >= 0) ||
+        (next == VK_NULL_HANDLE && acquire_sync_fd >= 0)) {
+        close_acquire_sync_fd(&acquire_sync_fd);
+        return -EINVAL;
     }
-    /* -EIO: the export worked and the shadow fence is attached; only the
-     * release attachment failed. -ENOSYS: no fence at all, so the shadow is
-     * only known-good once the CPU wait below has seen the copy finish. */
-    if (publish_rc == -EIO) b->shadow_has_content = true;
-    finish_release_after_cpu_wait(b, slot, &release_syncobj_fd, release_ops, release_user_data);
-    if (! slot->armed) b->shadow_has_content = true;
-    return WW_VK_BLIT_SUBMITTED;
+    return submit_frame(b, next, 0, 0, acquire_sync_fd, -1, previous, previous_token_fd,
+                        release, release_user_data);
 }
 
 static bool any_slot_objects_live(const ww_vk_blitter_t* b) {

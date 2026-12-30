@@ -22,6 +22,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 constexpr guint64 VIVID_VIDEO_DMABUF_MODIFIER = DRM_FORMAT_MOD_LINEAR;
@@ -119,8 +120,8 @@ struct VividVideoVulkanExportImage
  *                          rewrites the shared transfer buffer.
  *
  * Both semaphores are Vulkan-created, exported as OPAQUE_FD and imported into
- * the GStreamer CUDA context. Any failure permanently invalidates the interop
- * and the producer falls back to the fully synchronous upload path.
+ * the GStreamer CUDA context. Interop can fall back to synchronous uploads
+ * as long as the Vulkan queue is still usable and prior copies have drained.
  */
 struct VividVideoCudaSyncInterop
 {
@@ -177,6 +178,7 @@ struct VividVideoVulkanBackend
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
     VividVulkanDmaBufImporter importer {};
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
+    PFN_vkGetFenceFdKHR get_fence_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr
     };
@@ -189,7 +191,14 @@ struct VividVideoVulkanBackend
         VkFence fence { VK_NULL_HANDLE };
         VkSemaphore acquire { VK_NULL_HANDLE };
         bool pending { false };
+        int completion_fd { -1 };
+        std::string failure;
+        // A CUDA mapping can point into the decoder's own surface pool.
+        // The upload fence follows the kernel on the interop timeline.
+        std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> decoded { nullptr, gst_buffer_unref };
 
+        bool check(VkResult result, const char* operation);
+        bool check_optional(VkResult result, const char* operation);
         bool wait(VkDevice device);
     };
     std::array<Upload, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> uploads {};
@@ -250,6 +259,7 @@ struct VividVideoVulkanBackend
     VividVideoVulkanExportImage& in_progress_image();
     guint32 in_progress_buffer_index() const { return in_progress_index; }
     void mark_frame_ready();
+    const char* upload_failure() const;
 
     const auto& export_images() const { return images; }
     guint32 drm_fourcc() const { return target_fourcc; }
@@ -260,9 +270,9 @@ struct VividVideoVulkanBackend
 
     /*
      * Async CUDA/Vulkan ordering helpers. ensure_cuda_sync_interop() may fail
-     * (old driver, missing extension); everything then degrades to the
-     * synchronous CuStreamSynchronize + vkQueueWaitIdle path. The stream
-     * helpers must be called with the GStreamer CUDA context pushed.
+     * on a driver without the required extensions. Synchronous transfers
+     * remain available unless upload_failure() reports a terminal error.
+     * Call the stream helpers with the GStreamer CUDA context pushed.
      */
     bool ensure_cuda_sync_interop(GstCudaContext* cuda_context);
     bool cuda_sync_interop_valid() const { return cuda_sync.valid; }
@@ -273,6 +283,8 @@ struct VividVideoVulkanBackend
     // Success transfers ownership of the acquire SYNC_FD to the caller.
     // Synchronous uploads leave it at -1 for the worker's signaled fence.
     bool submit_upload(Upload& upload, bool from_cuda, int& acquire_fd);
+    void drain_decoder_inputs();
+
     int upscale_mode {};
     struct UpscaleRequest {
         uint32_t width, height;
@@ -283,27 +295,32 @@ struct VividVideoVulkanBackend
     } upscale_request {};
     std::shared_ptr<wallpaper::video::Upscale> upscale;
     VkResult upscale_error { VK_SUCCESS };
-    void prepare_upscale(uint32_t width, uint32_t height, VkFormat format, VideoFillMode fit);
-    void skip_upscale(VkResult error);
+    bool prepare_upscale(uint32_t width, uint32_t height, VkFormat format, VideoFillMode fit);
+    bool skip_upscale(VkResult error);
     // CUDA and the CPU converter both need a native-size input when a
     // filter runs. On allocation failure release the filter and retry this
     // same frame through the normal output-size conversion path.
     template <typename Allocate>
     bool prepare_rgba_upload(uint32_t width, uint32_t height, VideoFillMode fit, Allocate allocate)
     {
-        prepare_upscale(width, height, target_format, fit);
+        if (!prepare_upscale(width, height, target_format, fit))
+            return false;
         if (upscale) {
             const auto status = allocate(static_cast<VkDeviceSize>(width) * height * 4);
+            if (upload_failure())
+                return false;
             if (status == VK_SUCCESS)
                 return true;
-            skip_upscale(status);
+            if (!skip_upscale(status))
+                return false;
         }
         const auto& target = in_progress_image();
-        return allocate(static_cast<VkDeviceSize>(target.width) * target.height * 4) == VK_SUCCESS;
+        return allocate(static_cast<VkDeviceSize>(target.width) * target.height * 4) == VK_SUCCESS &&
+               !upload_failure();
     }
 
-    void blit_upscaled(VkCommandBuffer cmd);
-    bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
+    bool blit_upscaled(VkCommandBuffer cmd);
+    bool submit_rgba_buffer(VkBuffer rgba_buffer, GstBuffer* cuda_source, int& acquire_fd);
     bool submit_software_frame(wallpaper::video::FrameFormat& format,
                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);
 

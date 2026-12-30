@@ -4,6 +4,7 @@
 #include "vivid_display_protocol_ids.h"
 #include "vivid_egl_dmabuf.h"
 #include "vivid_wayland_drm.h"
+#include "vivid_wayland_direct.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -15,13 +16,6 @@
 struct json_object;
 struct wl_display;
 struct wl_egl_window;
-
-typedef struct {
-    double x;
-    double y;
-    double w;
-    double h;
-} VividWaylandRect;
 
 typedef struct {
     VividWaylandRect source;
@@ -45,6 +39,7 @@ typedef struct {
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd;
     /* EGL_ANDROID_native_fence_sync is exposed by the display, so a fence
      * inserted after the shadow draw can be exported as a sync_file. */
+    bool native_fence_import;
     bool native_fence_export;
     bool native_fence_export_logged;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;
@@ -61,7 +56,8 @@ EGLSurface vivid_wayland_egl_create_window_surface(VividWaylandEgl* egl,
 bool vivid_wayland_egl_make_current(VividWaylandEgl* egl, EGLSurface surface);
 void vivid_wayland_egl_disable_compositor_swap_throttle(VividWaylandEgl* egl,
                                                         EGLSurface surface);
-struct json_object* vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl);
+struct json_object* vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl,
+                                                        VividWaylandDirect* direct);
 bool vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* context);
 GLuint vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
                                         EGLImageKHR image,

@@ -1125,7 +1125,7 @@ REQUEST_FD_COUNTS: dict[str, str] = {}
 
 EVENT_FD_COUNTS: dict[str, str] = {
     "BIND_BUFFERS": "1..64",
-    "FRAME_READY": "2",
+    "FRAME_READY": "2 (1 when FRAME_ACQUIRE_READY is set)",
 }
 
 CONTROL_DIRECTION: dict[str, str] = {
@@ -1294,10 +1294,14 @@ def emit_docs_reference(
         ["`CODEC_MAX_FDS_PER_MESSAGE`", str(constants["CODEC_MAX_FDS_PER_MESSAGE"])],
         ["`FRAME_HEADER_BYTES`", str(constants["FRAME_HEADER_BYTES"])],
         ["`FRAME_READY_FD_COUNT`", str(constants["FRAME_READY_FD_COUNT"])],
+        ["`FRAME_ACQUIRE_READY`", str(constants["FRAME_ACQUIRE_READY"])],
+        ["`FRAME_RELEASE_SYNC_FILE`", str(constants["FRAME_RELEASE_SYNC_FILE"])],
         ["`DMABUF_MAX_PLANES`", str(constants["DMABUF_MAX_PLANES"])],
         ["`AUDIO_SAMPLES_BIN_MAX_COUNT`", str(constants["AUDIO_SAMPLES_BIN_MAX_COUNT"])],
     ]
     lines.extend(_emit_md_table(["Constant", "Value"], transport_rows))
+    lines.extend(["", "See [DMA-BUF frame synchronization](frame-synchronization.md) for "
+                  "the negotiated descriptor layouts and release replies."])
     lines.append("")
 
     lines.extend(

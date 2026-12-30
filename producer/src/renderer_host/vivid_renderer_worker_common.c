@@ -1,4 +1,5 @@
 #include "vivid_renderer_worker_common.h"
+#include "vivid_renderer_sync.h"
 
 #include <gio/gio.h>
 #include <xf86drm.h>
@@ -18,20 +19,22 @@ byte_view_dup(const VividRendererByteView* view)
 static gboolean
 resolve_expected_gpu(const VividRendererHostInit* init,
                      VividGpuDevice* out_gpu,
-                     gchar** out_render_node,
                      GError** error)
 {
     g_autofree gchar* render_node = byte_view_dup(&init->render_node);
+    g_autofree gchar* uuid = render_node && *render_node ? NULL :
+        vivid_gpu_uuid_selector(init->expected_device_uuid);
+    const gchar* selector = uuid ? uuid : render_node;
     VividGpuDeviceList devices;
     const VividGpuQuery query = init->renderer_kind == VIVID_RENDERER_KIND_SCENE
         ? VIVID_GPU_QUERY_SCENE_CAPS : VIVID_GPU_QUERY_IDENTITY;
-    if (!vivid_gpu_devices_query(&devices, render_node, query) ||
-        !vivid_gpu_devices_resolve(&devices, render_node, out_gpu)) {
+    if (!selector || !*selector || !vivid_gpu_devices_query(&devices, selector, query) ||
+        !vivid_gpu_devices_resolve(&devices, selector, out_gpu)) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_NOT_FOUND,
-                    "worker cannot resolve expected render node '%s'",
-                    render_node);
+                    "worker cannot resolve expected GPU '%s'",
+                    selector ? selector : "(unspecified)");
         return FALSE;
     }
     if (memcmp(out_gpu->uuid,
@@ -40,11 +43,10 @@ resolve_expected_gpu(const VividRendererHostInit* init,
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_FAILED,
-                    "worker GPU UUID does not match INIT render node '%s'",
-                    render_node);
+                    "worker GPU UUID does not match INIT selector '%s'",
+                    selector);
         return FALSE;
     }
-    *out_render_node = g_steal_pointer(&render_node);
     return TRUE;
 }
 
@@ -66,10 +68,7 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
     common->signaled_sync_fd = -1;
     common->host = host;
     g_mutex_init(&common->release_lock);
-    if (!resolve_expected_gpu(init,
-                              &common->gpu,
-                              &common->render_node,
-                              error)) {
+    if (!resolve_expected_gpu(init, &common->gpu, error)) {
         vivid_renderer_worker_common_clear(common);
         return FALSE;
     }
@@ -77,17 +76,14 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
     common->project_path = byte_view_dup(&init->project_path);
     common->settings_json = byte_view_dup(&init->settings_json);
     common->properties_json = byte_view_dup(&init->properties_json);
-    common->drm_fd = open(common->render_node, O_RDWR | O_CLOEXEC);
-    if (common->drm_fd < 0) {
-        const gint saved_errno = errno;
-        g_set_error(error,
-                    G_IO_ERROR,
-                    g_io_error_from_errno(saved_errno),
-                    "worker cannot open render node '%s': %s",
-                    common->render_node,
-                    g_strerror(saved_errno));
-        vivid_renderer_worker_common_clear(common);
-        return FALSE;
+    /* INIT names the node the daemon can reopen to signal a DRM timeline.
+     * With UUID-only INIT a locally discovered node is still useful to the
+     * renderer, but the shared release timeline must use eventfd. */
+    if (init->render_node.length) {
+        common->drm_fd = open(common->gpu.render_node, O_RDWR | O_CLOEXEC);
+        if (common->drm_fd < 0)
+            g_warning("VividRendererWorkerCommon: cannot open %s for release timeline: %s",
+                      common->gpu.render_node, g_strerror(errno));
     }
     if (!vivid_renderer_release_timeline_init(&common->release_timeline,
                                               common->drm_fd,
@@ -95,12 +91,11 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
         vivid_renderer_worker_common_clear(common);
         return FALSE;
     }
-    common->release_timeline_initialized = TRUE;
     g_message("VividRendererWorkerCommon: renderer=%s instance=%" G_GUINT64_FORMAT
-              " render-node=%s drm=%u:%u project=%s",
+              " selector=%s drm=%u:%u project=%s",
               vivid_renderer_host_renderer_id(host),
               vivid_renderer_host_instance_id(host),
-              common->render_node,
+              common->gpu.selector,
               common->gpu.drm_render_major,
               common->gpu.drm_render_minor,
               common->project_path);
@@ -112,7 +107,7 @@ publish_ready(VividRendererWorkerCommon* common,
               guint64 request_id,
               GError** error)
 {
-    const gsize render_node_length = strlen(common->render_node);
+    const gsize render_node_length = strlen(common->gpu.render_node);
     const gsize payload_length = VIVID_RENDERER_READY_FIXED_BYTES +
         render_node_length;
     g_autofree guint8* payload = g_malloc0(payload_length);
@@ -132,7 +127,7 @@ publish_ready(VividRendererWorkerCommon* common,
                                       VIVID_RENDERER_READY_RENDER_NODE_LENGTH_OFFSET,
                                   (guint32)render_node_length);
     memcpy(payload + VIVID_RENDERER_READY_FIXED_BYTES,
-           common->render_node,
+           common->gpu.render_node,
            render_node_length);
     return vivid_renderer_host_publish_borrowed(common->host,
                                                 VIVID_RENDERER_MSG_READY,
@@ -173,8 +168,8 @@ publish_format_caps(VividRendererWorkerCommon* common,
                                   memory_hints);
     vivid_renderer_wire_write_u32(payload +
                                       VIVID_RENDERER_FORMAT_CAPS_SYNC_CAPS_OFFSET,
-                                  VIVID_RENDERER_SYNC_CAP_SYNCOBJ_BINARY |
-                                      VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE);
+                                  common->release_timeline.mode |
+                                      VIVID_RENDERER_SYNC_CAP_ACQUIRE_READY);
     vivid_renderer_wire_write_u32(payload +
                                       VIVID_RENDERER_FORMAT_CAPS_COLOR_CAPS_OFFSET,
                                   color_caps);
@@ -234,7 +229,7 @@ vivid_renderer_worker_common_publish_handshake(
     guint32 pool_size_max,
     GError** error)
 {
-    if (!common || !common->release_timeline_initialized ||
+    if (!common || !common->release_timeline.mode ||
         !publish_ready(common, request_id, error) ||
         !publish_format_caps(common,
                              request_id,
@@ -326,13 +321,16 @@ vivid_renderer_worker_common_parse_negotiation(
         negotiation->pool_size == 0 ||
         negotiation->pool_size > VIVID_RENDERER_MAX_POOL_BUFFERS ||
         negotiation->memory_source > VIVID_RENDERER_MEMORY_SOURCE_DMABUF_HEAP_RESERVED ||
-        (negotiation->sync_mode & VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE) == 0) {
+        !negotiation->sync_mode ||
+        negotiation->sync_mode != vivid_renderer_sync_mode_from_caps(negotiation->sync_mode)) {
         g_set_error_literal(error,
                             G_IO_ERROR,
                             G_IO_ERROR_INVALID_DATA,
                             "NEGOTIATE_BUFFERS contains an unsupported bounded scheme");
         return FALSE;
     }
+    negotiation->acquire_ready = !!(negotiation->sync_mode & VIVID_RENDERER_SYNC_CAP_ACQUIRE_READY);
+    negotiation->sync_mode &= ~VIVID_RENDERER_SYNC_CAP_ACQUIRE_READY;
     return TRUE;
 }
 
@@ -346,6 +344,7 @@ vivid_renderer_worker_common_publish_pool(
     GError** error)
 {
     if (!common || !negotiation || !pool || pool->n_buffers == 0 ||
+        negotiation->sync_mode != common->release_timeline.mode ||
         pool->n_buffers > G_N_ELEMENTS(pool->buffers) ||
         pool->n_buffers != negotiation->pool_size ||
         pool->width != negotiation->width || pool->height != negotiation->height ||
@@ -463,6 +462,7 @@ vivid_renderer_worker_common_publish_pool(
     g_mutex_lock(&common->release_lock);
     common->pool_generation = generation;
     common->reported_upscale = (VividFrameUpscaleStatus){0};
+    common->acquire_ready = negotiation->acquire_ready;
     common->pool_buffer_count = pool->n_buffers;
     memset(common->buffer_release_points,
            0,
@@ -576,11 +576,11 @@ vivid_renderer_worker_common_publish_frame(
                             "worker frame does not reference the active pool");
         return FALSE;
     }
-    /* Synchronous copies still need an acquire fd on the wire. A signaled
-     * sync_file stays signaled and the host duplicates borrowed fds when
-     * queueing. Asynchronous submissions always supply their own fence. */
+    /* Only a legacy daemon requires an already-signaled acquire sync_file.
+     * The reply to FORMAT_CAPS tells us whether it accepts host completion,
+     * independently of how it returns release points to this worker. */
     const gint* fence = acquire_sync_fd;
-    if (*acquire_sync_fd < 0) {
+    if (*acquire_sync_fd < 0 && !common->acquire_ready) {
         if (common->signaled_sync_fd < 0 &&
             !create_signaled_sync_file(common, &common->signaled_sync_fd, error))
             return FALSE;
@@ -605,7 +605,7 @@ vivid_renderer_worker_common_publish_frame(
                                       VIVID_RENDERER_FRAME_READY_BUFFER_INDEX_OFFSET,
                                   buffer_index);
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_FRAME_READY_FLAGS_OFFSET,
-                                  0);
+                                  *fence < 0 ? VIVID_RENDERER_FRAME_ACQUIRE_READY : 0);
     vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_FRAME_READY_SEQUENCE_OFFSET,
                                   sequence);
     vivid_renderer_wire_write_u64(payload +
@@ -617,14 +617,14 @@ vivid_renderer_worker_common_publish_frame(
 
     const gboolean published = vivid_renderer_host_publish_borrowed(
         common->host, VIVID_RENDERER_MSG_FRAME_READY, 0,
-        payload, sizeof(payload), fence, 1, error);
+        payload, sizeof(payload), fence, *fence < 0 ? 0 : 1, error);
     vivid_renderer_transport_close_fds(acquire_sync_fd, 1);
     if (!published) {
         g_autoptr(GError) signal_error = NULL;
-        if (!vivid_renderer_release_timeline_signal(&common->release_timeline,
+        if (!vivid_renderer_release_timeline_cancel(&common->release_timeline,
                                                     release_point,
                                                     &signal_error)) {
-            g_warning("VividRendererWorkerCommon: failed to complete rejected"
+            g_warning("VividRendererWorkerCommon: failed to cancel rejected"
                       " release-point=%" G_GUINT64_FORMAT ": %s",
                       release_point,
                       signal_error->message);
@@ -678,10 +678,7 @@ vivid_renderer_worker_common_clear(VividRendererWorkerCommon* common)
 {
     if (!common)
         return;
-    if (common->release_timeline_initialized) {
-        vivid_renderer_release_timeline_clear(&common->release_timeline);
-        common->release_timeline_initialized = FALSE;
-    }
+    vivid_renderer_release_timeline_clear(&common->release_timeline);
     vivid_renderer_transport_close_fds(&common->signaled_sync_fd, 1);
     if (common->drm_fd >= 0) {
         close(common->drm_fd);
@@ -689,11 +686,9 @@ vivid_renderer_worker_common_clear(VividRendererWorkerCommon* common)
     }
     g_free(common->properties_json);
     g_free(common->settings_json);
-    g_free(common->render_node);
     g_free(common->project_path);
     common->properties_json = NULL;
     common->settings_json = NULL;
-    common->render_node = NULL;
     common->project_path = NULL;
     common->host = NULL;
     g_mutex_clear(&common->release_lock);

@@ -3,6 +3,8 @@
 #include "vivid_wayland_egl.h"
 
 #include "vivid_gbm.h"
+#include "vivid_display_protocol_json.h"
+#include "vivid_drm_sync.h"
 #include "vivid_wayland_drm_fourcc.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
@@ -267,6 +269,9 @@ vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
     }
 
     const char* display_extensions = eglQueryString(egl->display, EGL_EXTENSIONS);
+    egl->native_fence_import = egl->create_sync && egl->wait_sync && egl->destroy_sync &&
+        has_ext(display_extensions, "EGL_ANDROID_native_fence_sync") &&
+        has_ext(display_extensions, "EGL_KHR_wait_sync");
     egl->native_fence_export = egl->create_sync && egl->destroy_sync &&
         egl->dup_native_fence_fd && has_ext(display_extensions, "EGL_ANDROID_native_fence_sync");
 
@@ -422,23 +427,13 @@ dmabuf_requirements_available(VividWaylandEgl* egl)
         has_ext(egl_exts, "EGL_EXT_image_dma_buf_import_modifiers") && egl->create_image &&
         egl->destroy_image && egl->query_dmabuf_formats && egl->query_dmabuf_modifiers &&
         egl->image_target_texture;
-    bool acquire_ready = has_ext(egl_exts, "EGL_ANDROID_native_fence_sync") &&
-        has_ext(egl_exts, "EGL_KHR_wait_sync") && egl->create_sync && egl->wait_sync &&
-        egl->destroy_sync;
-    bool release_ready = vivid_wayland_release_syncobj_supported(egl->identity.render_node,
-                                                                 "consumer-caps");
-
     if (!import_ready)
         vivid_wayland_error("EGL/GLES does not provide the required DMA-BUF image import path");
-    if (!acquire_ready)
-        vivid_wayland_error("EGL does not provide the required native-fence acquire path");
-    if (!release_ready)
-        vivid_wayland_error("DRM render node does not provide the required release syncobj path");
-    return import_ready && acquire_ready && release_ready;
+    return import_ready;
 }
 
 struct json_object*
-vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
+vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* direct)
 {
     /*
      * display-v1 caps are authoritative: every tuple and synchronization mode
@@ -459,11 +454,15 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
     json_object* color = json_object_new_array();
     json_object* extent = json_object_new_object();
 
-    json_object_array_add(relay, json_object_new_string("shadow-copy-v1"));
+    bool has_direct = false;
+    json_object_array_add(relay, json_object_new_string(VIVID_DISPLAY_RELAY_CAP_SHADOW));
     json_object_array_add(memory, json_object_new_string("host-visible"));
     json_object_array_add(sync, json_object_new_string("implicit"));
-    json_object_array_add(sync, json_object_new_string("explicit-sync-fd"));
-    json_object_array_add(sync, json_object_new_string("drm-syncobj-release"));
+    json_object_array_add(sync, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD));
+    json_object_array_add(sync, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY));
+    json_object_array_add(sync, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE));
+    if (vivid_drm_sync_supported(egl->identity.render_node))
+        json_object_array_add(sync, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ));
     json_object_array_add(color, json_object_new_string("srgb"));
     json_object_array_add(color, json_object_new_string("limited-range"));
     json_object_array_add(color, json_object_new_string("premultiplied-alpha"));
@@ -519,7 +518,18 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
                         continue;
                     }
                     json_array_add_u32_unique(fourccs, fourcc);
-                    json_object_array_add(modifiers, modifier_entry(fourcc, modifier, (uint32_t)planes));
+                    json_object* entry = modifier_entry(fourcc, modifier, (uint32_t)planes);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+                    const uint32_t opaque = vivid_wayland_opaque_fourcc(fourcc);
+                    if (vivid_wayland_direct_supports(direct, opaque, modifier, true) &&
+                        (opaque == fourcc || vivid_gbm_rgba_plane_count(gbm, opaque, modifier) == planes)) {
+                        json_object_object_add(entry, VIVID_JSON_DMABUF_CAPS_DIRECT, json_object_new_boolean(true));
+                        has_direct = true;
+                    }
+#else
+                    (void)direct;
+#endif
+                    json_object_array_add(modifiers, entry);
                 }
                 free(mods);
                 free(external);
@@ -528,6 +538,13 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
         free(formats);
     }
     vivid_gbm_close(gbm);
+    if (has_direct) {
+        json_object* releases = json_object_new_array();
+        json_object_array_add(releases, json_object_new_string(VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ));
+        json_object_object_add(caps, VIVID_JSON_DMABUF_CAPS_DIRECT_RELEASE_CAPS, releases);
+        json_object_array_add(relay, json_object_new_string(VIVID_DISPLAY_RELAY_CAP_DIRECT));
+        json_object_array_add(memory, json_object_new_string("device-local"));
+    }
 
     if (json_object_array_length(implicit) > 0)
         json_object_array_add(memory, json_object_new_string("implicit-linear"));
@@ -547,7 +564,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl)
     }
 
     json_object_object_add(caps, "version", json_object_new_int(3));
-    json_object_object_add(caps, "backend", json_object_new_string("wayland-egl-gles-shadow"));
+    json_object_object_add(caps, "backend", json_object_new_string("wayland-egl-gles"));
     json_object_object_add(caps, "probe", json_object_new_string(probe));
     json_object_object_add(caps, "relayModes", relay);
     json_object_object_add(caps, "renderNode", json_object_new_string(egl->identity.render_node));

@@ -5,6 +5,7 @@
 #include "vivid_wayland_input.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
+#include "../../../common/vivid_sync_file.h"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -96,9 +97,7 @@ vivid_wayland_output_discard_frame(VividWaylandOutput* output, const char* reaso
 {
     if (!output->pending_buffer)
         return;
-    vivid_wayland_signal_release_syncobj(output->generation.drm_fd,
-                                        output->pending_release_fd,
-                                        reason);
+    vivid_wayland_signal_release(output->generation.drm_fd, output->pending_release_fd, reason);
     vivid_wayland_close_fd(&output->pending_acquire_fd);
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_buffer = NULL;
@@ -112,6 +111,9 @@ vivid_wayland_output_retire_generation(VividWaylandOutput* output, const char* r
         return;
 
     vivid_wayland_output_discard_frame(output, reason);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_pool_free(generation->pool);
+#endif
     if (output->egl_surface != EGL_NO_SURFACE)
         vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface);
     vivid_wayland_close_fd(&generation->drm_fd);
@@ -136,6 +138,9 @@ vivid_wayland_output_destroy_layer(VividWaylandOutput* output)
     if (output->app)
         vivid_wayland_input_output_destroying(output->app, output);
     vivid_wayland_output_retire_generation(output, "layer-destroy");
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     if (output->frame_callback) {
         wl_callback_destroy(output->frame_callback);
         output->frame_callback = NULL;
@@ -257,6 +262,17 @@ output_destroy_frame_callback(VividWaylandOutput* output)
 static void vivid_wayland_output_commit_swap(VividWaylandOutput* output);
 
 static void
+apply_configure(VividWaylandOutput* output)
+{
+    apply_surface_scale(output);
+    if (output->pending_configure_serial && output->layer_surface) {
+        zwlr_layer_surface_v1_ack_configure(output->layer_surface,
+                                            output->pending_configure_serial);
+        output->pending_configure_serial = 0;
+    }
+}
+
+static void
 handle_surface_frame(void* data, struct wl_callback* callback, uint32_t time)
 {
     VividWaylandOutput* output = data;
@@ -313,15 +329,14 @@ vivid_wayland_output_commit_swap(VividWaylandOutput* output)
         output_destroy_frame_callback(output);
     }
 
-    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface)) {
+        /* No swap can run until the surface has a current context again.
+         * Leaving this set forces present_timeout_ms() to return zero. */
+        output->swap_pending = false;
         return;
-
-    apply_surface_scale(output);
-    if (output->pending_configure_serial && output->layer_surface) {
-        zwlr_layer_surface_v1_ack_configure(output->layer_surface,
-                                            output->pending_configure_serial);
-        output->pending_configure_serial = 0;
     }
+
+    apply_configure(output);
 
     /*
      * linux-wallpaperengine's WaylandOutputViewport::swapOutput sequence:
@@ -405,16 +420,73 @@ flush_pending_swaps(VividWaylandApp* app)
     }
 }
 
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+static bool
+present_direct(VividWaylandOutput* output)
+{
+    VividWaylandGeneration* generation = &output->generation;
+    const VividWaylandLayout* layout = &generation->layout;
+    int32_t width, height;
+    vivid_wayland_output_buffer_size(output, &width, &height);
+    /* SET_CONFIG uses the canvas before rotation. The child must cover
+     * the opaque layer after rotation, including at fractional scale. */
+    const bool swap = layout->transform & 1u;
+    if (layout->dest.x != 0 || layout->dest.y != 0 ||
+        layout->dest.w != (swap ? height : width) || layout->dest.h != (swap ? width : height))
+        return false;
+    const VividWaylandRect destination = {
+        0, 0, swap ? output->configured_h : output->configured_w,
+        swap ? output->configured_w : output->configured_h,
+    };
+    const size_t slot = output->pending_buffer - generation->buffers;
+    const bool first = !output->view;
+    if (!vivid_wayland_view_present(&output->view, output->surface, generation->pool, slot,
+                                    &layout->source, &destination, layout->transform,
+                                    output->pending_acquire_fd, output->pending_release_fd))
+        return false;
+
+    /* The compositor owns the release now. Do not signal it locally, even
+     * if this output is removed before the next frame arrives. */
+    vivid_wayland_close_fd(&output->pending_acquire_fd);
+    vivid_wayland_close_fd(&output->pending_release_fd);
+    output->pending_buffer = NULL;
+    output->swap_pending = false;
+    if (first || output->pending_configure_serial) {
+        set_wallpaper_regions(output, true);
+        apply_configure(output);
+        wl_surface_commit(output->surface);
+    }
+    if (first)
+        vivid_wayland_log("presenting direct Wayland DMA-BUF on %s", output->name);
+    output->present_count++;
+    return true;
+}
+#endif
+
 void
 vivid_wayland_output_present(VividWaylandOutput* output)
 {
     if (!output || !output->app || !output->pending_buffer)
         return;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (output->generation.pool && output->configured) {
+        if (present_direct(output))
+            return;
+        vivid_wayland_log("direct presentation declined on %s, using EGL", output->name);
+        vivid_wayland_pool_free(output->generation.pool);
+        output->generation.pool = NULL;
+    }
+#endif
     vivid_wayland_output_ensure_egl(output);
     if (output->egl_surface == EGL_NO_SURFACE)
         return;
-    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface)) {
+        /* No draw has referenced the source. Return its slot now and
+         * remove the acquire FD from poll, since a signaled fence stays
+         * readable. A later frame will retry with the current surface. */
+        vivid_wayland_output_discard_frame(output, "make-current-failed");
         return;
+    }
 
     VividWaylandGeneration* generation = &output->generation;
     VividWaylandBoundBuffer* buffer = output->pending_buffer;
@@ -425,8 +497,16 @@ vivid_wayland_output_present(VividWaylandOutput* output)
              generation->output_id,
              (unsigned long long)generation->id,
              buffer->index);
-    bool acquired =
-        vivid_wayland_egl_wait_acquire(&output->app->egl, &output->pending_acquire_fd, context);
+    bool acquired = output->pending_acquire_fd < 0;
+    if (!acquired && output->app->egl.native_fence_import) {
+        acquired = vivid_wayland_egl_wait_acquire(&output->app->egl,
+                                                  &output->pending_acquire_fd, context);
+    } else if (!acquired) {
+        const int status = vivid_sync_file_wait(output->pending_acquire_fd, 0);
+        if (status == -ETIMEDOUT)
+            return; /* The main poll set watches this pending frame. */
+        acquired = status == 0;
+    }
     if (!acquired) {
         vivid_wayland_output_discard_frame(output, "acquire-wait-failed");
         return;
@@ -483,18 +563,10 @@ vivid_wayland_output_present(VividWaylandOutput* output)
         return;
     }
 
-    /*
-     * Hand the source slot back to the producer as soon as the GLES draw has
-     * finished reading it, but let the GPU decide when that is: the draw sits
-     * behind the producer's acquire fence, and on a GPU that is already busy
-     * with the wallpaper itself that can be tens of milliseconds. Attaching
-     * the draw's completion fence to the release syncobj keeps this
-     * single-threaded main loop free for Wayland events and the swap below.
-     * Only when no native fence can be exported do we fall back to glFinish()
-     * and a host-side signal. Never wait for compositor wl_surface.frame here:
-     * that would stall the DMA-BUF pipeline at 0–1 fps on wallpaper
-     * layer-shell surfaces.
-     */
+    /* The source is reusable when GLES finishes reading it. Forward a
+     * native draw fence through the negotiated release transport when
+     * possible. Otherwise finish the commands locally. The compositor's
+     * frame callback only controls presentation, never source ownership. */
     int draw_fence_fd = vivid_wayland_egl_export_draw_fence(&output->app->egl, context);
     bool released = false;
     if (draw_fence_fd >= 0) {
@@ -506,11 +578,14 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     }
     if (!released) {
         vivid_wayland_egl_wait_draw_idle(&output->app->egl);
-        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
-                                             "shadow-copy-complete");
+        vivid_wayland_signal_release(generation->drm_fd, output->pending_release_fd,
+                                     "shadow-copy-complete");
     }
     vivid_wayland_close_fd(&output->pending_release_fd);
     output->pending_buffer = NULL;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     if (!output->showing_wallpaper)
         set_wallpaper_regions(output, true);
     output->swap_pending = true;
@@ -539,6 +614,9 @@ vivid_wayland_output_clear(VividWaylandOutput* output)
 {
     if (!output->showing_wallpaper)
         return;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&output->view);
+#endif
     set_wallpaper_regions(output, false);
     draw_clear_placeholder(output);
 }
@@ -586,10 +664,10 @@ handle_layer_closed(void* data, struct zwlr_layer_surface_v1* layer)
     VividWaylandOutput* output = data;
     (void)layer;
     vivid_wayland_warn("layer closed for %s", output->name[0] ? output->name : "(unnamed)");
+    output->layer_closed = true;
     if ((output->configured || output->registered) && output->app->initial_topology_ready)
         vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
     vivid_wayland_output_destroy_layer(output);
-    output->layer_closed = true;
     renumber_outputs(output->app);
 }
 
@@ -917,6 +995,7 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
         if (output->registry_name != registry_name)
             continue;
         vivid_wayland_log("output removed %s", output->name[0] ? output->name : "(unnamed)");
+        output->destroyed = true;
         if (app->initial_topology_ready &&
             (output->layer_surface || output->configured || output->registered))
             vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
@@ -929,7 +1008,6 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
             wl_output_destroy(output->wl_output);
             output->wl_output = NULL;
         }
-        output->destroyed = true;
         renumber_outputs(app);
         return;
     }
@@ -1058,6 +1136,9 @@ vivid_wayland_app_init(VividWaylandApp* app,
         return false;
     if (!vivid_wayland_egl_init(&app->egl, app->display))
         return false;
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    app->direct = vivid_wayland_direct_new(app->display, app->egl.identity.render_node);
+#endif
 
     /*
      * Configure may have arrived before EGL was ready. Retry the first commit
@@ -1090,6 +1171,7 @@ vivid_wayland_app_finish(VividWaylandApp* app)
 {
     if (!app)
         return;
+    app->running = false;
     vivid_wayland_producer_disconnect(app, false);
     for (uint32_t i = 0; i < app->n_outputs; i++) {
         vivid_wayland_output_destroy_layer(&app->outputs[i]);
@@ -1099,6 +1181,9 @@ vivid_wayland_app_finish(VividWaylandApp* app)
             wl_output_destroy(app->outputs[i].wl_output);
     }
     vivid_wayland_input_finish(app);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_direct_free(app->direct);
+#endif
     vivid_wayland_egl_finish(&app->egl);
     if (app->fractional_manager)
         wp_fractional_scale_manager_v1_destroy(app->fractional_manager);
@@ -1144,7 +1229,7 @@ vivid_wayland_app_run(VividWaylandApp* app)
         }
         wl_display_flush(app->display);
 
-        struct pollfd fds[2];
+        struct pollfd fds[2 + VIVID_WAYLAND_MAX_OUTPUTS];
         nfds_t n = 0;
         fds[n].fd = wl_display_get_fd(app->display);
         fds[n].events = POLLIN;
@@ -1159,6 +1244,22 @@ vivid_wayland_app_run(VividWaylandApp* app)
                 fds[n].events |= POLLOUT;
             fds[n].revents = 0;
             n++;
+        }
+
+        /* An EGL display without native fence import can still consume a
+         * sync_file. Wait alongside Wayland and socket input, without stalling
+         * other outputs or a pending unbind on this connection. */
+        const nfds_t acquire_start = n;
+        VividWaylandOutput* waiting[VIVID_WAYLAND_MAX_OUTPUTS];
+        if (!app->egl.native_fence_import) {
+            for (uint32_t i = 0; i < app->n_outputs; ++i) {
+                VividWaylandOutput* output = &app->outputs[i];
+                if (!output->destroyed && output->pending_buffer &&
+                    output->egl_surface != EGL_NO_SURFACE && output->pending_acquire_fd >= 0) {
+                    waiting[n - acquire_start] = output;
+                    fds[n++] = (struct pollfd){ .fd = output->pending_acquire_fd, .events = POLLIN };
+                }
+            }
         }
 
         int timeout_ms = present_timeout_ms(app);
@@ -1195,6 +1296,12 @@ vivid_wayland_app_run(VividWaylandApp* app)
             vivid_wayland_error("wl_display_dispatch_pending failed");
             app->running = false;
             break;
+        }
+
+        for (nfds_t i = acquire_start; i < n; ++i) {
+            VividWaylandOutput* output = waiting[i - acquire_start];
+            if (fds[i].revents && !output->destroyed && output->pending_acquire_fd == fds[i].fd)
+                vivid_wayland_output_present(output);
         }
 
         if (producer_index >= 0) {

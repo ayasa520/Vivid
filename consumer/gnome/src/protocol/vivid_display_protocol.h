@@ -125,6 +125,20 @@ int vivid_display_control_header_decode(const uint8_t* data,
 
 void vivid_display_close_fds(int* fds, size_t n_fds);
 
+/* FRAME_READY always ends with a release token. Only an explicitly completed
+ * acquire can omit the leading sync_file. A missing FD without this bit is a
+ * protocol error, never permission to read the buffer. */
+static inline size_t vivid_display_frame_fd_count(uint32_t flags)
+{
+    return (flags & VIVID_DISPLAY_FRAME_ACQUIRE_READY) ? 1u : VIVID_DISPLAY_FRAME_READY_FD_COUNT;
+}
+
+/* One SOCK_SEQPACKET endpoint per successful recipient. The reply is exactly
+ * one byte (0 = already finished, 1 = one SCM_RIGHTS sync_file). The sender
+ * borrows both FDs. The receiver owns the returned FD, or gets -1 for done. */
+int vivid_display_send_release(int token_fd, int sync_file_fd);
+int vivid_display_recv_release(int token_fd, int* sync_file_fd);
+
 #ifdef __cplusplus
 }
 #endif

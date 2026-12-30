@@ -37,6 +37,22 @@ test_linear_import(void)
 }
 
 static void
+test_sync_file_release(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(VividConsumerDmaBufCaps) caps = parse_caps(
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"sync-file-release\",\"acquire-ready\"],"
+        "\"fourccs\":[875713112],\"implicitLinearFourccs\":[875713112]", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(caps);
+    g_assert_cmpuint(caps->peer_caps.sync_caps, ==,
+                     VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD |
+                     VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY |
+                     VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE);
+}
+
+static void
 test_explicit_modifier(void)
 {
     g_autoptr(GError) error = NULL;
@@ -55,6 +71,26 @@ test_explicit_modifier(void)
         caps, DRM_FORMAT_XRGB8888, G_GUINT64_CONSTANT(0x0300000000000001)));
     g_assert_false(
         vivid_consumer_dmabuf_caps_supports_modifier(caps, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR));
+}
+
+static void
+test_direct_modifier(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(VividConsumerDmaBufCaps) caps = parse_caps(
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\",\"direct-import-v1\"],"
+        "\"directReleaseCaps\":[\"drm-syncobj-release\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"drm-syncobj-release\"],"
+        "\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":1,\"direct\":true},"
+        "{\"fourcc\":875713112,\"modifier\":\"1\",\"planeCount\":1}]", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(caps);
+    g_assert_cmpuint(caps->peer_caps.relay_modes, ==,
+                     VIVID_DMABUF_RELAY_MODE_SHADOW_COPY | VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT);
+    g_assert_cmpuint(caps->peer_caps.formats.n_modifiers, ==, 2);
+    g_assert_cmpuint(caps->peer_caps.direct_release_caps, ==, VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY);
+    g_assert_true(caps->peer_caps.formats.modifiers[0].direct);
+    g_assert_false(caps->peer_caps.formats.modifiers[1].direct);
 }
 
 static void
@@ -78,7 +114,7 @@ test_large_format_list(void)
     const VividDmaBufModifierCap linear = {DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR, 1};
     VividDmaBufPeerCaps producer = {
         .formats = {.modifiers = &linear, .n_modifiers = 1},
-        .sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS,
+        .sync_caps = VIVID_DMABUF_LEGACY_SYNC_CAPS,
     };
     producer.identity.device_uuid[0] = 1;
     caps->peer_caps.identity = producer.identity;
@@ -100,6 +136,9 @@ test_reject_incomplete_caps(void)
         ("\"version\":3,\"relayModes\":[\"shadow-copy-v1\"],\"syncCaps\":[\"explicit-sync-fd\"],"
          "\"fourccs\":[875713112],\"implicitLinearFourccs\":[875713112]"),
         "\"version\":3,\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":0}]",
+        "\"version\":3,\"relayModes\":[\"shadow-copy-v1\",\"direct-import-v1\"],"
+        "\"syncCaps\":[\"explicit-sync-fd\",\"drm-syncobj-release\"],"
+        "\"modifiers\":[{\"fourcc\":875713112,\"modifier\":\"0\",\"planeCount\":1,\"direct\":\"yes\"}]",
     };
     for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
         g_autoptr(GError) error = NULL;
@@ -114,7 +153,9 @@ main(int argc, char** argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/dmabuf-caps/linear", test_linear_import);
+    g_test_add_func("/dmabuf-caps/sync-file", test_sync_file_release);
     g_test_add_func("/dmabuf-caps/explicit", test_explicit_modifier);
+    g_test_add_func("/dmabuf-caps/direct", test_direct_modifier);
     g_test_add_func("/dmabuf-caps/large-formats", test_large_format_list);
     g_test_add_func("/dmabuf-caps/incomplete", test_reject_incomplete_caps);
     return g_test_run();

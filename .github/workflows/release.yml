@@ -222,13 +222,17 @@ jobs:
       - name: Install build dependencies
         run: >-
           apt-get install -y --no-install-recommends
-          ca-certificates git gcc meson ninja-build pkg-config
+          ca-certificates git gcc meson ninja-build pkg-config curl xz-utils libwayland-dev
           libglib2.0-dev libjson-glib-dev libgtk-4-dev libdrm-dev
           libvulkan-dev gobject-introspection libgirepository1.0-dev
           gnome-shell
       - uses: actions/checkout@v4
       - name: Build GNOME consumer
-        run: tools/vivid.sh gnome zip
+        run: |
+          . tools/consumer_deps.sh
+          root="${GITHUB_WORKSPACE}/consumer/gnome/.build/dependencies"
+          vivid_prepare_wayland_protocols "${root}" "${root}/prefix"
+          PKG_CONFIG_PATH="${root}/prefix/share/pkgconfig" tools/vivid.sh gnome zip
       - name: Upload GNOME consumer
         uses: actions/upload-artifact@v4
         with:

@@ -139,6 +139,8 @@ gboolean vivid_renderer_process_actual_gpu(const VividRendererProcess* process,
                                            const gchar** render_node);
 const VividRendererProcessFormatCaps* vivid_renderer_process_format_caps(
     const VividRendererProcess* process);
+/* Borrowed metadata only. Descriptor ownership stays with the process. */
+const VividRendererProcessPool* vivid_renderer_process_pool(const VividRendererProcess* process);
 gboolean vivid_renderer_process_copy_pool(const VividRendererProcess* process,
                                           VividRendererProcessPool* out_pool,
                                           GError** error);

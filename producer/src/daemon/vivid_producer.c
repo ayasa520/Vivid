@@ -436,6 +436,13 @@ output_dmabuf_path_name(OutputDmaBufPath path)
 }
 
 static const gchar*
+output_sync_mode(VividFrameSync sync)
+{
+    return sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE
+        ? VIVID_DISPLAY_SYNC_MODE_SYNC_FILE : VIVID_DISPLAY_SYNC_MODE_SYNCOBJ;
+}
+
+static const gchar*
 dmabuf_memory_preference_name(VividProducerDmaBufMemoryPreference preference)
 {
     switch (preference) {
@@ -543,7 +550,11 @@ output_negotiate_linear_dmabuf(Output*                                output,
     VividDmaBufModifierCap formats[VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS];
     VividDmaBufPeerCaps producer_caps = {
         .formats.modifiers = formats,
-        .sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS,
+        .relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY |
+            (request ? VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT : 0),
+        .direct_release_caps = vivid_frame_queue_direct_release_caps(
+            producer->frame_queue, output->output_id),
+        .sync_caps = vivid_frame_queue_sync_caps(producer->frame_queue),
         .color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS,
         .memory_hints = VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE,
     };
@@ -609,6 +620,8 @@ output_negotiate_linear_dmabuf(Output*                                output,
         return FALSE;
     }
 
+    output->sync = scheme.sync;
+    output->relay_mode = scheme.relay_mode;
     output->consumer_same_render_node = scheme.same_device;
     output->dmabuf_path =
         scheme.path == VIVID_DMABUF_NEGOTIATED_OPTIMIZED_SAME_DEVICE
@@ -639,13 +652,13 @@ output_negotiate_linear_dmabuf(Output*                                output,
               "consumer-uuid=%s producer-caps=%u allowed-fourccs=%u "
               "chosen-fourcc=0x%08x chosen-modifier=0x%016"
               G_GINT64_MODIFIER "x chosen-planes=%u same-device=%s "
-              "identity=%s sync=0x%x color=0x%x",
+              "identity=%s sync=0x%x color=0x%x sync-mode=%s",
               output->output_id,
               output_dmabuf_path_name(output->dmabuf_path),
               vivid_dmabuf_relay_mode_name(scheme.relay_mode),
               dmabuf_memory_preference_name(output->memory_preference),
               vivid_dmabuf_memory_source_name(scheme.memory_source),
-              resolved_gpu.render_node[0] ? resolved_gpu.render_node : "(unresolved)",
+              resolved_gpu.render_node[0] ? resolved_gpu.render_node : "(none)",
               resolved_gpu.drm_render_major,
               resolved_gpu.drm_render_minor,
               producer_uuid && *producer_uuid ? producer_uuid : "(unknown)",
@@ -667,7 +680,8 @@ output_negotiate_linear_dmabuf(Output*                                output,
                   ? caps->identity_mode
                   : "(unknown)",
               caps ? caps->peer_caps.sync_caps : 0,
-              caps ? caps->peer_caps.color_caps : 0);
+              caps ? caps->peer_caps.color_caps : 0,
+              output_sync_mode(scheme.sync));
     return TRUE;
 }
 
@@ -741,6 +755,7 @@ gpu_device_to_json_object(const VividGpuDevice* device)
     g_autofree gchar* uuid = gpu_uuid_to_hex(device->uuid);
     g_autofree gchar* driver_uuid = gpu_uuid_to_hex(device->driver_uuid);
 
+    json_object_set_string_member(object, "selector", device->selector);
     json_object_set_string_member(object, "render-node", device->render_node);
     json_object_set_string_member(object, "name", device->name);
     json_object_set_string_member(object, "pci-address", device->pci_address);
@@ -891,7 +906,7 @@ build_control_state_json(Producer* producer, gboolean status_only)
 
     /*
      * Config is the user's requested render-device value. The resolved fields
-     * are runtime facts from the renderer after "auto" or a render node was
+     * are runtime facts from the renderer after a GPU selector was
      * mapped to a concrete Vulkan physical device. WebUI and the consumer must
      * use these fields instead of re-resolving or guessing independently.
      */
@@ -909,6 +924,7 @@ build_control_state_json(Producer* producer, gboolean status_only)
     if (vivid_producer_renderer_resolved_gpu(producer->renderer, &resolved_gpu)) {
         g_autofree gchar* uuid = gpu_uuid_to_hex(resolved_gpu.uuid);
         g_autofree gchar* driver_uuid = gpu_uuid_to_hex(resolved_gpu.driver_uuid);
+        json_object_set_string_member(object, "resolved-render-device", resolved_gpu.selector);
         json_object_set_string_member(object,
                                       "resolved-render-node",
                                       resolved_gpu.render_node);
@@ -1556,68 +1572,43 @@ producer_close_frame_queue(Producer* producer, gboolean cancel_pending)
 }
 
 static gboolean
-producer_try_frame_queue(Producer* producer, const gchar* path)
+producer_open_frame_queue(Producer* producer)
 {
-    if (g_strcmp0(producer->render_node_path, path) == 0)
+    const gchar* override = g_getenv("VIVID_DRM_RENDER_NODE");
+    const gboolean explicit_node = override && *override;
+    VividGpuDevice gpu;
+    const gboolean resolved = vivid_producer_renderer_resolved_gpu(producer->renderer, &gpu);
+    const gchar* path = explicit_node ? override :
+        (resolved && gpu.render_node[0] ? gpu.render_node : NULL);
+    if (producer->frame_queue && g_strcmp0(producer->render_node_path, path) == 0)
         return TRUE;
 
-    const gint fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        g_debug("VividProducer: cannot open DRM render node %s: %s",
-                path, g_strerror(errno));
-        return FALSE;
-    }
-
-    VividFrameQueue* queue = vivid_frame_queue_new(fd);
-    if (!queue) {
-        close(fd);
-        return FALSE;
+    /* Only the device resolver can establish which DRM node belongs to the
+     * selected Vulkan GPU. A directory scan here could silently switch GPUs
+     * on a multi-device host. A UUID-only producer needs no DRM descriptor
+     * for DMA-BUF transport. The diagnostic GBM allocator checks separately
+     * that it has an open node for the selected GPU. */
+    gint fd = -1;
+    if (path) {
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            g_warning("VividProducer: cannot open DRM render node %s: %s", path, g_strerror(errno));
+            if (explicit_node)
+                return FALSE;
+            path = NULL;
+        }
     }
 
     if (producer->frame_queue)
         producer_close_frame_queue(producer, FALSE);
-    producer->frame_queue = queue;
+    producer->frame_queue = vivid_frame_queue_new(fd);
     producer->render_fd = fd;
     producer->render_node_path = g_strdup(path);
-    g_message("VividProducer: using DRM render node %s for frame synchronization", path);
+    g_message("VividProducer: GPU=%s render-node=%s release transports=%s",
+              resolved ? gpu.selector : "(unresolved)", path ? path : "(none)",
+              vivid_frame_queue_sync_caps(producer->frame_queue) & VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY
+                  ? "drm-syncobj,sync-file" : "sync-file");
     return TRUE;
-}
-
-static gboolean
-producer_open_frame_queue(Producer* producer)
-{
-    const gchar* override = g_getenv("VIVID_DRM_RENDER_NODE");
-    if (override && *override) {
-        if (producer_try_frame_queue(producer, override))
-            return TRUE;
-        g_warning("VividProducer: cannot use requested DRM render node %s", override);
-        return FALSE;
-    }
-
-    /* A worker owns the image allocations. Prefer its GPU for the release
-     * fences, but the queue only needs DRM sync objects. It can also operate
-     * when Vulkan discovery failed and the controller needs diagnostics. */
-    VividGpuDevice gpu;
-    const gchar* preferred = vivid_producer_renderer_resolved_gpu(producer->renderer, &gpu)
-        ? gpu.render_node : NULL;
-    if (preferred && *preferred && producer_try_frame_queue(producer, preferred))
-        return TRUE;
-    if (producer->frame_queue)
-        return TRUE;
-
-    g_autoptr(GDir) directory = g_dir_open("/dev/dri", 0, NULL);
-    const gchar* entry;
-    while (directory && (entry = g_dir_read_name(directory))) {
-        if (!g_str_has_prefix(entry, "renderD"))
-            continue;
-        g_autofree gchar* path = g_build_filename("/dev/dri", entry, NULL);
-        if (g_strcmp0(path, preferred) != 0 && producer_try_frame_queue(producer, path))
-            return TRUE;
-    }
-
-    g_warning("VividProducer: no DRM render node supporting sync objects under /dev/dri. "
-              "Set VIVID_DRM_RENDER_NODE if the device is exposed elsewhere.");
-    return FALSE;
 }
 
 static struct gbm_bo*
@@ -1803,6 +1794,9 @@ output_init_plane_fds(Output* output)
 static void
 output_release_buffers(Output* output)
 {
+    if (output->n_buffers && output->relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT)
+        vivid_frame_queue_end_generation(output->client->producer->frame_queue,
+                                         output->output_id, output->generation);
     output_close_plane_fds(output);
     if (output->bo) {
         gbm_bo_destroy(output->bo);
@@ -1814,6 +1808,7 @@ output_release_buffers(Output* output)
     output->fourcc = 0;
     output->premultiplied = FALSE;
     output->dmabuf_path = OUTPUT_DMABUF_PATH_UNNEGOTIATED;
+    output->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
     output->memory_preference = VIVID_PRODUCER_DMABUF_MEMORY_DEFAULT;
     output->consumer_same_render_node = FALSE;
     memset(output->buffers, 0, sizeof(output->buffers));
@@ -1856,19 +1851,14 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
     VividProducerRendererDmaBufRequest request = {0};
     VividGpuDevice resolved_gpu;
     if (!vivid_producer_renderer_resolved_gpu(output_renderer(output), &resolved_gpu)) {
-        /*
-         * Renderer-owned DMA-BUFs are only valid when the producer can also
-         * publish the exact GPU identity through BIND_BUFFERS. The renderer module
-         * must not become an independent resolver that renders successfully while
-         * the protocol state still says "unknown"; that would break the
-         * end-to-end same-render-node invariant the consumer relies on.
-         */
+        /* Resolve once and pass the same GPU identity to the worker and
+         * BIND_BUFFERS. A missing DRM node is fine with a verified UUID. */
         g_warning("VividProducer: refusing renderer DMA-BUF output because "
                   "render-device='%s' has no resolved GPU render-node=(unresolved) "
                   "vendor=unknown device=(unknown)",
                   producer->config.render_device ? producer->config.render_device : "auto");
         vivid_set_buffer_error(error,
-                               "render-device '%s' has no resolved GPU render node for renderer DMA-BUF output",
+                               "render-device '%s' has no resolved GPU identity for renderer DMA-BUF output",
                                producer->config.render_device ? producer->config.render_device : "auto");
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
@@ -1965,6 +1955,9 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
     output->modifier = set.modifier;
     output->premultiplied = set.premultiplied;
     output->n_buffers = MIN(set.n_buffers, (guint32)G_N_ELEMENTS(output->buffers));
+    /* A retained image needs a distinct writable successor. */
+    if (output->n_buffers < 2)
+        output->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
 
     for (guint buffer = 0; buffer < output->n_buffers; buffer++) {
         OutputBuffer* dst = &output->buffers[buffer];
@@ -2011,7 +2004,8 @@ output_prepare_gbm_buffer(Producer* producer, Output* output, GError** error)
      * as the resolved producer GPU, but it must not become a silent cross-GPU
      * fallback after the user selects a different card.
      */
-    if (g_strcmp0(producer->render_node_path, resolved_gpu.render_node) != 0) {
+    if (!resolved_gpu.render_node[0] ||
+        g_strcmp0(producer->render_node_path, resolved_gpu.render_node) != 0) {
         g_warning("VividProducer: refusing GBM diagnostic output on %s because "
                   "render-device='%s' resolved to %s (%s)",
                   producer->render_node_path ? producer->render_node_path : "(none)",
@@ -2305,6 +2299,7 @@ output_free(Output* output)
         return;
     vivid_route_detach(output);
     output_release_buffers(output);
+    vivid_frame_queue_forget_output(output->client->producer->frame_queue, output->output_id);
     g_free(output->desktop);
     g_free(output->display_key);
     g_free(output->reported_display_key);
@@ -2598,7 +2593,7 @@ output_fourcc_format_name(guint32 fourcc)
 static gchar*
 build_bind_buffers_json(Producer* producer, const Output* output)
 {
-    (void)producer;
+    const VividConsumerDmaBufCaps* caps = output->client ? output->client->dmabuf_caps : NULL;
     g_autoptr(JsonBuilder) builder = json_builder_new();
 
     json_builder_begin_object(builder);
@@ -2634,7 +2629,18 @@ build_bind_buffers_json(Producer* producer, const Output* output)
     json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PREMULTIPLIED);
     json_builder_add_boolean_value(builder, output->premultiplied);
     json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_SYNC_MODE);
-    json_builder_add_string_value(builder, "explicit-sync-fd+drm-syncobj-release");
+    json_builder_add_string_value(builder, output_sync_mode(output->sync));
+
+    /* The syncobj FD carries the shared object. Its handle is imported on
+     * the DRM file the consumer probed, which may be on a different GPU or
+     * in a different mount namespace. Only legacy peers without a node need
+     * the daemon's path. Reply tokens require no DRM file at all. */
+    const gchar* release_node = NULL;
+    if (output->sync.release == VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY)
+        release_node = caps && caps->render_node && *caps->render_node
+            ? caps->render_node : producer->render_node_path;
+    json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_RENDER_NODE);
+    json_builder_add_string_value(builder, release_node ? release_node : "");
 
     /*
      * GPU metadata is part of the DMA-BUF semantic contract. Fields are omitted
@@ -2646,15 +2652,6 @@ build_bind_buffers_json(Producer* producer, const Output* output)
         g_autofree gchar* producer_uuid = gpu_uuid_to_hex(resolved_gpu.uuid);
         g_autofree gchar* producer_driver_uuid =
             gpu_uuid_to_hex(resolved_gpu.driver_uuid);
-        /*
-         * BIND_BUFFERS has a display-release render-node contract in addition
-         * to the structured producer GPU metadata. The native GNOME paintable
-         * uses renderNode to open the producer DRM device and signal the
-         * per-frame release syncobj; producerRenderNode remains the explicit
-         * metadata field consumed by helper/UI code.
-         */
-        json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_RENDER_NODE);
-        json_builder_add_string_value(builder, resolved_gpu.render_node);
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE);
         json_builder_add_string_value(builder, resolved_gpu.render_node);
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PRODUCER_VENDOR);
@@ -2672,7 +2669,6 @@ build_bind_buffers_json(Producer* producer, const Output* output)
         json_builder_add_int_value(builder, resolved_gpu.drm_render_minor);
     }
 
-    const VividConsumerDmaBufCaps* caps = output->client ? output->client->dmabuf_caps : NULL;
     if (caps) {
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_CONSUMER_BACKEND);
         json_builder_add_string_value(builder,
@@ -2701,7 +2697,7 @@ build_bind_buffers_json(Producer* producer, const Output* output)
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_NEGOTIATED_PATH);
         json_builder_add_string_value(builder, output_dmabuf_path_name(output->dmabuf_path));
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH);
-        json_builder_add_string_value(builder, "shadow-copy");
+        json_builder_add_string_value(builder, vivid_dmabuf_relay_mode_name(output->relay_mode));
         json_builder_set_member_name(builder, VIVID_JSON_BIND_BUFFERS_MEMORY_HINT);
         json_builder_add_string_value(builder,
                                       dmabuf_memory_preference_name(output->memory_preference));
@@ -2935,7 +2931,8 @@ deliver_to_output(VividFrameDelivery* delivery, Output* output)
 {
     Client* client = output->client;
     return client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) &&
-        vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation);
+        vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation,
+                                  output->sync, output->relay_mode);
 }
 
 static gboolean
@@ -3141,6 +3138,7 @@ client_rebind_output(Client* client, Output* output)
             return OUTPUT_REBIND_RESULT_NOT_READY;
 
         g_autoptr(GError) stop_error = NULL;
+        vivid_frame_queue_retire_renderer(route->producer->frame_queue, route->renderer);
         if (!vivid_producer_renderer_complete_unbind(route->renderer,
                                                      &stop_error)) {
             g_warning("VividProducer: route=%u could not finish renderer unbind: %s",
@@ -3672,6 +3670,7 @@ route_complete_empty_unbind(RenderRoute* route)
         return;
 
     g_autoptr(GError) error = NULL;
+    vivid_frame_queue_retire_renderer(route->producer->frame_queue, route->renderer);
     if (!vivid_producer_renderer_complete_unbind(route->renderer, &error)) {
         g_warning("VividProducer: orphan route=%u renderer UNBIND completion failed: %s",
                   route->route_id,
@@ -3758,12 +3757,7 @@ route_frame_tick(RenderRoute* route)
                 return route_send_frame(route);
         }
 
-        /* Frames produced before the worker receives PAUSE still own pool
-         * slots. Return them without disturbing the last presented image,
-         * or the worker can block on a full pool before it handles RESUME. */
-        VividProducerRendererFrame frame;
-        while (vivid_producer_renderer_next_dmabuf_frame(route->renderer, &frame))
-            vivid_frame_discard(route->renderer, &frame);
+        vivid_frame_queue_discard_paused(producer->frame_queue, route->renderer);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -4987,6 +4981,19 @@ handle_consumer_caps(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
     const VividConsumerDmaBufCaps* caps = client->dmabuf_caps;
+    VividFrameSync sync;
+    const guint32 available = vivid_frame_queue_sync_caps(client->producer->frame_queue);
+    if (!vivid_frame_sync_negotiate(available, caps->peer_caps.sync_caps, &sync)) {
+        send_display_error(client, VIVID_DISPLAY_ERR_CAPS_INVALID, FALSE,
+                           "no common frame sync mode (producer=0x%x consumer=0x%x); "
+                           "without DRM syncobjs the consumer needs acquire-ready and sync-file-release",
+                           available, caps->peer_caps.sync_caps);
+        g_clear_pointer(&client->dmabuf_caps, vivid_consumer_dmabuf_caps_free);
+        return TRUE;
+    }
+    g_message("VividProducer: default frame sync acquire=sync-file%s release=%s",
+              sync.acquire_ready ? "/ready" : "",
+              sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE ? "sync-file" : "drm-syncobj");
     g_message("VividProducer: consumer caps backend=%s probe=%s render-node=%s "
               "drm-render=%u:%u extentMax=%ux%u fourccs=%u modifiers=%u "
               "implicit-linear=%u hints=[host-visible:%s device-local:%s "

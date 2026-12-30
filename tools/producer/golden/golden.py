@@ -964,7 +964,7 @@ def main():
     p = sub.add_parser("assets", help="compare built-in and library shaders, and report shared file reads")
     selection(p)
     p.add_argument("--effects", help="probe shared effects by name (comma-separated names or all)")
-    p.add_argument("--render-node", help="DRM render node for both captures")
+    p.add_argument("--render-node", help="DRM render node or GPU UUID selector for both captures")
     sources = p.add_mutually_exclusive_group()
     sources.add_argument("--standalone", action="store_true", help="disable shared resources in the second run")
     sources.add_argument("--candidate-assets-dir", type=Path,

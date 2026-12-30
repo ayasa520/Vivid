@@ -1314,18 +1314,22 @@ function renderGpuWarning() {
   }
 }
 
-function gpuDeviceNode(device) {
-  return device?.['render-node'] ?? device?.renderNode ?? device?.render_node ?? '';
+function gpuDeviceSelector(device) {
+  return device?.selector ?? device?.['render-node'] ?? device?.renderNode ?? device?.render_node ?? '';
 }
 
-function gpuDeviceOptions() {
+function gpuDeviceOptions(currentValue) {
   const options = [['auto', t('option.auto')]];
   for (const device of app.state?.['gpu-devices'] ?? []) {
-    const node = gpuDeviceNode(device);
-    if (!node)
+    const selector = gpuDeviceSelector(device);
+    if (!selector)
       continue;
-    const name = device?.name ? `${device.name}` : node;
-    options.push([node, `${node} : ${name}`]);
+    // A verified node can appear after the user saved a UUID. Show the
+    // current node but keep the selected value tied to that same GPU.
+    const savedUuid = device.uuid && device.uuid !== '0'.repeat(32) &&
+      currentValue === `uuid:${device.uuid}`;
+    const name = device?.name ?? selector;
+    options.push([savedUuid ? currentValue : selector, `${selector} : ${name}`]);
   }
   return options;
 }
@@ -1388,13 +1392,13 @@ function settingOptionText(definition, value, fallback) {
 }
 
 function settingOptions(definition, currentValue = '') {
+  const normalizedValue = `${currentValue ?? ''}`;
   const options = definition.dynamicOptions
-    ? definition.dynamicOptions()
+    ? definition.dynamicOptions(normalizedValue)
     : (definition.options ?? []).map(([value, text]) => [
         value,
         settingOptionText(definition, value, text),
       ]);
-  const normalizedValue = `${currentValue ?? ''}`;
   if (!normalizedValue || options.some(([value]) => value === normalizedValue))
     return options;
   return [...options, [normalizedValue, t('option.unavailable', {value: normalizedValue})]];

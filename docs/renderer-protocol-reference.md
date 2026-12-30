@@ -24,7 +24,7 @@ Header size: `28` bytes. Byte order: `little`.
 | `0x8003` | worker-to-daemon | `FORMAT_CAPS` | required | 36 | 2084 | exactly 0 | INIT |
 | `0x8004` | worker-to-daemon | `RELEASE_TIMELINE` | required | 0 | 0 | exactly 1 | INIT |
 | `0x8005` | worker-to-daemon | `BIND_BUFFERS` | required | 44 | 556 | `buffer_count` × `plane_count` | NEGOTIATE_BUFFERS |
-| `0x8006` | worker-to-daemon | `FRAME_READY` | zero | 40 | 40 | exactly 1 |  |
+| `0x8006` | worker-to-daemon | `FRAME_READY` | zero | 40 | 40 | 1 unless `FRAME_ACQUIRE_READY` is set, then 0 |  |
 | `0x8007` | worker-to-daemon | `STATE_CHANGED` | any | 20 | 65556 | exactly 0 |  |
 | `0x8008` | worker-to-daemon | `BIND_FAILED` | required | 12 | 4108 | exactly 0 | NEGOTIATE_BUFFERS |
 | `0x8009` | worker-to-daemon | `ERROR` | any | 12 | 4108 | exactly 0 |  |
@@ -51,7 +51,7 @@ Header size: `28` bytes. Byte order: `little`.
 | `properties_json_length` | `u32` | 60 | 4 |
 | `renderer_id` | `utf8` tail (`renderer_id_length`, 1..128) | 64 + previous tails | 1 each |
 | `project_path` | `utf8` tail (`project_path_length`, 1..4096) | 64 + previous tails | 1 each |
-| `render_node` | `utf8` tail (`render_node_length`, 1..256) | 64 + previous tails | 1 each |
+| `render_node` | `utf8` tail (`render_node_length`, 0..256) | 64 + previous tails | 1 each |
 | `settings_json` | `utf8` tail (`settings_json_length`, 0..65536) | 64 + previous tails | 1 each |
 | `properties_json` | `utf8` tail (`properties_json_length`, 0..65536) | 64 + previous tails | 1 each |
 
@@ -158,7 +158,7 @@ No payload fields.
 | `drm_render_major` | `u32` | 32 | 4 |
 | `drm_render_minor` | `u32` | 36 | 4 |
 | `render_node_length` | `u32` | 40 | 4 |
-| `render_node` | `utf8` tail (`render_node_length`, 1..256) | 44 + previous tails | 1 each |
+| `render_node` | `utf8` tail (`render_node_length`, 0..256) | 44 + previous tails | 1 each |
 
 ### FORMAT_CAPS
 

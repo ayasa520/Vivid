@@ -408,7 +408,7 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
         HASH_TEXT(vivid_scene_shader_source(renderer->use_library_shaders));
     if (vivid_renderer_descriptor_has_identity_setting(renderer->descriptor, "scene-assets-directory"))
         HASH_TEXT(renderer->resolved_assets_directory);
-    HASH_TEXT(renderer->resolved_gpu.render_node);
+    HASH_TEXT(renderer->resolved_gpu.selector);
     g_checksum_update(checksum,
                       renderer->resolved_gpu.uuid,
                       sizeof(renderer->resolved_gpu.uuid));
@@ -1215,6 +1215,10 @@ vivid_producer_renderer_set_playback_paused(VividProducerRenderer* renderer,
         return;
     renderer->playback_paused = !!paused;
     renderer_send_playback(renderer);
+    /* A full ring may have no further worker events until the retained
+     * frame replaces the one currently displayed. Wake the route ourselves. */
+    if (!paused && vivid_producer_renderer_pending_dmabuf_frame_count(renderer))
+        renderer_notify_progress(renderer);
 }
 
 void
@@ -1345,6 +1349,21 @@ vivid_producer_renderer_query_dmabuf_caps(
     if (!caps)
         return FALSE;
     memset(out_caps, 0, sizeof(*out_caps));
+    /* A clone joining a live route must negotiate against the actual pool.
+     * Its compositor may rank modifiers differently from the first output. */
+    const VividRendererProcessPool* pool = vivid_renderer_process_pool(renderer->process);
+    if (pool) {
+        out_caps->n_caps = 1;
+        out_caps->caps[0] = (VividProducerRendererDmaBufFormatCap) {
+            .fourcc = pool->fourcc,
+            .modifier = pool->modifier,
+            .plane_count = pool->buffers[0].n_planes,
+        };
+        out_caps->memory_preference = pool->memory_source == VIVID_RENDERER_MEMORY_SOURCE_GPU_NATIVE
+            ? VIVID_PRODUCER_DMABUF_MEMORY_DEVICE_LOCAL
+            : VIVID_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE;
+        return TRUE;
+    }
     out_caps->n_caps = MIN(caps->n_caps,
                            (guint32)VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS);
     for (guint32 i = 0; i < out_caps->n_caps; i++) {
@@ -1484,7 +1503,7 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
             memory_source);
         vivid_renderer_wire_write_u32(
             payload + VIVID_RENDERER_NEGOTIATE_BUFFERS_SYNC_MODE_OFFSET,
-            VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE);
+            caps->sync_caps);
         vivid_renderer_wire_write_u64(
             payload + VIVID_RENDERER_NEGOTIATE_BUFFERS_MODIFIER_OFFSET,
             modifier);
@@ -1882,6 +1901,59 @@ renderer_signal_point(VividProducerRenderer* renderer,
                                                        error);
 }
 
+typedef struct
+{
+    VividProducerRenderer* renderer;
+    guint64 instance_id;
+    guint64 point;
+} FailedRelease;
+
+static gboolean
+retire_failed_pool(gpointer data)
+{
+    FailedRelease* failure = data;
+    VividProducerRenderer* renderer = failure->renderer;
+    /* The control thread may already have retired or replaced this pool
+     * while the reaper waited. A late failure must never stop the new one. */
+    g_mutex_lock(&renderer->release_lock);
+    const gboolean outstanding = renderer->process &&
+        vivid_renderer_process_instance_id(renderer->process) == failure->instance_id &&
+        renderer->last_signaled_release_point < failure->point;
+    g_mutex_unlock(&renderer->release_lock);
+    if (outstanding) {
+        g_autoptr(GError) error = NULL;
+        if (!vivid_producer_renderer_invalidate_dmabuf_pool(renderer,
+                "consumer did not complete its frame release", &error))
+            g_warning("VividProducerRenderer: cannot retire pool after release failure: %s",
+                      error->message);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+failed_release_free(gpointer data)
+{
+    FailedRelease* failure = data;
+    vivid_producer_renderer_free(failure->renderer);
+    g_free(failure);
+}
+
+void
+vivid_producer_renderer_fail_frame_release(VividProducerRenderer* renderer,
+                                           guint64 renderer_instance_id,
+                                           guint64 release_point)
+{
+    /* Quiescing and UNBIND are main-loop operations. Let the reaper keep
+     * servicing other routes while the failed pool follows that barrier. */
+    FailedRelease* failure = g_new(FailedRelease, 1);
+    *failure = (FailedRelease) {
+        .renderer = vivid_producer_renderer_ref(renderer),
+        .instance_id = renderer_instance_id,
+        .point = release_point,
+    };
+    g_idle_add_full(G_PRIORITY_DEFAULT, retire_failed_pool, failure, failed_release_free);
+}
+
 gboolean
 vivid_producer_renderer_complete_frame_release(
     VividProducerRenderer* renderer,
@@ -1952,17 +2024,18 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
             return TRUE;
         }
 
-        /*
-         * QUIESCED proves that no later FRAME_READY can arrive. The process
-         * queue may still contain frames that were accepted after the final
-         * consumer detached but before QUIESCE reached the worker. Signal the
-         * highest protocol-validated point, not merely the highest frame that
-         * was forwarded, so those unpublished slots cannot hold shutdown open.
-         */
-        const guint64 final_release_point = MAX(
-            renderer->last_published_release_point,
-            vivid_renderer_process_last_release_point(renderer->process));
-        if (final_release_point != 0 &&
+        /* QUIESCED closes the publication stream. UNBIND_DONE only retires
+         * consumer imports: a compositor may still be reading the last image.
+         * If any forwarded point is outstanding, leave it unsignaled and end
+         * this worker. Its exported memory stays alive in the compositor.
+         * Otherwise drain any unpublished tail and allow in-place resize. */
+        const gboolean outstanding =
+            renderer->last_signaled_release_point < renderer->last_published_release_point;
+        const guint64 final_release_point = outstanding
+            ? renderer->last_signaled_release_point
+            : MAX(renderer->last_published_release_point,
+                  vivid_renderer_process_last_release_point(renderer->process));
+        if (final_release_point > renderer->last_signaled_release_point &&
             !renderer_signal_point(renderer,
                                    final_release_point,
                                    error)) {
@@ -1994,7 +2067,7 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
          */
         renderer->waiting_for_unbind = FALSE;
         g_mutex_unlock(&renderer->release_lock);
-        const gboolean resize = renderer_should_run(renderer) &&
+        const gboolean resize = !outstanding && renderer_should_run(renderer) &&
             renderer_matches_process(renderer) && renderer_extent_changed(renderer);
         if (quiesced && !vivid_renderer_process_finish_unbind(quiesced, resize, error)) {
             g_mutex_lock(&renderer->release_lock);
