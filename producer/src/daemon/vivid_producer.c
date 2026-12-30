@@ -3746,12 +3746,7 @@ route_frame_tick(RenderRoute* route)
                 return route_send_frame(route);
         }
 
-        /* Frames produced before the worker receives PAUSE still own pool
-         * slots. Return them without disturbing the last presented image,
-         * or the worker can block on a full pool before it handles RESUME. */
-        VividProducerRendererFrame frame;
-        while (vivid_producer_renderer_next_dmabuf_frame(route->renderer, &frame))
-            vivid_frame_discard(route->renderer, &frame);
+        vivid_frame_queue_discard_paused(producer->frame_queue, route->renderer);
     }
     return G_SOURCE_CONTINUE;
 }

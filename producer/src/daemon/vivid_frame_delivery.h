@@ -19,6 +19,7 @@ void vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending);
 
 /* Return an unpublished frame directly to the worker's ordered timeline. */
 void vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame* frame);
+void vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer);
 
 /* Begin takes ownership of the acquire fence. Finish once after attempting
  * every send, including when no output could accept the frame. */

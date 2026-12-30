@@ -216,6 +216,29 @@ vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame*
         complete_worker_frame(renderer, frame);
 }
 
+void
+vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer)
+{
+    /* A direct recipient may hold the oldest release point until it gets a
+     * replacement. Discarding every later frame cannot free a full ring in
+     * that case. Leave the newest frame (including its acquire fence) in the
+     * worker FIFO so resume can publish it without waiting for another write.
+     * Pool retirement already drains that FIFO if the route changes first. */
+    guint keep = 0;
+    for (GList* it = queue->displayed; it; it = it->next) {
+        const DisplayedFrame* displayed = it->data;
+        if (displayed->delivery->renderer == renderer &&
+            g_source_get_ready_time(displayed->source) < 0) {
+            keep = 1;
+            break;
+        }
+    }
+    VividProducerRendererFrame frame;
+    while (vivid_producer_renderer_pending_dmabuf_frame_count(renderer) > keep &&
+           vivid_producer_renderer_next_dmabuf_frame(renderer, &frame))
+        vivid_frame_discard(renderer, &frame);
+}
+
 static void
 complete_delivery(VividFrameDelivery* delivery, gboolean released)
 {

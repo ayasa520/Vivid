@@ -1137,6 +1137,10 @@ vivid_producer_renderer_set_playback_paused(VividProducerRenderer* renderer,
         return;
     renderer->playback_paused = !!paused;
     renderer_send_playback(renderer);
+    /* A full ring may have no further worker events until the retained
+     * frame replaces the one currently displayed. Wake the route ourselves. */
+    if (!paused && vivid_producer_renderer_pending_dmabuf_frame_count(renderer))
+        renderer_notify_progress(renderer);
 }
 
 void

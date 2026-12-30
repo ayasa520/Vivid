@@ -21,6 +21,8 @@ struct _VividProducerRenderer
     gint refs;
     gint completions;
     gint failures;
+    GQueue frames;
+    guint64 expected_points[3];
 };
 
 VividProducerRenderer*
@@ -33,7 +35,25 @@ vivid_producer_renderer_ref(VividProducerRenderer* renderer)
 void
 vivid_producer_renderer_free(VividProducerRenderer* renderer)
 {
-    g_assert_true(g_atomic_int_dec_and_test(&renderer->refs));
+    g_assert_cmpint(g_atomic_int_add(&renderer->refs, -1), >, 0);
+}
+
+guint
+vivid_producer_renderer_pending_dmabuf_frame_count(VividProducerRenderer* renderer)
+{
+    return renderer->frames.length;
+}
+
+gboolean
+vivid_producer_renderer_next_dmabuf_frame(VividProducerRenderer* renderer,
+                                          VividProducerRendererFrame* frame)
+{
+    VividProducerRendererFrame* next = g_queue_pop_head(&renderer->frames);
+    if (!next)
+        return FALSE;
+    *frame = *next;
+    next->acquire_sync_fd = -1;
+    return TRUE;
 }
 
 gboolean
@@ -43,8 +63,10 @@ vivid_producer_renderer_complete_frame_release(VividProducerRenderer* renderer,
 {
     (void)error;
     g_assert_cmpuint(instance, ==, 42);
-    g_assert_cmpuint(point, ==, 7);
-    g_atomic_int_inc(&renderer->completions);
+    const gint index = g_atomic_int_add(&renderer->completions, 1);
+    g_assert_cmpuint(index, <, G_N_ELEMENTS(renderer->expected_points));
+    const guint64 expected = renderer->expected_points[index];
+    g_assert_cmpuint(point, ==, expected ? expected : 7);
     return TRUE;
 }
 
@@ -236,7 +258,8 @@ test_excess_reply_fds(void)
 }
 
 static int
-take_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean reply)
+take_frame_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean reply,
+                 guint64 expected_sequence, guint32 expected_index)
 {
     VividDisplayRecvState state;
     vivid_display_recv_state_init(&state);
@@ -249,8 +272,8 @@ take_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean repl
                     &output, &generation, &index, &sequence, &target, &flags), ==, 0);
     g_assert_cmpuint(output, ==, expected_output);
     g_assert_cmpuint(generation, ==, 5);
-    g_assert_cmpuint(sequence, ==, 9);
-    g_assert_cmpuint(index, ==, 2);
+    g_assert_cmpuint(sequence, ==, expected_sequence);
+    g_assert_cmpuint(index, ==, expected_index);
     g_assert_cmpuint(flags, ==, (reply ? VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE : 0) |
                                   (ready ? VIVID_DISPLAY_FRAME_ACQUIRE_READY : 0));
     g_assert_cmpuint(state.n_fds, ==, ready ? 1 : 2);
@@ -258,6 +281,12 @@ take_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean repl
     g_assert_cmpint(token, >=, 0);
     vivid_display_recv_state_clear(&state);
     return token;
+}
+
+static int
+take_token(int socket_fd, guint32 expected_output, gboolean ready, gboolean reply)
+{
+    return take_frame_token(socket_fd, expected_output, ready, reply, 9, 2);
 }
 
 static void
@@ -413,6 +442,59 @@ test_display_reply(void)
 }
 
 static void
+test_display_pause(void)
+{
+    VividProducerRenderer renderer = { .expected_points = { 2, 1, 3 } };
+    VividFrameQueue* queue = vivid_frame_queue_new(-1);
+    const VividFrameSync sync = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE};
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    VividProducerRendererFrame frame = {
+        .renderer_instance_id = 42, .release_point = 1, .sequence = 1, .acquire_sync_fd = -1,
+    };
+    VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 1);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    vivid_frame_delivery_finish(delivery);
+    int first = take_frame_token(pair[1], 10, TRUE, TRUE, 1, 0);
+
+    /* Separate worker notifications can fill the ring after PAUSE. Only
+     * the superseded frame may be completed before the display replies. */
+    VividProducerRendererFrame tail[2];
+    for (guint i = 0; i < G_N_ELEMENTS(tail); i++) {
+        tail[i] = (VividProducerRendererFrame) {
+            .renderer_instance_id = 42, .release_point = i + 2, .sequence = i + 2,
+            .buffer_index = i + 1, .acquire_sync_fd = eventfd(1, EFD_CLOEXEC),
+        };
+        g_assert_cmpint(tail[i].acquire_sync_fd, >=, 0);
+        g_queue_push_tail(&renderer.frames, &tail[i]);
+        vivid_frame_queue_discard_paused(queue, &renderer);
+        g_assert_cmpuint(renderer.frames.length, ==, 1);
+    }
+    dispatch_for(550);
+    g_assert_cmpint(renderer.completions, ==, 1);
+    g_assert_true(vivid_producer_renderer_next_dmabuf_frame(&renderer, &frame));
+    delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 1);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    vivid_frame_delivery_finish(delivery);
+    int replacement = take_frame_token(pair[1], 10, FALSE, TRUE, 3, 2);
+    g_assert_cmpint(vivid_display_send_release(first, -1), ==, 0);
+    close(first);
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    g_assert_cmpint(renderer.completions, ==, 2);
+    g_assert_cmpint(vivid_display_send_release(replacement, -1), ==, 0);
+    close(replacement);
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    vivid_frame_queue_free(queue, FALSE);
+    g_assert_cmpint(renderer.completions, ==, 3);
+    g_assert_cmpint(renderer.failures, ==, 0);
+    g_assert_cmpint(renderer.refs, ==, 0);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void
 test_display_lifetime(void)
 {
     int fd = open_render_node();
@@ -501,6 +583,7 @@ main(int argc, char** argv)
     g_test_add_data_func("/sync/reply/acquire", GINT_TO_POINTER(FALSE), test_delivery);
     g_test_add_func("/sync/reply/invalid", test_invalid_release);
     g_test_add_func("/sync/display/reply", test_display_reply);
+    g_test_add_func("/sync/display/pause", test_display_pause);
     g_test_add_func("/sync/display/lifetime", test_display_lifetime);
     return g_test_run();
 }

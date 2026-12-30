@@ -164,6 +164,12 @@ texture and token together until the scene graph replaces or retires it.
 Its release fence covers all preceding samples on the render queue.
 Skipped frames can still return their token immediately.
 
+When a pause races with frame production, the daemon keeps the newest
+unpublished frame in the worker queue if a display still needs a replacement.
+Resuming playback wakes the route to send that frame even if the ring is
+full. Discarded frames still wait for earlier releases on the ordered
+timeline. The worker can reuse the old slot only after every reader finishes.
+
 The daemon watches each recipient independently. Binary syncobjs require
 working DRM event notifications. A reply endpoint can instead supply a
 GPU fence that the daemon watches after receiving the reply. Sending a
