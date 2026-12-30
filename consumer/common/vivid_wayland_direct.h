@@ -42,11 +42,15 @@ VividWaylandPool* vivid_wayland_pool_import(VividWaylandDirect* direct, int widt
                                             const VividWaylandBuffer* buffers, size_t count);
 void vivid_wayland_pool_free(VividWaylandPool* pool);
 
-/* The view outlives individual pools, but must be cleared before its parent
- * surface is destroyed. Both sync FDs are borrowed. Only a successful commit
- * transfers the obligation to signal release to the compositor. */
+/* The view outlives individual pools. Detach or clear it before destroying
+ * the parent. Both sync FDs are borrowed. Only a successful commit transfers
+ * the obligation to signal release to the compositor. */
 bool vivid_wayland_view_present(VividWaylandView** view, struct wl_surface* parent,
                                 VividWaylandPool* pool, size_t slot,
                                 const VividWaylandRect* source, const VividWaylandRect* destination,
                                 uint32_t transform, int acquire_fd, int release_fd);
+/* NULL detaches the view. Set its new parent before the parent's first commit
+ * to map the existing image without another buffer attachment or sync token. */
+bool vivid_wayland_view_set_parent(VividWaylandView* view, VividWaylandDirect* direct,
+                                   struct wl_surface* parent);
 void vivid_wayland_view_clear(VividWaylandView** view);

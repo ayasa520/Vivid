@@ -1180,10 +1180,14 @@ vivid_display_consumer_buffer_paintable_set_surface(
 {
     g_return_if_fail(VIVID_DISPLAY_CONSUMER_IS_BUFFER_PAINTABLE(self));
 #ifdef VIVID_HAVE_WAYLAND_DIRECT
-    if (surface && !GDK_IS_WAYLAND_SURFACE(surface))
+    if (surface && (!GDK_IS_WAYLAND_SURFACE(surface) || gdk_surface_is_destroyed(surface)))
         surface = NULL;
     if (surface != self->surface) {
-        vivid_wayland_view_clear(&self->view);
+        /* Realize runs before GTK maps the new parent. Reattach here so a
+         * paused wallpaper is visible on its very first parent commit. */
+        struct wl_surface* parent = surface ? gdk_wayland_surface_get_wl_surface(surface) : NULL;
+        if (self->view && !vivid_wayland_view_set_parent(self->view, self->direct, parent))
+            vivid_wayland_view_clear(&self->view);
         g_set_object(&self->surface, surface);
     }
 #else
@@ -1444,7 +1448,10 @@ static void
 clear_state(VividDisplayConsumerBufferPaintable* self,
             gboolean                             invalidate)
 {
-    vivid_display_consumer_buffer_paintable_set_surface(self, NULL);
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    vivid_wayland_view_clear(&self->view);
+    g_clear_object(&self->surface);
+#endif
     g_clear_object(&self->texture);
     if (self->generations) {
         for (guint i = 0; i < self->generations->len; i++) {

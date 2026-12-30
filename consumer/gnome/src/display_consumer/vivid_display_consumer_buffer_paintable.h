@@ -29,6 +29,10 @@ vivid_display_consumer_buffer_paintable_new(void);
  * vivid_display_consumer_buffer_paintable_set_surface:
  * @self: the paintable
  * @surface: (nullable): parent surface, or %NULL before destroying the window
+ *
+ * Detaching preserves the last frame. Set the new surface during realization
+ * so a paused direct view is visible when the parent first maps. Call
+ * vivid_display_consumer_buffer_paintable_clear() to end presentation.
  */
 void vivid_display_consumer_buffer_paintable_set_surface(
     VividDisplayConsumerBufferPaintable* self, GdkSurface* surface);

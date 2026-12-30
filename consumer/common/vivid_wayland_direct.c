@@ -518,6 +518,31 @@ vivid_wayland_view_clear(VividWaylandView** out)
     *out = NULL;
 }
 
+bool
+vivid_wayland_view_set_parent(VividWaylandView* view, VividWaylandDirect* direct,
+                              struct wl_surface* parent)
+{
+    if (view->parent == parent)
+        return true;
+    /* The subsurface role object owns only the link to the parent. Keep the
+     * wl_surface and its committed buffer, viewport and explicit sync state
+     * across window remaps, even after the original pool was unbound. */
+    if (view->child)
+        wl_subsurface_destroy(view->child);
+    view->child = NULL;
+    view->parent = NULL;
+    if (!parent)
+        return true;
+    if (!direct)
+        return false;
+    view->child = wl_subcompositor_get_subsurface(direct->subcompositor, view->surface, parent);
+    if (!view->child)
+        return false;
+    wl_subsurface_set_desync(view->child);
+    view->parent = parent;
+    return true;
+}
+
 static VividWaylandView*
 create_view(VividWaylandPool* pool, struct wl_surface* parent)
 {
@@ -528,16 +553,13 @@ create_view(VividWaylandPool* pool, struct wl_surface* parent)
     VividWaylandView* view = calloc(1, sizeof(*view));
     if (!view)
         return NULL;
-    view->parent = parent;
     view->surface = wl_compositor_create_surface(direct->compositor);
-    if (!view->surface)
+    if (!view->surface || !vivid_wayland_view_set_parent(view, direct, parent))
         goto failed;
-    view->child = wl_subcompositor_get_subsurface(direct->subcompositor, view->surface, parent);
     view->viewport = wp_viewporter_get_viewport(direct->viewporter, view->surface);
     view->sync = wp_linux_drm_syncobj_manager_v1_get_surface(direct->sync, view->surface);
-    if (!view->child || !view->viewport || !view->sync)
+    if (!view->viewport || !view->sync)
         goto failed;
-    wl_subsurface_set_desync(view->child);
     struct wl_region* empty = wl_compositor_create_region(direct->compositor);
     if (!empty)
         goto failed;

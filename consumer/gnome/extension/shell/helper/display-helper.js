@@ -1802,7 +1802,8 @@ class OutputWindow {
             this.refreshRate !== info.refreshRate || this.displayName !== info.displayName;
         Object.assign(this, info);
         // Mutter can keep a minimized fullscreen surface on its old monitor
-        // after the layout shifts. Remap just that window, keeping its texture.
+        // after the layout shifts. The paintable keeps its texture or reparents
+        // the committed Wayland surface when the new window is realized.
         if (this.window && moved) {
             this._destroyWindow('monitor-moved');
             this._createWindow();
