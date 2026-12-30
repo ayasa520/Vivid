@@ -259,7 +259,7 @@ VividVideoVulkanBackend::drain_decoder_inputs()
     // Both a decoder switch and UNBIND can outlive the appsink sample.
     // Stop GPU readers before returning their buffers to the old decoder.
     if (device)
-        (void)vkDeviceWaitIdle(device);
+        uploads.front().check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
     pending_import.reset();
     for (auto& upload : uploads)
         upload.decoded.reset();
@@ -498,13 +498,19 @@ create_vulkan_device(VividVideoVulkanBackend& backend)
         auto& upload = backend.uploads[i];
         upload.command = commands[i];
         if ((backend.get_semaphore_fd || backend.get_fence_fd) &&
-            vkCreateFence(backend.device, &fence_info, nullptr, &upload.fence) != VK_SUCCESS) {
+            !upload.check_optional(vkCreateFence(backend.device, &fence_info, nullptr, &upload.fence),
+                                   "vkCreateFence")) {
             backend.get_semaphore_fd = nullptr;
             backend.get_fence_fd = nullptr;
         }
         if (backend.get_semaphore_fd &&
-            vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &upload.acquire) != VK_SUCCESS)
+            !upload.check_optional(vkCreateSemaphore(backend.device, &semaphore_info, nullptr,
+                                                     &upload.acquire), "vkCreateSemaphore"))
             backend.get_semaphore_fd = nullptr;
+        if (!upload.failure.empty()) {
+            g_warning("VividVideoProducer: %s", upload.failure.c_str());
+            return false;
+        }
     }
     if (backend.get_fence_fd)
         g_message("VividVideoProducer: exporting acquire sync_file via VkFence on gpu=%s",
@@ -769,9 +775,11 @@ VividVideoVulkanBackend::ensure(const VividGpuDevice& gpu_device,
     }
     target_fourcc = request.fourcc;
     target_format = fourcc_to_vk_format(target_fourcc);
-    if (device)
+    if (device) {
         release_output();
-    else if (!create_vulkan_device(*this))
+        if (upload_failure())
+            return false;
+    } else if (!create_vulkan_device(*this))
         return false;
 
     if (!create_export_images(*this, width, height, request))
@@ -849,6 +857,7 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
         return false;
 
     backend.downsample_chain.reserve(plan.size());
+    auto& upload = backend.uploads.front();
     for (const VkExtent2D& extent : plan) {
         VividVideoVulkanBackend::DownsampleImage stage;
         stage.width = extent.width;
@@ -873,12 +882,11 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
         VkResult result = vkCreateImage(backend.device, &image_info, nullptr, &stage.image);
-        if (result != VK_SUCCESS) {
-            g_warning("VividVideoProducer: failed to create minification image %ux%u result=%s; "
-                      "heavy minification uses a single blit",
-                      extent.width,
-                      extent.height,
-                      vk_result_name(result));
+        if (!upload.check_optional(result, "vkCreateImage")) {
+            if (upload.failure.empty())
+                g_warning("VividVideoProducer: failed to create minification image %ux%u result=%s; "
+                          "heavy minification uses a single blit",
+                          extent.width, extent.height, vk_result_name(result));
             destroy_downsample_chain(backend);
             backend.downsample_format_supported = false;
             return false;
@@ -907,10 +915,10 @@ ensure_downsample_chain(VividVideoVulkanBackend& backend,
         result = vkAllocateMemory(backend.device, &allocate_info, nullptr, &stage.memory);
         if (result == VK_SUCCESS)
             result = vkBindImageMemory(backend.device, stage.image, stage.memory, 0);
-        if (result != VK_SUCCESS) {
-            g_warning("VividVideoProducer: failed to back minification image result=%s; heavy "
-                      "minification uses a single blit",
-                      vk_result_name(result));
+        if (!upload.check_optional(result, "minification image allocation")) {
+            if (upload.failure.empty())
+                g_warning("VividVideoProducer: failed to back minification image result=%s; heavy "
+                          "minification uses a single blit", vk_result_name(result));
             vkDestroyImage(backend.device, stage.image, nullptr);
             if (stage.memory != VK_NULL_HANDLE)
                 vkFreeMemory(backend.device, stage.memory, nullptr);
@@ -969,6 +977,8 @@ VividVideoVulkanBackend::ensure_cuda_buffer(const wallpaper::video::CudaFrame& f
     cuda_rgba_buffer = std::move(buffer);
     // A ring resize preserves the kernel and its existing semaphore timelines.
     (void)ensure_cuda_sync_interop(frame.context);
+    if (upload_failure())
+        return false;
     g_message("VividVideoProducer: created CUDA/Vulkan shared RGBA transfer buffer bytes=%llu",
               static_cast<unsigned long long>(size));
     return true;
@@ -1035,7 +1045,9 @@ create_exported_timeline_semaphore(VividVideoVulkanBackend& backend, int* out_fd
         .flags = 0,
     };
     VkSemaphore semaphore = VK_NULL_HANDLE;
-    if (vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &semaphore) != VK_SUCCESS)
+    auto& upload = backend.uploads[backend.in_progress_buffer_index()];
+    if (!upload.check_optional(vkCreateSemaphore(backend.device, &semaphore_info, nullptr, &semaphore),
+                               "vkCreateSemaphore"))
         return VK_NULL_HANDLE;
 
     VkSemaphoreGetFdInfoKHR fd_info {
@@ -1044,8 +1056,8 @@ create_exported_timeline_semaphore(VividVideoVulkanBackend& backend, int* out_fd
         .semaphore = semaphore,
         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
     };
-    if (backend.get_semaphore_fd(backend.device, &fd_info, out_fd) != VK_SUCCESS ||
-        *out_fd < 0) {
+    if (!upload.check_optional(backend.get_semaphore_fd(backend.device, &fd_info, out_fd),
+                               "vkGetSemaphoreFdKHR") || *out_fd < 0) {
         vkDestroySemaphore(backend.device, semaphore, nullptr);
         return VK_NULL_HANDLE;
     }
@@ -1081,7 +1093,8 @@ VividVideoVulkanBackend::ensure_cuda_sync_interop(GstCudaContext* cuda_context)
     int kernel_fd = -1;
     int copy_fd = -1;
     cuda_sync.kernel_done = create_exported_timeline_semaphore(backend, &kernel_fd);
-    cuda_sync.copy_done = create_exported_timeline_semaphore(backend, &copy_fd);
+    if (cuda_sync.kernel_done)
+        cuda_sync.copy_done = create_exported_timeline_semaphore(backend, &copy_fd);
     bool imported = cuda_sync.kernel_done != VK_NULL_HANDLE &&
         cuda_sync.copy_done != VK_NULL_HANDLE;
 
@@ -1106,8 +1119,9 @@ VividVideoVulkanBackend::ensure_cuda_sync_interop(GstCudaContext* cuda_context)
         close(copy_fd);
 
     if (!imported) {
-        g_message("VividVideoProducer: CUDA/Vulkan semaphore interop unavailable; "
-                  "keeping synchronous uploads");
+        if (!upload_failure())
+            g_message("VividVideoProducer: CUDA/Vulkan semaphore interop unavailable; "
+                      "keeping synchronous uploads");
         cuda_sync.reset();
         return false;
     }
@@ -1119,15 +1133,17 @@ VividVideoVulkanBackend::ensure_cuda_sync_interop(GstCudaContext* cuda_context)
 }
 
 /*
- * Any interop failure falls back to the historical fully synchronous
- * semantics: drain the queue so no async submission is still reading the
- * shared transfer buffer or writing an export slot, then keep interop off.
+ * Before falling back to synchronous copies, drain the queue so no async
+ * submission can still read the transfer buffer or write an export slot.
+ * A failed drain ends frame production and leaves cleanup to teardown.
  */
-static void
+static bool
 video_backend_invalidate_cuda_sync(VividVideoVulkanBackend& backend)
 {
-    if (backend.graphics_queue != VK_NULL_HANDLE)
-        (void)vkQueueWaitIdle(backend.graphics_queue);
+    auto& upload = backend.uploads[backend.in_progress_buffer_index()];
+    if (backend.graphics_queue != VK_NULL_HANDLE &&
+        !upload.check(vkQueueWaitIdle(backend.graphics_queue), "vkQueueWaitIdle"))
+        return false;
     // The caller still has the source CUDA context current. On a failed
     // submit there is no Vulkan wait covering the last CUDA signal. Finish
     // the outstanding waits and signals before destroying their semaphores.
@@ -1135,6 +1151,7 @@ video_backend_invalidate_cuda_sync(VividVideoVulkanBackend& backend)
     backend.cuda_sync.reset();
     g_warning("VividVideoProducer: CUDA/Vulkan async sync failed; "
               "reverting to synchronous uploads");
+    return true;
 }
 
 bool
@@ -1149,8 +1166,7 @@ VividVideoVulkanBackend::cuda_stream_wait_copy_done(CUstream stream)
     params.params.fence.value = cuda_sync.copy_value;
     if (CuWaitExternalSemaphoresAsync(&cuda_sync.cuda_copy_done, &params, 1, stream) !=
         CUDA_SUCCESS) {
-        video_backend_invalidate_cuda_sync(*this);
-        return false;
+        return video_backend_invalidate_cuda_sync(*this);
     }
     return true;
 }
@@ -1178,6 +1194,7 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
                                                GstBuffer* buffer, VideoFillMode mode, int& acquire_fd)
 {
     using FrameFormat = wallpaper::video::FrameFormat;
+    auto& upload = uploads.front();
     const auto& target = in_progress_image();
     if (!staging_buffer) {
         VkBufferCreateInfo info {
@@ -1186,7 +1203,7 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        if (vkCreateBuffer(device, &info, nullptr, &staging_buffer) != VK_SUCCESS)
+        if (!upload.check(vkCreateBuffer(device, &info, nullptr, &staging_buffer), "vkCreateBuffer"))
             return false;
 
         VkMemoryRequirements requirements;
@@ -1200,9 +1217,12 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
             .allocationSize = requirements.size,
             .memoryTypeIndex = *type,
         };
-        if (vkAllocateMemory(device, &alloc, nullptr, &staging_memory) != VK_SUCCESS ||
-            vkBindBufferMemory(device, staging_buffer, staging_memory, 0) != VK_SUCCESS ||
-            vkMapMemory(device, staging_memory, 0, VK_WHOLE_SIZE, 0, &staging_mapped) != VK_SUCCESS)
+        if (!upload.check(vkAllocateMemory(device, &alloc, nullptr, &staging_memory),
+                          "vkAllocateMemory") ||
+            !upload.check(vkBindBufferMemory(device, staging_buffer, staging_memory, 0),
+                          "vkBindBufferMemory") ||
+            !upload.check(vkMapMemory(device, staging_memory, 0, VK_WHOLE_SIZE, 0, &staging_mapped),
+                          "vkMapMemory"))
             return false;
     }
 
@@ -1219,7 +1239,7 @@ VividVideoVulkanBackend::submit_software_frame(wallpaper::video::FrameFormat& fo
     };
     // Keep a single staging allocation even at 4K. The previous copy
     // normally finishes during decode, well before the next write.
-    return uploads.front().wait(device) && staging_mapped &&
+    return upload.wait(device) && staging_mapped &&
            format.convert(buffer, staging_mapped, output) &&
            submit_rgba_buffer(staging_buffer, nullptr, acquire_fd);
 }
@@ -1232,6 +1252,26 @@ VividVideoVulkanBackend::upload_failure() const
             return upload.failure.c_str();
     }
     return nullptr;
+}
+
+bool
+VividVideoVulkanBackend::Upload::check(VkResult result, const char* operation)
+{
+    // A decoder retry keeps this device and its submission state. Preserve
+    // the first terminal error until the worker retires the whole pool.
+    if (result != VK_SUCCESS && failure.empty())
+        failure = std::string(operation) + " failed: " + vk_result_name(result);
+    return failure.empty();
+}
+
+bool
+VividVideoVulkanBackend::Upload::check_optional(VkResult result, const char* operation)
+{
+    // Import, export and optional processing steps have local fallbacks.
+    // None of those can submit more work to a lost device.
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+        return false;
+    return check(result, operation);
 }
 
 bool
@@ -1264,15 +1304,9 @@ VividVideoVulkanBackend::Upload::wait(VkDevice device)
         g_debug("VividVideoProducer: upload fence still pending, deferring slot reuse");
         return false;
     }
-    if (result != VK_SUCCESS) {
-        failure = std::string("upload fence wait failed: ") + vk_result_name(result);
+    if (!check(result, "vkWaitForFences") ||
+        !check(vkResetFences(device, 1, &fence), "vkResetFences"))
         return false;
-    }
-    const VkResult reset = vkResetFences(device, 1, &fence);
-    if (reset != VK_SUCCESS) {
-        failure = std::string("upload fence reset failed: ") + vk_result_name(reset);
-        return false;
-    }
     pending = false;
     return true;
 }
@@ -1281,7 +1315,8 @@ bool
 VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acquire_fd)
 {
     acquire_fd = -1;
-    if (vkEndCommandBuffer(upload.command) != VK_SUCCESS)
+    if (!upload.failure.empty() ||
+        !upload.check(vkEndCommandBuffer(upload.command), "vkEndCommandBuffer"))
         return false;
 
     VkSemaphore signals[] = { upload.acquire, VK_NULL_HANDLE };
@@ -1318,17 +1353,24 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
     const bool async = submit.signalSemaphoreCount != 0 || (get_fence_fd && !from_cuda);
     VkResult result = vkQueueSubmit(graphics_queue, 1, &submit, async ? upload.fence : VK_NULL_HANDLE);
     if (result != VK_SUCCESS) {
-        g_warning("VividVideoProducer: upload submit failed result=%s", vk_result_name(result));
 #ifdef WP_VIDEO_HAS_CUDA
-        if (from_cuda && cuda_sync.valid)
+        // A rejected interop submission can be retried synchronously only
+        // if the device is usable and the preceding copies have drained.
+        if (from_cuda && cuda_sync.valid && result != VK_ERROR_DEVICE_LOST) {
+            g_warning("VividVideoProducer: upload submit failed result=%s", vk_result_name(result));
             video_backend_invalidate_cuda_sync(*this);
+            return false;
+        }
 #endif
-        return false;
+        return upload.check(result, "vkQueueSubmit");
     }
-    if (!async)
-        return vkQueueWaitIdle(graphics_queue) == VK_SUCCESS;
-
     upload.pending = true;
+    if (!async) {
+        if (!upload.check(vkQueueWaitIdle(graphics_queue), "vkQueueWaitIdle"))
+            return false;
+        upload.pending = false;
+        return true;
+    }
 #ifdef WP_VIDEO_HAS_CUDA
     if (from_cuda)
         ++cuda_sync.copy_value;
@@ -1339,7 +1381,9 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
         // a duplicate. VK_SUCCESS with -1 means the work already completed.
         int fd = -1;
         result = vivid_vk_export_fence(get_fence_fd, device, upload.fence, &fd);
-        if (result != VK_SUCCESS) {
+        if (!upload.check_optional(result, "vkGetFenceFdKHR")) {
+            if (!upload.failure.empty())
+                return false;
             g_warning("VividVideoProducer: vkGetFenceFdKHR failed: %s, waiting for upload",
                       vk_result_name(result));
             get_fence_fd = nullptr;
@@ -1360,16 +1404,18 @@ VividVideoVulkanBackend::submit_upload(Upload& upload, bool from_cuda, int& acqu
         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
     };
     result = get_semaphore_fd(device, &info, &acquire_fd);
-    if (result == VK_SUCCESS)
+    if (upload.check_optional(result, "vkGetSemaphoreFdKHR"))
         return true;
+    acquire_fd = -1;
+    if (!upload.failure.empty())
+        return false;
 
     // An unsuccessful export can leave a signaled semaphore behind.
     // Finish this frame and never signal that semaphore again.
     g_warning("VividVideoProducer: SYNC_FD export failed result=%s, using synchronous uploads",
               vk_result_name(result));
-    acquire_fd = -1;
     get_semaphore_fd = nullptr;
-    if (vkQueueWaitIdle(graphics_queue) != VK_SUCCESS)
+    if (!upload.check(vkQueueWaitIdle(graphics_queue), "vkQueueWaitIdle"))
         return false;
 #ifdef WP_VIDEO_HAS_CUDA
     cuda_sync.reset();
@@ -1389,7 +1435,7 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, GstBuffer* cud
         return false;
     upload.decoded.reset();
 
-    if (vivid::vulkan::begin_transfer(command_buffer) != VK_SUCCESS)
+    if (!upload.check(vivid::vulkan::begin_transfer(command_buffer), "vkBeginCommandBuffer"))
         return false;
 
     const vivid::vulkan::ExportTransfer output {
@@ -1471,19 +1517,22 @@ VividVideoVulkanBackend::submit_va_frame(const wallpaper::video::FrameFormat& fo
     };
     const auto status = vivid_vulkan_import_dmabuf_take_fd(
         device, &importer, &source, &result.image, &result.memory);
-    if (status != VK_SUCCESS) {
+    if (!upload.check_optional(status, "DMA-BUF import")) {
         g_warning("VividVideoProducer: Vulkan DMA-BUF import failed %ux%u stride=%u "
                   "modifier=0x%016" G_GINT64_MODIFIER "x result=%s",
                   frame.width, frame.height, frame.stride,
                   static_cast<guint64>(modifier), vk_result_name(status));
         return nullptr;
     }
-    if (!submit_imported_image(result, fill_mode, acquire_fd)) {
+    const bool submitted = submit_imported_image(result, fill_mode, acquire_fd);
+    // A failed export or wait can follow a successful submission. Hold the
+    // decoder's image until teardown even when no frame can be published.
+    if (upload.pending)
+        result.buffer = gst_buffer_ref(buffer);
+    if (!submitted) {
         g_warning("VividVideoProducer: failed to submit VA frame into DMA-BUF ring");
         return nullptr;
     }
-    if (upload.pending)
-        result.buffer = gst_buffer_ref(buffer);
     return &result;
 }
 
@@ -1510,7 +1559,7 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         return false;
     const bool linear_filter = source.supports_linear_filter();
 
-    if (vivid::vulkan::begin_transfer(command_buffer) != VK_SUCCESS)
+    if (!upload.check(vivid::vulkan::begin_transfer(command_buffer), "vkBeginCommandBuffer"))
         return false;
 
     const vivid::vulkan::ExportTransfer output {
@@ -1564,6 +1613,8 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
         if (linear_filter)
             stages = downsample_stages(*this, source.format, region_width, region_height,
                                        regions.draw_width, regions.draw_height);
+        if (!upload.failure.empty())
+            return false;
         last_downsample_steps = static_cast<uint32_t>(stages.size());
 
         VkImage blit_source = source.image;

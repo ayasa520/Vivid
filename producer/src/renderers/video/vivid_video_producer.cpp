@@ -1052,28 +1052,32 @@ ensure_pipeline(VividVideoProducer* self)
             return true;
         g_warning("VividVideoProducer: cannot start decoder %s", self->plan.current().factory.c_str());
         stop_pipeline(self);
-    } while (advance_decoder(self));
+    } while (!self->vulkan.upload_failure() && advance_decoder(self));
     self->pipeline_failed = true;
     return false;
 }
 
 void
-retry_first_frame(VividVideoProducer* self)
+handle_frame_failure(VividVideoProducer* self, GError** error)
 {
     // Factory caps cannot guarantee that the driver can export the decoded
-    // surface. Try the next route before publishing a frame, retaining the
-    // negotiated DMA-BUF ring and its release gates across decoder changes.
-    if (self->uploaded_samples != 0 || !advance_decoder(self))
-        return;
-    stop_pipeline(self);
+    // surface. A decoder retry keeps the negotiated ring and release gates,
+    // so it can only recover a first frame on a working Vulkan device.
+    if (!self->vulkan.upload_failure() && self->uploaded_samples == 0 && advance_decoder(self)) {
+        stop_pipeline(self);
 #ifdef WP_VIDEO_HAS_CUDA
-    if (self->vulkan.cuda_rgba_buffer) {
-        self->cuda_kernel.reset();
-        self->vulkan.cuda_sync.reset();
-        self->vulkan.cuda_rgba_buffer.reset();
-    }
+        if (self->vulkan.cuda_rgba_buffer) {
+            self->cuda_kernel.reset();
+            self->vulkan.cuda_sync.reset();
+            self->vulkan.cuda_rgba_buffer.reset();
+        }
 #endif
-    (void)ensure_pipeline(self);
+        if (!self->vulkan.upload_failure())
+            (void)ensure_pipeline(self);
+    }
+    // Draining the previous decoder can itself reveal a lost device.
+    if (const char* failure = self->vulkan.upload_failure())
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, failure);
 }
 
 bool
@@ -1335,11 +1339,12 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
      * rewrites the shared transfer buffer, the stream waits for the previous
      * Vulkan copy out of it; after the kernel, the stream signals kernel_done
      * so the Vulkan submit can wait on the GPU instead of the CPU blocking in
-     * CuStreamSynchronize. Any interop failure invalidates the interop and
-     * this frame (and all following) take the synchronous path.
+     * CuStreamSynchronize. A failed interop wait can fall back to synchronous
+     * uploads only after Vulkan has finished reading the shared buffer.
      */
-    if (self->vulkan.cuda_sync_interop_valid())
-        (void)self->vulkan.cuda_stream_wait_copy_done(source.stream);
+    if (self->vulkan.cuda_sync_interop_valid() &&
+        !self->vulkan.cuda_stream_wait_copy_done(source.stream))
+        return false;
     CUresult cuda_result = self->cuda_kernel.launch(source, self->width, self->height, params);
     if (cuda_result == CUDA_SUCCESS &&
         (!self->vulkan.cuda_sync_interop_valid() ||
@@ -1733,7 +1738,7 @@ vivid_video_producer_next_frame_with_error(VividVideoProducer*      self,
 
     process_pipeline_messages(self);
     if (self->pipeline_failed) {
-        retry_first_frame(self);
+        handle_frame_failure(self, error);
         return FALSE;
     }
 
@@ -1781,13 +1786,7 @@ vivid_video_producer_next_frame_with_error(VividVideoProducer*      self,
     const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
     gst_sample_unref(latest_sample);
     if (!uploaded) {
-        // Switching decoders retains the Vulkan pool. A failed completion
-        // belongs to that pool, so even the first frame needs a new worker.
-        if (const char* failure = self->vulkan.upload_failure()) {
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, failure);
-            return FALSE;
-        }
-        retry_first_frame(self);
+        handle_frame_failure(self, error);
         return FALSE;
     }
 

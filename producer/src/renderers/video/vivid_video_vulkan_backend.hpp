@@ -119,8 +119,8 @@ struct VividVideoVulkanExportImage
  *                          rewrites the shared transfer buffer.
  *
  * Both semaphores are Vulkan-created, exported as OPAQUE_FD and imported into
- * the GStreamer CUDA context. Any failure permanently invalidates the interop
- * and the producer falls back to the fully synchronous upload path.
+ * the GStreamer CUDA context. Interop can fall back to synchronous uploads
+ * as long as the Vulkan queue is still usable and prior copies have drained.
  */
 struct VividVideoCudaSyncInterop
 {
@@ -196,6 +196,8 @@ struct VividVideoVulkanBackend
         // The upload fence follows the kernel on the interop timeline.
         std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> decoded { nullptr, gst_buffer_unref };
 
+        bool check(VkResult result, const char* operation);
+        bool check_optional(VkResult result, const char* operation);
         bool wait(VkDevice device);
     };
     std::array<Upload, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> uploads {};
@@ -264,9 +266,9 @@ struct VividVideoVulkanBackend
 
     /*
      * Async CUDA/Vulkan ordering helpers. ensure_cuda_sync_interop() may fail
-     * (old driver, missing extension); everything then degrades to the
-     * synchronous CuStreamSynchronize + vkQueueWaitIdle path. The stream
-     * helpers must be called with the GStreamer CUDA context pushed.
+     * on a driver without the required extensions. Synchronous transfers
+     * remain available unless upload_failure() reports a terminal error.
+     * Call the stream helpers with the GStreamer CUDA context pushed.
      */
     bool ensure_cuda_sync_interop(GstCudaContext* cuda_context);
     bool cuda_sync_interop_valid() const { return cuda_sync.valid; }

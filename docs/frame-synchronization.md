@@ -78,9 +78,9 @@ For CUDA playback, Vivid asks decoders that expose `num-output-surfaces`
 for automatic pool sizing. The allocation query includes the appsink queue
 and every upload slot that may still be reading a decoded frame. This lets
 the conversion kernel read NV12 or P010 surfaces directly when the decoder
-can lend them. Under pressure the decoder may still copy a frame. If startup
-or the first upload fails, Vivid retries the decoder's default mode before
-moving to the next decoder.
+can lend them. Under pressure the decoder may still copy a frame. If the
+decoder cannot start or export its first frame, Vivid retries the decoder's
+default mode before moving to the next decoder.
 
 The upload fence covers both the CUDA kernel and the Vulkan transfer from
 the shared RGBA buffer into the output image. Vivid retains the decoded
@@ -88,6 +88,12 @@ buffer until that work completes and drains pending reads before stopping
 the decoder. Only the output image needs to stay alive through display
 release. Direct presentation removes the consumer copy independently of
 the video conversion and transfer.
+
+Decoder retries share the same Vulkan device and upload slots. A fence
+timeout defers reuse of the slot. An unsupported fence export can fall back
+to a local wait. Device loss, a failed queue drain or a terminal submission
+error stops frame production even on the first frame. The worker reports
+the failing operation to the daemon so it can retire the pool.
 
 ### Verifying a path
 
