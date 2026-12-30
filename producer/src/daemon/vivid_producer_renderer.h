@@ -165,6 +165,11 @@ gboolean vivid_producer_renderer_invalidate_dmabuf_pool(
     GError** error);
 gboolean vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
                                                   GError** error);
+/* Schedule a pool retirement on the daemon context after a failed release.
+ * Safe to call from the release reaper. Stale worker instances are ignored. */
+void vivid_producer_renderer_fail_frame_release(VividProducerRenderer* renderer,
+                                                 guint64 renderer_instance_id,
+                                                 guint64 release_point);
 gboolean vivid_producer_renderer_complete_frame_release(
     VividProducerRenderer* renderer,
     guint64 renderer_instance_id,

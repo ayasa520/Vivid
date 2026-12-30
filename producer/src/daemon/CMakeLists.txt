@@ -165,6 +165,28 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_producer_config_test PRIVATE PkgConfig::JSON_GLIB m)
   add_test(NAME vivid_producer_config COMMAND vivid_producer_config_test)
 
+  add_executable(vivid_gpu_devices_test
+    tests/vivid_gpu_devices_test.c
+    ../graphics/vivid_gpu_devices.c
+  )
+  target_include_directories(vivid_gpu_devices_test PRIVATE
+    ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
+  target_link_libraries(vivid_gpu_devices_test PRIVATE
+    PkgConfig::LIBDRM PkgConfig::GLIB ${VULKAN_LIBRARIES})
+  add_test(NAME vivid_gpu_devices COMMAND vivid_gpu_devices_test)
+
+  add_executable(vivid_frame_sync_test
+    tests/vivid_frame_sync_test.c
+    vivid_frame_delivery.c
+    vivid_dmabuf_negotiation.c
+    ../protocol/vivid_display_codec.c
+    ../renderer_host/vivid_renderer_release_timeline.c
+  )
+  target_include_directories(vivid_frame_sync_test PRIVATE ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS})
+  target_link_libraries(vivid_frame_sync_test PRIVATE PkgConfig::LIBDRM PkgConfig::GIO PkgConfig::JSON_GLIB)
+  add_test(NAME vivid_frame_sync COMMAND vivid_frame_sync_test)
+  set_tests_properties(vivid_frame_sync PROPERTIES TIMEOUT 10)
+
   add_executable(vivid_frame_clock_test tests/vivid_frame_clock_test.c vivid_frame_clock.c)
   target_link_libraries(vivid_frame_clock_test PRIVATE PkgConfig::GLIB)
   add_test(NAME vivid_frame_clock COMMAND vivid_frame_clock_test)

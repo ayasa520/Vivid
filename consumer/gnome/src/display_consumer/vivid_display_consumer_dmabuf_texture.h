@@ -14,6 +14,9 @@ G_BEGIN_DECLS
 
 char* vivid_display_consumer_dmabuf_texture_query_vulkan_relay_caps_json(void);
 
+gboolean vivid_display_consumer_dmabuf_texture_skip_frame(
+    const gchar* mode, const gchar* node, gint token_fd, GError** error);
+
 gboolean vivid_display_consumer_dmabuf_texture_signal_release_syncobj(
     const gchar* render_node,
     gint         syncobj_fd,

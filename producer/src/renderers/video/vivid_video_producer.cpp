@@ -11,6 +11,7 @@
 #include "vivid_video_vulkan_backend.hpp"
 #include "Video/Decode.hpp"
 
+#include <gio/gio.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
@@ -708,6 +709,8 @@ struct _VividVideoProducer
     bool gpu_device_valid { false };
     video::DecodePlan plan;
     video::FrameFormat format;
+    enum class DecoderOutput { Probe, Borrow, Copy };
+    DecoderOutput decoder_output { DecoderOutput::Probe };
 
     bool playing { true };
     bool looping { true };
@@ -753,6 +756,7 @@ stop_pipeline(VividVideoProducer* self)
         return;
 
     if (self->pipeline) {
+        self->vulkan.drain_decoder_inputs();
         gst_element_set_state(self->pipeline, GST_STATE_NULL);
         /*
          * Hardware decoders may release CUDA/NVIDIA allocations from their state
@@ -924,6 +928,67 @@ queue_pipeline_message(GstBus*, GstMessage* message, gpointer user_data)
     return GST_BUS_DROP;
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
+gboolean
+propose_cuda_allocation(GstAppSink* sink, GstQuery* query, gpointer)
+{
+    // The decoder sizes its automatic output pool from downstream demand.
+    // An appsink queue alone does not describe how many decoded surfaces
+    // are still being sampled by asynchronous GPU uploads. Let the decoder
+    // supply its own allocator and account for the entire upload ring.
+    if (gst_query_get_n_allocation_pools(query))
+        return FALSE;
+    GstCaps* caps = nullptr;
+    gst_query_parse_allocation(query, &caps, nullptr);
+    GstVideoInfo info {};
+    if (!caps || !gst_video_info_from_caps(&info, caps) || !info.size || info.size > G_MAXUINT)
+        return FALSE;
+    const guint queued = gst_app_sink_get_max_buffers(sink);
+    if (queued > G_MAXUINT - VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT)
+        return FALSE;
+    gst_query_add_allocation_pool(query, nullptr, static_cast<guint>(info.size),
+                                  queued + VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT, 0);
+    return TRUE;
+}
+
+bool
+request_decoder_surfaces(VividVideoProducer* self)
+{
+    if (self->plan.current().transfer != video::Transfer::CudaYuv420 ||
+        self->decoder_output == VividVideoProducer::DecoderOutput::Copy)
+        return false;
+    g_autoptr(GstElement) decoder = gst_bin_get_by_name(GST_BIN(self->pipeline), "decoder");
+    if (!decoder)
+        return false;
+    constexpr auto property = "num-output-surfaces";
+    auto* spec = g_object_class_find_property(G_OBJECT_GET_CLASS(decoder), property);
+    if (!spec || !G_IS_PARAM_SPEC_UINT(spec) || !(spec->flags & G_PARAM_WRITABLE) ||
+        (spec->flags & G_PARAM_CONSTRUCT_ONLY) || G_PARAM_SPEC_UINT(spec)->minimum != 0)
+        return false;
+
+    // Zero requests automatic sizing. The decoder can still copy individual
+    // frames under pressure or when a particular stream cannot be mapped.
+    g_object_set(decoder, property, 0u, nullptr);
+    self->decoder_output = VividVideoProducer::DecoderOutput::Borrow;
+    return true;
+}
+#endif
+
+bool
+advance_decoder(VividVideoProducer* self)
+{
+    // A failed surface negotiation should not cost the entire hardware
+    // route. Retry the same decoder's default mode once before advancing.
+    if (self->decoder_output == VividVideoProducer::DecoderOutput::Borrow) {
+        self->decoder_output = VividVideoProducer::DecoderOutput::Copy;
+        g_message("VividVideoProducer: retrying %s with default decoder output",
+                  self->plan.current().factory.c_str());
+        return true;
+    }
+    self->decoder_output = VividVideoProducer::DecoderOutput::Probe;
+    return self->plan.advance();
+}
+
 bool
 start_pipeline(VividVideoProducer* self)
 {
@@ -953,6 +1018,13 @@ start_pipeline(VividVideoProducer* self)
     GstAppSinkCallbacks sink_callbacks {};
     sink_callbacks.new_preroll = appsink_notify_sample;
     sink_callbacks.new_sample = appsink_notify_sample;
+#ifdef WP_VIDEO_HAS_CUDA
+    if (request_decoder_surfaces(self)) {
+        sink_callbacks.propose_allocation = propose_cuda_allocation;
+        g_message("VividVideoProducer: requesting automatic decoder surfaces for %s",
+                  decoder.factory.c_str());
+    }
+#endif
     gst_app_sink_set_callbacks(GST_APP_SINK(self->appsink),
                                &sink_callbacks,
                                self,
@@ -980,28 +1052,32 @@ ensure_pipeline(VividVideoProducer* self)
             return true;
         g_warning("VividVideoProducer: cannot start decoder %s", self->plan.current().factory.c_str());
         stop_pipeline(self);
-    } while (self->plan.advance());
+    } while (!self->vulkan.upload_failure() && advance_decoder(self));
     self->pipeline_failed = true;
     return false;
 }
 
 void
-retry_first_frame(VividVideoProducer* self)
+handle_frame_failure(VividVideoProducer* self, GError** error)
 {
     // Factory caps cannot guarantee that the driver can export the decoded
-    // surface. Try the next route before publishing a frame, retaining the
-    // negotiated DMA-BUF ring and its release gates across decoder changes.
-    if (self->uploaded_samples != 0 || !self->plan.advance())
-        return;
-    stop_pipeline(self);
+    // surface. A decoder retry keeps the negotiated ring and release gates,
+    // so it can only recover a first frame on a working Vulkan device.
+    if (!self->vulkan.upload_failure() && self->uploaded_samples == 0 && advance_decoder(self)) {
+        stop_pipeline(self);
 #ifdef WP_VIDEO_HAS_CUDA
-    if (self->vulkan.cuda_rgba_buffer) {
-        self->cuda_kernel.reset();
-        self->vulkan.cuda_sync.reset();
-        self->vulkan.cuda_rgba_buffer.reset();
-    }
+        if (self->vulkan.cuda_rgba_buffer) {
+            self->cuda_kernel.reset();
+            self->vulkan.cuda_sync.reset();
+            self->vulkan.cuda_rgba_buffer.reset();
+        }
 #endif
-    (void)ensure_pipeline(self);
+        if (!self->vulkan.upload_failure())
+            (void)ensure_pipeline(self);
+    }
+    // Draining the previous decoder can itself reveal a lost device.
+    if (const char* failure = self->vulkan.upload_failure())
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, failure);
 }
 
 bool
@@ -1263,11 +1339,12 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
      * rewrites the shared transfer buffer, the stream waits for the previous
      * Vulkan copy out of it; after the kernel, the stream signals kernel_done
      * so the Vulkan submit can wait on the GPU instead of the CPU blocking in
-     * CuStreamSynchronize. Any interop failure invalidates the interop and
-     * this frame (and all following) take the synchronous path.
+     * CuStreamSynchronize. A failed interop wait can fall back to synchronous
+     * uploads only after Vulkan has finished reading the shared buffer.
      */
-    if (self->vulkan.cuda_sync_interop_valid())
-        (void)self->vulkan.cuda_stream_wait_copy_done(source.stream);
+    if (self->vulkan.cuda_sync_interop_valid() &&
+        !self->vulkan.cuda_stream_wait_copy_done(source.stream))
+        return false;
     CUresult cuda_result = self->cuda_kernel.launch(source, self->width, self->height, params);
     if (cuda_result == CUDA_SUCCESS &&
         (!self->vulkan.cuda_sync_interop_valid() ||
@@ -1275,12 +1352,18 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         cuda_result = source.synchronize();
 
     if (cuda_result != CUDA_SUCCESS) {
+        // Even a rejected launch may follow an enqueued interop wait.
+        if (self->vulkan.cuda_sync_interop_valid())
+            (void)source.synchronize();
         g_warning("VividVideoProducer: CUDA YUV420->RGBA scale launch failed result=%s",
                   video::CudaErrorName(cuda_result));
         return false;
     }
 
-    if (!self->vulkan.submit_rgba_buffer(transfer->buffer, acquire_fd)) {
+    if (!self->vulkan.submit_rgba_buffer(transfer->buffer, buffer, acquire_fd)) {
+        // A failed Vulkan submit has no fence to retain the decoder input.
+        // The CUDA kernel may already have been launched on its own stream.
+        (void)source.synchronize();
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }
@@ -1442,6 +1525,7 @@ vivid_video_producer_configure(VividVideoProducer* self,
         self->gpu_device = next_gpu;
         self->gpu_device_valid = next_gpu_valid;
         self->plan = {};
+        self->decoder_output = VividVideoProducer::DecoderOutput::Probe;
         if (!next_gpu_valid) {
             g_warning("VividVideoProducer: no resolved Vulkan GPU for render-device='%s'",
                       self->render_device.c_str());
@@ -1636,6 +1720,14 @@ gboolean
 vivid_video_producer_next_frame(VividVideoProducer*      self,
                                  VividVideoProducerFrame* out_frame)
 {
+    return vivid_video_producer_next_frame_with_error(self, out_frame, nullptr);
+}
+
+gboolean
+vivid_video_producer_next_frame_with_error(VividVideoProducer*      self,
+                                            VividVideoProducerFrame* out_frame,
+                                            GError**                 error)
+{
     g_return_val_if_fail(self != nullptr, FALSE);
     g_return_val_if_fail(out_frame != nullptr, FALSE);
 
@@ -1646,7 +1738,7 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
 
     process_pipeline_messages(self);
     if (self->pipeline_failed) {
-        retry_first_frame(self);
+        handle_frame_failure(self, error);
         return FALSE;
     }
 
@@ -1694,7 +1786,7 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
     const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
     gst_sample_unref(latest_sample);
     if (!uploaded) {
-        retry_first_frame(self);
+        handle_frame_failure(self, error);
         return FALSE;
     }
 

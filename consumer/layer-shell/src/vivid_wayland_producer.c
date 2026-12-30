@@ -191,7 +191,7 @@ make_hello(void)
 static bool
 send_hello_and_caps(VividWaylandApp* app)
 {
-    json_object* caps = vivid_wayland_egl_build_dmabuf_caps(&app->egl);
+    json_object* caps = vivid_wayland_egl_build_dmabuf_caps(&app->egl, app->direct);
     if (!caps) {
         vivid_wayland_error("consumer DMA-BUF capabilities are incomplete; stopping");
         app->running = false;
@@ -204,7 +204,7 @@ send_hello_and_caps(VividWaylandApp* app)
 
     json_object* envelope = json_object_new_object();
     json_object_object_add(envelope, VIVID_JSON_CONSUMER_CAPS_DMABUF_CAPS, caps);
-    vivid_wayland_log("sending consumer caps backend=wayland-egl-gles-shadow render-node=%s",
+    vivid_wayland_log("sending consumer caps backend=wayland-egl-gles render-node=%s",
                       app->egl.identity.render_node[0] ? app->egl.identity.render_node : "(unknown)");
     bool caps_sent = hello_sent && send_json(app, VIVID_DISPLAY_REQ_CONSUMER_CAPS, envelope);
     json_object_put(envelope);
@@ -563,9 +563,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
     generation.modifier = json_u64(object, VIVID_JSON_BIND_BUFFERS_MODIFIER,
                                    VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID);
     generation.planes_per_buffer = json_u32(object, VIVID_JSON_BIND_BUFFERS_PLANES_PER_BUFFER, 0);
-    const char* render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, "");
-    if (!*render_node)
-        render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
+    const char* release_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE,
+        json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, ""));
     vivid_wayland_strlcpy(generation.presentation_path,
                           json_str(object, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH, ""),
                           sizeof(generation.presentation_path));
@@ -588,21 +587,22 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
             app, &generation, 1, "BIND_BUFFERS exceeds the consumer buffer limit");
         return;
     }
-    if (strcmp(generation.presentation_path, "shadow-copy") != 0) {
+    const bool direct = strcmp(generation.presentation_path, VIVID_DISPLAY_PRESENTATION_DIRECT) == 0;
+    if (!direct && strcmp(generation.presentation_path, VIVID_DISPLAY_PRESENTATION_SHADOW) != 0) {
         char message[160];
         snprintf(message,
                  sizeof(message),
-                 "wayland consumer supports only shadow-copy presentation; producer selected '%s'",
+                 "unsupported Wayland presentation path '%s'",
                  generation.presentation_path[0] ? generation.presentation_path : "(missing)");
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(app, &generation, 1, message);
         return;
     }
-    generation.drm_fd = vivid_drm_sync_open(render_node);
-    if (generation.drm_fd < 0) {
+    const char* mode = json_str(object, VIVID_JSON_BIND_BUFFERS_SYNC_MODE, "");
+    if (vivid_frame_sync_bind(mode, release_node, &generation.drm_fd) < 0) {
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(
-            app, &generation, 1, "producer render node cannot import and signal release syncobjs");
+            app, &generation, 1, "unsupported frame synchronization mode");
         return;
     }
 
@@ -664,11 +664,29 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
      * BIND_BUFFERS transactional from the output's point of view: rejecting a
      * malformed replacement cannot blank an otherwise usable wallpaper.
      */
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+    if (direct && generation.drm_fd >= 0) {
+        VividWaylandBuffer imports[VIVID_WAYLAND_MAX_BUFFERS] = {0};
+        for (size_t i = 0; i < n_buffers; i++) {
+            const VividWaylandBoundBuffer* buffer = &generation.buffers[i];
+            imports[i].n_planes = buffer->n_planes;
+            for (size_t p = 0; p < buffer->n_planes; p++) {
+                imports[i].planes[p].fd = buffer->planes[p].fd;
+                imports[i].planes[p].offset = buffer->planes[p].offset;
+                imports[i].planes[p].stride = buffer->planes[p].stride;
+            }
+        }
+        generation.pool = vivid_wayland_pool_import(app->direct, generation.width, generation.height,
+            vivid_wayland_opaque_fourcc(generation.fourcc), generation.modifier, true, imports, n_buffers);
+        if (!generation.pool)
+            vivid_wayland_log("direct import declined on output=%u, using EGL", output_id);
+    }
+#endif
     vivid_wayland_output_retire_generation(output, "bind-replaced");
     output->generation = generation;
     vivid_wayland_log(
         "bound output=%u generation=%llu size=%dx%d fourcc=0x%08x modifier=0x%016llx "
-        "planes=%u buffers=%u presentation=%s producer-render-node=%s",
+        "planes=%u buffers=%u presentation=%s release-node=%s",
         generation.output_id,
         (unsigned long long)generation.id,
         generation.width,
@@ -678,7 +696,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         generation.planes_per_buffer,
         generation.n_buffers,
         generation.presentation_path,
-        render_node);
+        release_node);
 }
 
 static uint32_t
@@ -760,15 +778,7 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         close_recv_fds(state);
         return;
     }
-    if (!state || state->n_fds != VIVID_DISPLAY_FRAME_READY_FD_COUNT) {
-        vivid_wayland_warn("FRAME_READY invalid explicit sync fd count=%zu expected=%zu",
-                           state ? state->n_fds : 0,
-                           (size_t)VIVID_DISPLAY_FRAME_READY_FD_COUNT);
-        close_recv_fds(state);
-        return;
-    }
-    int acquire_fd = vivid_display_recv_state_steal_fd(state, 0);
-    int release_fd = vivid_display_recv_state_steal_fd(state, 1);
+    int acquire_fd, release_fd;
     uint32_t output_id = 0;
     uint64_t generation_id = 0;
     uint32_t buffer_index = 0;
@@ -776,9 +786,10 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     uint64_t target_time = 0;
     uint32_t flags = 0;
     if (vivid_display_frame_ready_body_read(body, body_len, &output_id, &generation_id,
-                                            &buffer_index, &sequence, &target_time, &flags) < 0) {
-        vivid_wayland_close_fd(&acquire_fd);
-        vivid_wayland_close_fd(&release_fd);
+                                            &buffer_index, &sequence, &target_time, &flags) < 0 ||
+        vivid_frame_sync_take(state, flags, &acquire_fd, &release_fd) < 0) {
+        vivid_wayland_warn("FRAME_READY invalid synchronization descriptors");
+        close_recv_fds(state);
         return;
     }
 
@@ -786,10 +797,11 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     VividWaylandGeneration* generation =
         output && output->generation.id == generation_id ? &output->generation : NULL;
     VividWaylandBoundBuffer* buffer = find_buffer(generation, buffer_index);
-    if (!buffer) {
-        if (generation)
-            vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd,
-                                                 "unknown-or-retired-generation");
+    const bool reply = (flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE) != 0;
+    if (!buffer || reply != (generation->drm_fd < 0)) {
+        if (reply || (generation && generation->drm_fd >= 0))
+            vivid_wayland_signal_release(reply ? -1 : generation->drm_fd, release_fd,
+                                         "unknown-or-retired-generation");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
@@ -798,7 +810,7 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         vivid_wayland_warn("FRAME_READY rejected before SET_CONFIG output=%u generation=%llu",
                            output_id,
                            (unsigned long long)generation_id);
-        vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd, "pending-config");
+        vivid_wayland_signal_release(generation->drm_fd, release_fd, "pending-config");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
@@ -892,7 +904,7 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
             const VividWaylandGeneration* pool = &app->outputs[i].generation;
             if (!pool->id)
                 continue;
-            const int rc = vivid_drm_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
+            const int rc = vivid_frame_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
             if (rc < 0)
                 vivid_wayland_warn("failed to release queued frames: %s", strerror(-rc));
             break;
@@ -906,9 +918,19 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     outbox_clear(app);
     vivid_display_recv_state_clear(&app->recv_state);
     for (uint32_t i = 0; i < app->n_outputs; i++) {
-        app->outputs[i].registered = false;
-        app->outputs[i].producer_output_id = 0;
-        vivid_wayland_output_retire_generation(&app->outputs[i], "transport-close");
+        VividWaylandOutput* output = &app->outputs[i];
+        output->registered = false;
+        output->producer_output_id = 0;
+        vivid_wayland_output_retire_generation(output, "transport-close");
+#ifdef VIVID_HAVE_WAYLAND_DIRECT
+        /* Removing the direct child leaves its parent mapped. Restore the
+         * transparent, input-free layer while waiting for a new connection.
+         * Closing surfaces must release the child without another swap. */
+        if (output->view && app->running && output_is_publishable(output))
+            vivid_wayland_output_clear(output);
+        else
+            vivid_wayland_view_clear(&output->view);
+#endif
     }
     if (schedule_reconnect) {
         if (app->reconnect_delay_ms < VIVID_WAYLAND_RECONNECT_INITIAL_MS)

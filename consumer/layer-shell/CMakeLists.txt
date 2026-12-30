@@ -155,6 +155,21 @@ target_compile_options(${VIVID_LAYER_SHELL_TARGET} PRIVATE -Wall -Wextra -Wpedan
 target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     VIVID_LAYER_SHELL_VERSION="${PROJECT_VERSION}"
 )
+if(WAYLAND_PROTOCOLS_VERSION VERSION_GREATER_EQUAL "1.34")
+    vivid_wayland_protocol(
+        "${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml"
+        linux-dmabuf-v1)
+    vivid_wayland_protocol(
+        "${WAYLAND_PROTOCOLS_DIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"
+        linux-drm-syncobj-v1)
+    target_sources(${VIVID_LAYER_SHELL_TARGET} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_wayland_direct.c"
+        "${WAYLAND_GEN_DIR}/linux-dmabuf-v1-protocol.c"
+        "${WAYLAND_GEN_DIR}/linux-dmabuf-v1-protocol.h"
+        "${WAYLAND_GEN_DIR}/linux-drm-syncobj-v1-protocol.c"
+        "${WAYLAND_GEN_DIR}/linux-drm-syncobj-v1-protocol.h")
+    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_HAVE_WAYLAND_DIRECT=1)
+endif()
 if(GBM_FOUND)
     target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_HAVE_GBM=1)
     target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE PkgConfig::GBM)

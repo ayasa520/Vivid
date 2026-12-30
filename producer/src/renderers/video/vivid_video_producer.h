@@ -115,6 +115,11 @@ gboolean vivid_video_producer_prepare_buffers_with_request(
 guint32 vivid_video_producer_upload_slot(const VividVideoProducer* self);
 gboolean vivid_video_producer_next_frame(VividVideoProducer*      self,
                                           VividVideoProducerFrame* out_frame);
+/* FALSE without an error is a temporary lack of a frame. A terminal
+ * upload error requires retiring the entire published pool. */
+gboolean vivid_video_producer_next_frame_with_error(VividVideoProducer*      self,
+                                                     VividVideoProducerFrame* out_frame,
+                                                     GError**                 error);
 void vivid_video_producer_buffer_set_clear(VividVideoProducerBufferSet* set);
 
 G_END_DECLS

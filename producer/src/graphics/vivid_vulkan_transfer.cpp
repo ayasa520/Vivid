@@ -6,6 +6,7 @@
  * https://github.com/hypengw <hypengwip@gmail.com>.
  */
 #include "vivid_vulkan_transfer.hpp"
+#include "../../../common/vivid_vulkan_sync.h"
 #include "vivid_vulkan_dmabuf.h"
 
 #include <drm/drm_fourcc.h>
@@ -141,7 +142,7 @@ bool TransferCaps::probe(VkInstance& instance, const char* app_name, const Vivid
 
     const auto selected = find_device(instance, device);
     if (!selected) {
-        g_warning("%s: Vulkan device and driver for %s not found", app_name, device.render_node);
+        g_warning("%s: Vulkan device and driver for %s not found", app_name, device.selector);
         return false;
     }
     const auto family = graphics_queue_family(selected);
@@ -186,17 +187,12 @@ bool TransferCaps::probe(VkInstance& instance, const char* app_name, const Vivid
         foreign_queue = has(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     }
     if (has(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
-        const VkPhysicalDeviceExternalSemaphoreInfo info {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
-            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-        };
-        VkExternalSemaphoreProperties properties {
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
-        };
-        vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &info, &properties);
-        sync_fd = properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+        sync_fd = vivid_vk_semaphore_features(gpu, vkGetPhysicalDeviceExternalSemaphoreProperties) &
+                  VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
         timeline_fd = sync_fd && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
+    fence_fd = has(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME) &&
+        vivid_vk_can_export_fence(gpu, vkGetPhysicalDeviceExternalFenceProperties);
 
     constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     for (uint32_t fourcc : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 }) {
@@ -229,8 +225,8 @@ bool TransferCaps::probe(VkInstance& instance, const char* app_name, const Vivid
             exports.push_back({ fourcc, DRM_FORMAT_MOD_LINEAR, 1, properties.linearTilingFeatures });
     }
 
-    g_message("%s: probed Vulkan export caps gpu=%s node=%s caps=%zu",
-              app_name, device.name, device.render_node, exports.size());
+    g_message("%s: probed Vulkan export caps gpu=%s selector=%s caps=%zu",
+              app_name, device.name, device.selector, exports.size());
     return !exports.empty();
 }
 

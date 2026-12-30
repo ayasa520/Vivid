@@ -25,8 +25,12 @@ Machine-readable tables generated from `producer/src/protocol/vivid_display_v1.t
 | `CODEC_MAX_FDS_PER_MESSAGE` | 64 |
 | `FRAME_HEADER_BYTES` | 4 |
 | `FRAME_READY_FD_COUNT` | 2 |
+| `FRAME_ACQUIRE_READY` | 1 |
+| `FRAME_RELEASE_SYNC_FILE` | 2 |
 | `DMABUF_MAX_PLANES` | 4 |
 | `AUDIO_SAMPLES_BIN_MAX_COUNT` | 128 |
+
+See [DMA-BUF frame synchronization](frame-synchronization.md) for the negotiated descriptor layouts and release replies.
 
 ## Display transport frame header
 
@@ -67,7 +71,7 @@ Every display socket message:
 | 2 | `VIVID_DISPLAY_EVT_OUTPUT_ACCEPTED` | JSON | 0 |  |
 | 3 | `VIVID_DISPLAY_EVT_BIND_BUFFERS` | JSON | 1..64 |  |
 | 4 | `VIVID_DISPLAY_EVT_SET_CONFIG` | JSON | 0 |  |
-| 5 | `VIVID_DISPLAY_EVT_FRAME_READY` | binary, 36 bytes | 2 |  |
+| 5 | `VIVID_DISPLAY_EVT_FRAME_READY` | binary, 36 bytes | 2 (1 when FRAME_ACQUIRE_READY is set) |  |
 | 6 | `VIVID_DISPLAY_EVT_UNBIND` | binary, 12 bytes | 0 |  |
 | 7 | `VIVID_DISPLAY_EVT_CONTROL` | control header + JSON | 0 |  |
 | 8 | `VIVID_DISPLAY_EVT_AUDIO_FRAME` | unused currently | 0 |  |
@@ -354,6 +358,8 @@ Variable-length binary body.
 | `colorCaps` | `colorCaps` |
 | `deviceUuid` | `deviceUuid` |
 | `diagnostics` | `diagnostics` |
+| `direct` | `direct` |
+| `directReleaseCaps` | `directReleaseCaps` |
 | `driverUuid` | `driverUuid` |
 | `extentMax` | `extentMax` |
 | `fourcc` | `fourcc` |

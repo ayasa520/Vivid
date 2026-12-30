@@ -29,6 +29,16 @@ import {
     VIVID_DISPLAY_EVT_UNBIND,
     VIVID_DISPLAY_EVT_WELCOME,
     VIVID_DISPLAY_FRAME_READY_FD_COUNT,
+    VIVID_DISPLAY_FRAME_ACQUIRE_READY,
+    VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE,
+    VIVID_DISPLAY_PRESENTATION_DIRECT,
+    VIVID_DISPLAY_RELAY_CAP_DIRECT,
+    VIVID_DISPLAY_RELAY_CAP_SHADOW,
+    VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD,
+    VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
+    VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ,
+    VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE,
+    VIVID_DISPLAY_SYNC_MODE_SYNC_FILE,
     VIVID_DISPLAY_PROTOCOL_NAME,
     VIVID_DISPLAY_PROTOCOL_VERSION,
     VIVID_DISPLAY_REQ_AUDIO_SAMPLES_BIN,
@@ -202,7 +212,7 @@ function uint64ToProtocolValue(value) {
     return typeof value === 'bigint' ? value.toString() : String(value);
 }
 
-function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1) {
+function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1, direct = false) {
     if (!isVividRgbaFourcc(fourcc))
         return;
 
@@ -210,14 +220,29 @@ function appendDmaBufModifierCap(caps, fourcc, modifier, planeCount = 1) {
     if (uint64Equals(modifier, DRM_FORMAT_MOD_LINEAR) ||
         uint64IsDrmModifierInvalid(modifier)) {
         appendUniqueNumber(caps.implicitLinearFourccs, fourcc);
-        return;
+        if (!direct || uint64IsDrmModifierInvalid(modifier))
+            return;
     }
 
     caps.modifiers.push({
         fourcc,
         modifier: uint64ToProtocolValue(modifier),
         planeCount: Number(planeCount) > 0 ? Number(planeCount) : 1,
+        [J.DMABUF_CAPS.direct]: direct,
     });
+}
+
+// The receiver owns unclaimed FDs until the signal handler returns. Even
+// frames for a retired output must acknowledge their own release token.
+// A reply endpoint is self-contained and needs no live buffer generation.
+function skipFrame(flags, token, renderNode) {
+    const mode = flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE
+        ? VIVID_DISPLAY_SYNC_MODE_SYNC_FILE : '';
+    try {
+        callDisplayConsumerFunction('dmabuf_texture_skip_frame', mode, renderNode ?? '', token);
+    } catch (error) {
+        log(`Cannot release skipped frame: ${error}`);
+    }
 }
 
 function callDisplayConsumerFunction(name, ...args) {
@@ -256,12 +281,12 @@ function queryVulkanRelayCaps() {
     }
 }
 
-function buildDmaBufCaps() {
+function buildDmaBufCaps(relayCaps) {
     const caps = {
         version: 3,
-        backend: 'gnome-gtk4-vulkan-dmabuf-relay-gdk-shadow',
+        backend: 'gnome-gtk4-vulkan-dmabuf',
         probe: 'vulkan-relay-unprobed',
-        relayModes: ['shadow-copy-v1'],
+        relayModes: [VIVID_DISPLAY_RELAY_CAP_SHADOW],
         renderNode: '',
         deviceUuid: '',
         driverUuid: '',
@@ -271,7 +296,9 @@ function buildDmaBufCaps() {
         modifiers: [],
         implicitLinearFourccs: [],
         memoryHints: [],
-        syncCaps: ['implicit', 'explicit-sync-fd', 'drm-syncobj-release'],
+        syncCaps: ['implicit', VIVID_DISPLAY_SYNC_CAP_ACQUIRE_FD, VIVID_DISPLAY_SYNC_CAP_ACQUIRE_READY,
+            VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNC_FILE,
+            ...(relayCaps?.syncobjRelease ? [VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ] : [])],
         colorCaps: ['srgb', 'limited-range', 'premultiplied-alpha'],
         extentMax: { width: 0, height: 0 },
         textureTarget: 'VulkanRelayShadowGdkDmabufTexture',
@@ -279,14 +306,8 @@ function buildDmaBufCaps() {
         diagnostics: '',
     };
 
-    /*
-     * Match waywallen's GNOME path: a private Vulkan relay imports producer
-     * DMA-BUFs with native modifiers/device-local memory, then exports a LINEAR
-     * shadow for GDK. These caps describe the relay import leg. There is no
-     * direct GDK import fallback because producer-owned textures must never
-     * enter GSK's presentation lifetime.
-     */
-    const relayCaps = queryVulkanRelayCaps();
+    // The fallback must be able to import every advertised tuple. A direct
+    // hint additionally requires matching Wayland feedback on this GPU.
     if (relayCaps?.available && Array.isArray(relayCaps.formats)) {
         const relayFormats = relayCaps.formats
             .filter(entry => isVividRgbaFourcc(Number(entry?.fourcc)));
@@ -303,9 +324,14 @@ function buildDmaBufCaps() {
 
             for (const entry of relayFormats) {
                 appendDmaBufModifierCap(caps,
-                                        Number(entry.fourcc),
-                                        entry.modifier,
-                                        Number(entry.planeCount ?? 1));
+                    Number(entry.fourcc),
+                    entry.modifier,
+                    Number(entry.planeCount ?? 1),
+                    entry[J.DMABUF_CAPS.direct] === true);
+            }
+            if (relayCaps.syncobjRelease && caps.modifiers.some(entry => entry[J.DMABUF_CAPS.direct])) {
+                caps.relayModes.push(VIVID_DISPLAY_RELAY_CAP_DIRECT);
+                caps[J.DMABUF_CAPS.directReleaseCaps] = [VIVID_DISPLAY_SYNC_CAP_RELEASE_SYNCOBJ];
             }
             if (caps.modifiers.length === 0)
                 caps.memoryHints.push('implicit-linear');
@@ -1776,7 +1802,8 @@ class OutputWindow {
             this.refreshRate !== info.refreshRate || this.displayName !== info.displayName;
         Object.assign(this, info);
         // Mutter can keep a minimized fullscreen surface on its old monitor
-        // after the layout shifts. Remap just that window, keeping its texture.
+        // after the layout shifts. The paintable keeps its texture or reparents
+        // the committed Wayland surface when the new window is realized.
         if (this.window && moved) {
             this._destroyWindow('monitor-moved');
             this._createWindow();
@@ -1911,7 +1938,7 @@ class OutputWindow {
         /*
          * Output visibility is independent of buffer generations. A renderer
          * replacement retires its pool before the next frame is ready; only an
-         * explicitly inactive output ends presentation of the retained shadow.
+         * explicitly inactive output ends presentation of the retained frame.
          * Handle this before looking up a generation because a selection can be
          * removed while there are no imported buffers.
          */
@@ -1922,7 +1949,17 @@ class OutputWindow {
         const source = payload.source ?? {};
         const destination = payload.destination ?? {};
         const clear = Array.isArray(payload.clearColor) ? payload.clearColor : [0, 0, 0, 1];
-        const scale = Number(this.scale) > 0 ? Number(this.scale) : 1;
+        // Monitor scales can be fractional and the physical extent is rounded.
+        // Map the two edges using the actual registered extents so a full-screen
+        // viewport still ends at the last logical pixel on either axis.
+        const transform = transformCode(payload.transform);
+        const rotated = Boolean(transform & 1);
+        const toLogicalX = value => rotated
+            ? value * this.logicalHeight / this.physicalHeight
+            : value * this.logicalWidth / this.physicalWidth;
+        const toLogicalY = value => rotated
+            ? value * this.logicalWidth / this.physicalWidth
+            : value * this.logicalHeight / this.physicalHeight;
         const generationId = Number(payload.generation ?? 0);
         let generation = generationId > 0
             ? this._bufferGenerations.get(generationId)
@@ -1942,11 +1979,11 @@ class OutputWindow {
                 Number(source.y ?? 0),
                 Number(source.width ?? source.w ?? this.physicalWidth),
                 Number(source.height ?? source.h ?? this.physicalHeight),
-                Number(destination.x ?? 0) / scale,
-                Number(destination.y ?? 0) / scale,
-                Number(destination.width ?? destination.w ?? this.physicalWidth) / scale,
-                Number(destination.height ?? destination.h ?? this.physicalHeight) / scale,
-                transformCode(payload.transform),
+                toLogicalX(Number(destination.x ?? 0)),
+                toLogicalY(Number(destination.y ?? 0)),
+                toLogicalX(Number(destination.width ?? destination.w ?? this.physicalWidth)),
+                toLogicalY(Number(destination.height ?? destination.h ?? this.physicalHeight)),
+                transform,
                 Number(clear[0] ?? 0),
                 Number(clear[1] ?? 0),
                 Number(clear[2] ?? 0),
@@ -1976,43 +2013,93 @@ class OutputWindow {
         return generations.length > 0 ? generations[0][1] : null;
     }
 
-    _signalReleaseSyncobj(generation, releaseFd, context) {
-        const renderNode = generation?.payload?.producerRenderNode ?? '';
-        const ok = callDisplayConsumerFunction(
-            'dmabuf_texture_signal_release_syncobj',
-            renderNode,
-            releaseFd
-        );
-        if (ok !== true) {
-            log(`output ${this.backendOutputId}: release syncobj signal failed ` +
-                `context=${context} renderNode=${renderNode || '(missing)'}`);
-        }
+    _cancelAcquire() {
+        const pending = this._pendingAcquire;
+        if (!pending)
+            return;
+        this._pendingAcquire = null;
+        GLib.source_remove(pending.source);
+        pending.skip();
+        GLib.close(pending.acquireFd);
+        GLib.close(pending.releaseFd);
     }
 
-    showFrame(frame, fdList) {
-        const frameStartUsec = GLib.get_monotonic_time();
-        const previousFrameUsec = this._lastFrameUsec;
-        const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
+    showFrame(frame, fdList, gpuAcquire, renderNode) {
         const generation = this._bufferGenerations.get(Number(frame.generation));
+        const node = generation?.payload[J.BIND_BUFFERS.renderNode] ?? renderNode;
+        const skip = token => skipFrame(frame.flags, token, node);
         if (!generation) {
+            skip(fdList.peek_fds().at(-1));
             log(`output ${this.backendOutputId}: FRAME_READY has no texture ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-generations=${formatGenerationKeys(this._bufferGenerations)}`);
             return;
         }
+        const reply = Boolean(frame.flags & VIVID_DISPLAY_FRAME_RELEASE_SYNC_FILE);
+        if (reply !== (generation.payload[J.BIND_BUFFERS.syncMode] === VIVID_DISPLAY_SYNC_MODE_SYNC_FILE)) {
+            skip(fdList.peek_fds().at(-1));
+            log('FRAME_READY release transport disagrees with BIND_BUFFERS');
+            return;
+        }
         if (!generation.configured) {
-            this._signalReleaseSyncobj(generation, fdList.peek_fds()[1], 'pending-config');
+            skip(fdList.peek_fds().at(-1));
             log(`output ${this.backendOutputId}: FRAME_READY rejected before SET_CONFIG ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}`);
             return;
         }
 
+        this._cancelAcquire();
+        // Realize the subsurface parent while the receiver still owns the
+        // descriptors. A failed window creation must also release this slot.
+        if (!this.window &&
+            generation.payload[J.BIND_BUFFERS.presentationPath] === VIVID_DISPLAY_PRESENTATION_DIRECT) {
+            try {
+                this._createWindow();
+            } catch (error) {
+                skip(fdList.peek_fds().at(-1));
+                this._reportBindFailed(generation.payload, error, 2, frame.bufferIndex);
+                this.unbindGeneration(frame.generation, {logMissing: false, logSuccess: false});
+                return;
+            }
+        }
+        const fds = fdList.steal_fds();
+        const acquireFd = fds.length === 2 ? fds[0] : -1;
+        const releaseFd = fds.at(-1);
+        if (gpuAcquire || acquireFd < 0) {
+            this._submitFrame(frame, generation, acquireFd, releaseFd);
+            return;
+        }
+
+        // The receiver closes unclaimed descriptors after signal delivery.
+        // Keep only the newest pending frame and let GLib wake us on GPU
+        // completion. No poll or Vulkan wait blocks GTK's main thread.
+        const source = GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, acquireFd,
+            GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL,
+            (_fd, conditions) => {
+                this._pendingAcquire = null;
+                if (conditions === GLib.IOCondition.IN) {
+                    // The native blitter verifies the final fence status and
+                    // consumes the FD. A failed GPU operation also wakes GLib.
+                    this._submitFrame(frame, generation, acquireFd, releaseFd);
+                } else {
+                    GLib.close(acquireFd);
+                    log(`Acquire fence failed for output=${frame.outputId} conditions=${conditions}`);
+                    skip(releaseFd);
+                    GLib.close(releaseFd);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        this._pendingAcquire = {generation, source, acquireFd, releaseFd, skip: () => skip(releaseFd)};
+    }
+
+    _submitFrame(frame, generation, acquireFd, releaseFd) {
+        const frameStartUsec = GLib.get_monotonic_time();
+        const previousFrameUsec = this._lastFrameUsec;
+        const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
         let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
-            // The blitter consumes both descriptors even when submission fails.
-            // Leave rejected frames in the list for the receiver to close.
-            const [acquireFd, releaseFd] = fdList.steal_fds();
+            // Native presentation consumes the tokens even when submission fails.
             this.paintable.show_frame_with_sync(frame.generation, frame.bufferIndex, acquireFd, releaseFd);
             textureRefreshUsec = GLib.get_monotonic_time() - textureStartUsec;
             this._currentGeneration = Number(frame.generation);
@@ -2085,6 +2172,8 @@ class OutputWindow {
             return;
         }
 
+        if (this._pendingAcquire?.generation === generation)
+            this._cancelAcquire();
         const wasCurrent = this._currentGeneration === Number(generationId);
         try {
             this.paintable.unbind(generationId);
@@ -2147,6 +2236,7 @@ class OutputWindow {
 
         const window = this.window;
         const picture = this.picture;
+        this.paintable.set_surface(null);
         this.window = null;
         this.picture = null;
 
@@ -2186,6 +2276,7 @@ class OutputWindow {
             this.window.set_can_target(false);
             this.window.set_can_focus(false);
             const surface = this.window.get_surface();
+            this.paintable.set_surface(surface);
             surface?.set_input_region?.(new cairo.Region());
         } catch (error) {
             log(`output ${this.monitorIndex}: failed to make helper window input-transparent: ${error}`);
@@ -2219,7 +2310,7 @@ class DisplayConnection {
         this._outputsByConsumerId = new Map();
         this._pendingLayout = null;
         this._outputsByBackendId = new Map();
-        this._producerRenderNode = null;
+        this._releaseRenderNode = null;
         this._socketClient = null;
         this._connection = null;
         this._output = null;
@@ -2284,8 +2375,8 @@ class DisplayConnection {
 
     stop() {
         this._clearReconnect();
-        if (this._producerRenderNode)
-            this._receiver?.drain(this._producerRenderNode);
+        if (this._releaseRenderNode !== null)
+            this._receiver?.drain(this._releaseRenderNode);
         this._mediaRuntime.stop();
         try {
             this._cancellable.cancel();
@@ -2425,7 +2516,7 @@ class DisplayConnection {
         for (const output of this._outputs)
             output.clear();
         this._outputsByBackendId.clear();
-        this._producerRenderNode = null;
+        this._releaseRenderNode = null;
 
         try {
             this._connection?.close(null);
@@ -2542,8 +2633,10 @@ class DisplayConnection {
     }
 
     _sendConsumerCaps() {
+        const relay = queryVulkanRelayCaps();
+        this._gpuAcquire = Boolean(relay?.gpuAcquire);
         this._queueFrame(encodeJsonFrame(REQ_CONSUMER_CAPS, {
-            [J.CONSUMER_CAPS.dmabufCaps]: buildDmaBufCaps(),
+            [J.CONSUMER_CAPS.dmabufCaps]: buildDmaBufCaps(relay),
         }));
     }
 
@@ -2787,8 +2880,13 @@ class DisplayConnection {
             return;
         }
 
-        // All outputs on the connection share the producer's synchronization device.
-        this._producerRenderNode = payload.producerRenderNode;
+        // Retain the last DRM device for late frames during teardown. The
+        // reply endpoint needs no device even when the allocator has one.
+        if (payload[J.BIND_BUFFERS.syncMode] !== VIVID_DISPLAY_SYNC_MODE_SYNC_FILE)
+            this._releaseRenderNode = payload[J.BIND_BUFFERS.renderNode] ??
+                payload[J.BIND_BUFFERS.producerRenderNode] ?? '';
+        else
+            this._releaseRenderNode ??= '';
         output.bindBuffers(payload, decoded.text, fdList);
     }
 
@@ -2805,18 +2903,20 @@ class DisplayConnection {
 
     _handleFrameReady(frame, fdList) {
         const fdCount = fdList.get_length();
-        if (fdCount !== FRAME_READY_FD_COUNT) {
-            log(`FRAME_READY invalid explicit sync fd count=${fdCount} expected=${FRAME_READY_FD_COUNT}`);
+        const expected = frame.flags & VIVID_DISPLAY_FRAME_ACQUIRE_READY ? 1 : FRAME_READY_FD_COUNT;
+        if (fdCount !== expected) {
+            log(`FRAME_READY invalid sync fd count=${fdCount} expected=${expected}`);
             return;
         }
         const output = this._outputsByBackendId.get(Number(frame.outputId));
         if (!output) {
+            skipFrame(frame.flags, fdList.peek_fds().at(-1), this._releaseRenderNode);
             log(`FRAME_READY for unknown output=${frame.outputId} ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-outputs=${[...this._outputsByBackendId.keys()].join(',') || '(none)'}`);
             return;
         }
-        output.showFrame(frame, fdList);
+        output.showFrame(frame, fdList, this._gpuAcquire, this._releaseRenderNode);
     }
 
     _handleUnbind(payload) {

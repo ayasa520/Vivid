@@ -26,6 +26,7 @@
 #define VIVID_RENDERER_MAX_DIAGNOSTIC_BYTES 4096u
 #define VIVID_RENDERER_MAX_FORMAT_CAPS 128u
 #define VIVID_RENDERER_MAX_POOL_BUFFERS 8u
+#define VIVID_RENDERER_FRAME_ACQUIRE_READY 1u
 #define VIVID_RENDERER_MAX_PLANES 4u
 #define VIVID_RENDERER_MAX_AUDIO_SAMPLES 128u
 #define VIVID_RENDERER_UUID_BYTES 16u
@@ -62,6 +63,8 @@ typedef enum
     VIVID_RENDERER_SYNC_CAP_IMPLICIT = 1,
     VIVID_RENDERER_SYNC_CAP_SYNCOBJ_BINARY = 2,
     VIVID_RENDERER_SYNC_CAP_SYNCOBJ_TIMELINE = 4,
+    VIVID_RENDERER_SYNC_CAP_EVENTFD_TIMELINE = 8,
+    VIVID_RENDERER_SYNC_CAP_ACQUIRE_READY = 16,
 } VividRendererSyncCap;
 
 typedef enum
@@ -332,7 +335,7 @@ typedef enum
 
 #define VIVID_RENDERER_FRAME_READY_FIXED_BYTES 40u
 #define VIVID_RENDERER_FRAME_READY_MAX_PAYLOAD_BYTES 40u
-#define VIVID_RENDERER_FRAME_READY_FD_COUNT_MIN 1u
+#define VIVID_RENDERER_FRAME_READY_FD_COUNT_MIN 0u
 #define VIVID_RENDERER_FRAME_READY_FD_COUNT_MAX 1u
 #define VIVID_RENDERER_FRAME_READY_POOL_GENERATION_OFFSET 0u
 #define VIVID_RENDERER_FRAME_READY_BUFFER_INDEX_OFFSET 8u
@@ -857,7 +860,7 @@ static inline bool vivid_renderer_payload_length_valid(
             count_render_node > 256u / component_render_node_length_render_node)
             return false;
         count_render_node *= component_render_node_length_render_node;
-        if (count_render_node < 1u || count_render_node > 256u)
+        if (count_render_node > 256u)
             return false;
         if (count_render_node > (SIZE_MAX - expected) / 1u)
             return false;
@@ -980,7 +983,7 @@ static inline bool vivid_renderer_payload_length_valid(
             count_render_node > 256u / component_render_node_length_render_node)
             return false;
         count_render_node *= component_render_node_length_render_node;
-        if (count_render_node < 1u || count_render_node > 256u)
+        if (count_render_node > 256u)
             return false;
         if (count_render_node > (SIZE_MAX - expected) / 1u)
             return false;
@@ -1089,9 +1092,8 @@ static inline bool vivid_renderer_payload_length_valid(
 }
 
 /*
- * SCM_RIGHTS cardinality is part of the wire contract. BIND_BUFFERS is
- * the only dynamic case: one moved descriptor is required for every
- * serialized buffer/plane tuple. This check runs while all received FDs
+ * SCM_RIGHTS cardinality depends on the buffer/plane count for a pool
+ * and on the acquire flag for a frame. Check while all received FDs
  * still have a single temporary owner, allowing the caller to close the
  * whole set atomically on any mismatch.
  */
@@ -1147,7 +1149,7 @@ static inline bool vivid_renderer_fd_count_valid(
         return expected <= 32u && n_fds == expected;
     }
     case VIVID_RENDERER_MSG_FRAME_READY:
-        return n_fds == 1u;
+        return n_fds == ((vivid_renderer_wire_read_u32(payload + 12u) & VIVID_RENDERER_FRAME_ACQUIRE_READY) ? 0u : 1u);
     case VIVID_RENDERER_MSG_STATE_CHANGED:
         return n_fds == 0u;
     case VIVID_RENDERER_MSG_BIND_FAILED:

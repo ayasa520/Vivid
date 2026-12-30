@@ -20,7 +20,7 @@ make_caps(guint8 uuid_byte, const VividDmaBufModifierCap* formats, guint32 count
     memset(caps.identity.device_uuid, uuid_byte, sizeof(caps.identity.device_uuid));
     caps.memory_hints =
         VIVID_DMABUF_MEMORY_HINT_DEVICE_LOCAL | VIVID_DMABUF_MEMORY_HINT_HOST_VISIBLE;
-    caps.sync_caps = VIVID_DMABUF_REQUIRED_SYNC_CAPS;
+    caps.sync_caps = VIVID_DMABUF_LEGACY_SYNC_CAPS;
     caps.color_caps = VIVID_DMABUF_DEFAULT_COLOR_CAPS;
     caps.relay_modes = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
     return caps;
@@ -49,6 +49,57 @@ test_same_device_prefers_non_linear(void)
     assert(scheme.path == VIVID_DMABUF_NEGOTIATED_OPTIMIZED_SAME_DEVICE);
     assert(scheme.memory_source == VIVID_DMABUF_MEMORY_SOURCE_GPU_NATIVE);
     assert(scheme.modifier == tiled);
+}
+
+static void
+test_direct_requires_exact_capabilities(void)
+{
+    const VividDmaBufModifierCap formats[] = {
+        {DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, 1, TRUE},
+        {DRM_FORMAT_ABGR8888, 1, 1, FALSE},
+        {DRM_FORMAT_ABGR8888, 2, 2, TRUE},
+    };
+    VividDmaBufModifierCap display[G_N_ELEMENTS(formats)];
+    memcpy(display, formats, sizeof(formats));
+    VividDmaBufPeerCaps producer = make_caps(1, formats, G_N_ELEMENTS(formats));
+    VividDmaBufPeerCaps consumer = make_caps(1, display, G_N_ELEMENTS(display));
+    VividDmaBufNegotiatedScheme scheme;
+    consumer.relay_modes |= VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT;
+    producer.direct_release_caps = consumer.direct_release_caps =
+        VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_SHADOW_COPY && scheme.modifier == 1);
+    producer.relay_modes |= VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT && scheme.modifier == 2);
+    display[2].plane_count = 1;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_SHADOW_COPY && scheme.modifier == 1);
+    vivid_dmabuf_peer_caps_blacklist_modifier(&consumer, DRM_FORMAT_ABGR8888, 1);
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT &&
+           scheme.modifier == DRM_FORMAT_MOD_LINEAR);
+    consumer.identity.device_uuid[0]++;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(!scheme.same_device && scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_SHADOW_COPY);
+    consumer.identity = producer.identity;
+    consumer.sync_caps = producer.sync_caps = VIVID_DMABUF_SYNC_CAP_ACQUIRE_READY |
+        VIVID_DMABUF_SYNC_CAP_ACQUIRE_FD | VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.same_device && scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_SHADOW_COPY);
+    producer.direct_release_caps = VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    consumer.direct_release_caps |= VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE;
+    /* Both peers support binary releases for copies. Only the reply
+     * transport supports retained frames on this producer. */
+    producer.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    consumer.sync_caps |= VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT);
+    assert(scheme.sync.release == VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE);
+    consumer.direct_release_caps = VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY;
+    assert(vivid_dmabuf_negotiate_pick(&producer, &consumer, &scheme, NULL));
+    assert(scheme.relay_mode == VIVID_DMABUF_RELAY_MODE_SHADOW_COPY);
+    assert(scheme.sync.release == VIVID_DMABUF_SYNC_CAP_SYNCOBJ_BINARY);
 }
 
 static void
@@ -313,6 +364,7 @@ int
 main(void)
 {
     test_same_device_prefers_non_linear();
+    test_direct_requires_exact_capabilities();
     test_cross_device_forces_compat_linear();
     test_cross_device_ignores_modifier_intersection();
     test_blacklist_retries_to_linear();

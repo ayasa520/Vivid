@@ -91,6 +91,76 @@ harvest_control_fds(struct msghdr* message, int* fd_buf, size_t fd_cap, size_t* 
     return 0;
 }
 
+/* Each consumer completes a frame exactly once. A private one-shot endpoint
+ * avoids interleaving render-thread writes with a toolkit's display outbox.
+ * It also ties the reply to a single output/generation/frame without an ID
+ * lookup. A late reply cannot complete a newer use of the same slot. */
+int
+vivid_display_send_release(int token_fd, int sync_file_fd)
+{
+    if (sync_file_fd < -1)
+        return -EBADF;
+    uint8_t kind = sync_file_fd >= 0;
+    struct iovec iov = { .iov_base = &kind, .iov_len = sizeof(kind) };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    if (kind) {
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof(control.bytes);
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &sync_file_fd, sizeof(int));
+    }
+    ssize_t sent;
+    do {
+        sent = sendmsg(token_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    return sent < 0 ? -errno : (sent == 1 ? 0 : -EIO);
+}
+
+int
+vivid_display_recv_release(int token_fd, int* sync_file_fd)
+{
+    if (!sync_file_fd)
+        return -EINVAL;
+    *sync_file_fd = -1;
+    uint8_t kind = 0;
+    struct iovec iov = { .iov_base = &kind, .iov_len = sizeof(kind) };
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes),
+    };
+    ssize_t received;
+    do {
+        received = recvmsg(token_fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    } while (received < 0 && errno == EINTR);
+    if (received < 0)
+        return -errno;
+
+    /* Even truncated packets can install descriptors in our process. Take
+     * ownership before inspecting the payload or rejecting an invalid reply. */
+    size_t count = 0;
+    const int rc = harvest_control_fds(&msg, sync_file_fd, 1, &count);
+    if (rc < 0)
+        return rc;
+    if (received != 1 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || kind != count) {
+        vivid_display_close_fds(sync_file_fd, count);
+        return received == 0 ? -EPIPE : -EPROTO;
+    }
+    return 0;
+}
+
 int
 vivid_display_send_frame(int fd,
                           uint16_t opcode,

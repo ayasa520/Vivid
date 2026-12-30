@@ -17,7 +17,9 @@
  *   VK_EXT_queue_family_foreign
  *   VK_KHR_image_format_list (Vulkan 1.1)
  *   VK_EXT_image_drm_format_modifier
- *   VK_KHR_external_semaphore_fd
+ *
+ * SYNC_FD import/export are optional. The blitter prefers a semaphore,
+ * then an exportable fence, then a bounded host completion wait.
  *
  * All Vulkan entry points are resolved at runtime: the loader prefers a
  * host-provided vkGetInstanceProcAddr callback when available, and
@@ -72,6 +74,8 @@ typedef struct ww_vk_backend {
     /* Extension functions. */
     PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR;
     PFN_vkImportSemaphoreFdKHR     vkImportSemaphoreFdKHR;
+    PFN_vkGetSemaphoreFdKHR        vkGetSemaphoreFdKHR;
+    PFN_vkGetFenceFdKHR            vkGetFenceFdKHR;
 
     /* Instance-level functions used for diagnostics. Resolved via
      * vkGetInstanceProcAddr(instance, ...). */
@@ -134,11 +138,11 @@ int ww_vk_query_drm_render_node(const ww_vk_backend_t* backend, uint32_t* out_ma
 /* ------------------------------------------------------------------ */
 
 /*
- * Streaming emit callback used by `ww_vk_query_format_caps`. Signature
- * mirrors the EGL backend's; consumers can share a single accumulator.
+ * Return all features of each eligible modifier so a caller may distinguish
+ * copy-only imports from filterable textures without querying the driver twice.
  */
 typedef void (*ww_vk_caps_emit_fn)(uint32_t fourcc, uint64_t modifier, uint32_t plane_count,
-                                   void* user_data);
+                                   VkFormatFeatureFlags features, void* user_data);
 
 /*
  * Enumerate (fourcc, modifier) pairs the physical device advertises
@@ -219,7 +223,9 @@ typedef struct ww_vk_owned {
  * -ENODEV if the requested deviceUUID is not enumerated, -ENOSYS if no
  * suitable GPU/queue is found, and -EIO on any other Vulkan failure. Output
  * is zeroed on failure. */
-int ww_vk_create_owned(ww_vk_owned_t* out);
+/* A preferred render node changes probe order only. The UUID binding below
+ * is strict because a published generation must use the advertised GPU. */
+int ww_vk_create_owned(ww_vk_owned_t* out, const char* preferred_render_node);
 int ww_vk_create_owned_for_device_uuid(ww_vk_owned_t* out,
                                        const uint8_t expected_device_uuid[VK_UUID_SIZE]);
 void ww_vk_destroy_owned(ww_vk_owned_t* o);
@@ -239,6 +245,9 @@ typedef struct ww_vk_dmabuf_import {
     int      fds[WW_VK_MAX_PLANES];
     uint32_t strides[WW_VK_MAX_PLANES];
     uint32_t offsets[WW_VK_MAX_PLANES];
+    /* Require a sampled view only for a negotiated filterable modifier.
+     * Transfer remains available if presentation later falls back to a copy. */
+    bool     sampled;
 } ww_vk_dmabuf_import_t;
 
 typedef struct ww_vk_imported_image {

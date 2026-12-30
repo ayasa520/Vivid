@@ -21,7 +21,20 @@ CODEC_MAX_BODY_BYTES = 65531
 CODEC_MAX_FDS_PER_MESSAGE = 64
 FRAME_HEADER_BYTES = 4
 DMABUF_MAX_PLANES = 4
+# The original pair remains mandatory for peers without "acquire-ready".
 FRAME_READY_FD_COUNT = 2
+FRAME_ACQUIRE_READY = 1
+FRAME_RELEASE_SYNC_FILE = 2
+SYNC_CAP_ACQUIRE_FD = { value = "explicit-sync-fd" }
+SYNC_CAP_ACQUIRE_READY = { value = "acquire-ready" }
+SYNC_CAP_RELEASE_SYNCOBJ = { value = "drm-syncobj-release" }
+SYNC_CAP_RELEASE_SYNC_FILE = { value = "sync-file-release" }
+SYNC_MODE_SYNCOBJ = { value = "explicit-sync-fd+drm-syncobj-release" }
+SYNC_MODE_SYNC_FILE = { value = "explicit-sync-fd+sync-file-release" }
+RELAY_CAP_SHADOW = { value = "shadow-copy-v1" }
+RELAY_CAP_DIRECT = { value = "direct-import-v1" }
+PRESENTATION_SHADOW = { value = "shadow-copy" }
+PRESENTATION_DIRECT = { value = "direct-import" }
 AUDIO_SAMPLES_BIN_MAX_COUNT = 128
 CODEC_FRAME_DONE = 1
 CODEC_FRAME_NEED_IO = 2
@@ -298,6 +311,7 @@ modifiers = "modifiers"
 implicitLinearFourccs = "implicitLinearFourccs"
 memoryHints = "memoryHints"
 syncCaps = "syncCaps"
+directReleaseCaps = "directReleaseCaps"
 colorCaps = "colorCaps"
 extentMax = "extentMax"
 textureTarget = "textureTarget"
@@ -306,6 +320,7 @@ diagnostics = "diagnostics"
 fourcc = "fourcc"
 modifier = "modifier"
 planeCount = "planeCount"
+direct = "direct"
 
 [json-fields.EXTENT_MAX]
 width = "width"

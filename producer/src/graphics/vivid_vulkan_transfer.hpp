@@ -46,6 +46,7 @@ struct TransferCaps
     bool modifiers { false };
     bool foreign_queue { false };
     bool sync_fd { false };
+    bool fence_fd { false };
     bool timeline_fd { false };
     std::vector<const char*> extensions;
     struct ExportFormat
