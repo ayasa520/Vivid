@@ -276,7 +276,8 @@ gpointer video_frame_thread(gpointer user_data)
         const gint64 now = g_get_monotonic_time();
         const int fps = worker->fps;
         const gboolean ready = vivid_video_producer_next_frame(worker->producer, &frame);
-        const auto upscale = vivid_video_producer_upscale_status(worker->producer);
+        VividFrameUpscaleStatus upscale {};
+        upscale.video = vivid_video_producer_upscale_status(worker->producer);
         g_mutex_unlock(&worker->backend_lock);
         if (!ready)
             continue;

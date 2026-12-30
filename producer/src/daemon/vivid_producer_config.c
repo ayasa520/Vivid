@@ -526,7 +526,7 @@ vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerC
     config->scene_video_upscale =
         json_get_int_clamped(entry, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
-        json_get_int_clamped(entry, "scene-image-upscale", config->scene_image_upscale, 0, 2);
+        json_get_int_clamped(entry, "scene-image-upscale", config->scene_image_upscale, 0, 4);
 }
 
 gchar*
@@ -1032,7 +1032,7 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->scene_video_upscale =
         json_get_int_clamped(global, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
-        json_get_int_clamped(global, "scene-image-upscale", config->scene_image_upscale, 0, 2);
+        json_get_int_clamped(global, "scene-image-upscale", config->scene_image_upscale, 0, 4);
     load_scene_assets(config, global);
     config->startup_delay = json_get_int_clamped(global, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
@@ -1283,7 +1283,7 @@ apply_set_state_payload(VividProducerConfig* config,
     config->scene_video_upscale =
         json_get_int_clamped(payload, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
-        json_get_int_clamped(payload, "scene-image-upscale", config->scene_image_upscale, 0, 2);
+        json_get_int_clamped(payload, "scene-image-upscale", config->scene_image_upscale, 0, 4);
     load_scene_assets(config, payload);
     config->startup_delay = json_get_int_clamped(payload, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);

@@ -83,10 +83,12 @@ typedef struct
 VividSceneProducer* vivid_scene_producer_new(void);
 void                 vivid_scene_producer_free(VividSceneProducer* self);
 
-/* Stage the library for the next project load. NULL enables discovery
- * from the project path, while an empty path disables shared files. */
 void vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image);
 VividVideoUpscaleStatus vivid_scene_producer_upscale_status(const VividSceneProducer* self);
+VividFrameUpscaleStatus vivid_scene_producer_frame_upscale_status(const VividSceneProducer* self);
+
+/* Stage the library for the next project load. NULL enables discovery
+ * from the project path, while an empty path disables shared files. */
 void vivid_scene_producer_set_assets(VividSceneProducer* self,
                                      gboolean use_library_shaders,
                                      const gchar* assets_directory);

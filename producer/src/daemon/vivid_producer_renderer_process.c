@@ -71,7 +71,7 @@ struct _VividProducerRenderer
     gchar* startup_error;
     gchar* runtime_error;
     GPtrArray* scene_errors;
-    JsonObject* video_upscale_status;
+    JsonObject* upscale_status;
     guint64 generation;
     gboolean waiting_for_unbind;
     gboolean process_was_active;
@@ -620,9 +620,28 @@ renderer_process_log_line(VividRendererProcess* process,
 }
 
 static void
-store_video_upscale_status(VividProducerRenderer* renderer, const VividRendererPacket* packet)
+copy_upscale_status(JsonObject* snapshot, const gchar* key, JsonNode* state)
 {
-    /* The transport checked the tail length. Keep only the numeric fields
+    if (!state || !JSON_NODE_HOLDS_OBJECT(state))
+        return;
+    const gchar* fields[] = {"mode", "upscaled", "restored", "skipped", "error"};
+    g_autoptr(JsonObject) status = json_object_new();
+    for (guint i = 0; i < G_N_ELEMENTS(fields); ++i) {
+        JsonNode* value = json_object_get_member(json_node_get_object(state), fields[i]);
+        if (!value || json_node_get_value_type(value) != G_TYPE_INT64)
+            return;
+        json_object_set_int_member(status, fields[i], json_node_get_int(value));
+    }
+    JsonNode* reduced = json_object_get_member(json_node_get_object(state), "reduced");
+    if (reduced && json_node_get_value_type(reduced) == G_TYPE_BOOLEAN)
+        json_object_set_boolean_member(status, "reduced", json_node_get_boolean(reduced));
+    json_object_set_object_member(snapshot, key, g_steal_pointer(&status));
+}
+
+static void
+store_upscale_status(VividProducerRenderer* renderer, const VividRendererPacket* packet)
+{
+    /* The transport checked the tail length. Keep only the status fields
      * used by the controller, independent of other optional worker state. */
     const guint32 length = vivid_renderer_wire_read_u32(
         packet->payload + VIVID_RENDERER_STATE_CHANGED_STATE_JSON_LENGTH_OFFSET);
@@ -635,19 +654,14 @@ store_video_upscale_status(VividProducerRenderer* renderer, const VividRendererP
     JsonNode* root = json_parser_get_root(parser);
     if (!root || !JSON_NODE_HOLDS_OBJECT(root))
         return;
-    JsonNode* state = json_object_get_member(json_node_get_object(root), "video-upscale");
-    if (!state || !JSON_NODE_HOLDS_OBJECT(state))
+    JsonObject* state = json_node_get_object(root);
+    g_autoptr(JsonObject) snapshot = json_object_new();
+    copy_upscale_status(snapshot, "video", json_object_get_member(state, "video-upscale"));
+    copy_upscale_status(snapshot, "image", json_object_get_member(state, "image-upscale"));
+    if (!json_object_get_size(snapshot))
         return;
-    const gchar* fields[] = {"mode", "upscaled", "restored", "skipped", "error"};
-    g_autoptr(JsonObject) status = json_object_new();
-    for (guint i = 0; i < G_N_ELEMENTS(fields); ++i) {
-        JsonNode* value = json_object_get_member(json_node_get_object(state), fields[i]);
-        if (!value || json_node_get_value_type(value) != G_TYPE_INT64)
-            return;
-        json_object_set_int_member(status, fields[i], json_node_get_int(value));
-    }
-    g_clear_pointer(&renderer->video_upscale_status, json_object_unref);
-    renderer->video_upscale_status = g_steal_pointer(&status);
+    g_clear_pointer(&renderer->upscale_status, json_object_unref);
+    renderer->upscale_status = g_steal_pointer(&snapshot);
 }
 
 static void
@@ -660,11 +674,11 @@ renderer_process_packet(VividRendererProcess* process,
         return;
     if (packet->header.opcode == VIVID_RENDERER_MSG_STATE_CHANGED) {
         if (!renderer->process_stop_requested)
-            store_video_upscale_status(renderer, packet);
+            store_upscale_status(renderer, packet);
         return;
     }
     if (packet->header.opcode == VIVID_RENDERER_MSG_BIND_BUFFERS) {
-        g_clear_pointer(&renderer->video_upscale_status, json_object_unref);
+        g_clear_pointer(&renderer->upscale_status, json_object_unref);
         renderer->process_pool_published = TRUE;
         renderer->generation++;
         g_message("VividProducerRenderer: route=%s instance=%" G_GUINT64_FORMAT
@@ -723,7 +737,7 @@ renderer_reset_process_contract(VividProducerRenderer* renderer)
     renderer->process_height = renderer->target_height;
     renderer->process_was_active = FALSE;
     g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
-    g_clear_pointer(&renderer->video_upscale_status, json_object_unref);
+    g_clear_pointer(&renderer->upscale_status, json_object_unref);
     renderer->process_pool_published = FALSE;
     renderer->process_stop_requested = FALSE;
     g_mutex_lock(&renderer->release_lock);
@@ -920,7 +934,7 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer->render_device);
     g_free(renderer->runtime_error);
     g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
-    g_clear_pointer(&renderer->video_upscale_status, json_object_unref);
+    g_clear_pointer(&renderer->upscale_status, json_object_unref);
     g_free(renderer->media_state_json);
     g_free(renderer->user_properties_json);
     g_free(renderer->resource_path);
@@ -1646,15 +1660,31 @@ vivid_producer_renderer_runtime_error(VividProducerRenderer* renderer)
 }
 
 JsonObject*
-vivid_producer_renderer_video_upscale_status(VividProducerRenderer* renderer)
+vivid_producer_renderer_dup_upscale_status(VividProducerRenderer* renderer)
 {
     if (!renderer || !renderer->process || !renderer->process_was_active ||
-        renderer->process_stop_requested || !renderer->video_upscale_status)
+        renderer->process_stop_requested || !renderer->upscale_status)
         return NULL;
-    const gint mode = renderer->project_kind == VIVID_PROJECT_SCENE
-        ? renderer->scene_video_upscale : renderer->video_upscale;
-    return mode && json_object_get_int_member(renderer->video_upscale_status, "mode") == mode
-        ? renderer->video_upscale_status : NULL;
+    /* A settings change can precede the first frame rendered with that
+     * preference. Keep the other texture class visible in the meantime. */
+    const gboolean scene = renderer->project_kind == VIVID_PROJECT_SCENE;
+    const gint video = scene ? renderer->scene_video_upscale : renderer->video_upscale;
+    const gint image = scene ? renderer->scene_image_upscale : 0;
+    if (!video && !image)
+        return NULL;
+    const struct {
+        const gchar* key;
+        gint mode;
+    } wanted[] = {{"video", video}, {"image", image}};
+    g_autoptr(JsonObject) entry = json_object_new();
+    for (guint i = 0; i < G_N_ELEMENTS(wanted); ++i) {
+        if (!wanted[i].mode || !json_object_has_member(renderer->upscale_status, wanted[i].key))
+            continue;
+        JsonObject* status = json_object_get_object_member(renderer->upscale_status, wanted[i].key);
+        if (json_object_get_int_member(status, "mode") == wanted[i].mode)
+            json_object_set_object_member(entry, wanted[i].key, json_object_ref(status));
+    }
+    return json_object_get_size(entry) ? g_steal_pointer(&entry) : NULL;
 }
 
 const GPtrArray*

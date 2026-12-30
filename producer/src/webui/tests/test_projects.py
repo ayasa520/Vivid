@@ -116,26 +116,27 @@ class WallpaperSettingsTest(unittest.TestCase):
                                             "savedProjects": {"/lake": original}}}}}
         state["outputs"] = [{"displayKey": "panel"}]
         request = {"displayKey": "panel", "projectPath": "/lake", "projectType": "scene",
-                   "key": "scene-image-upscale", "value": 2}
+                   "key": "scene-image-upscale", "value": 4}
         patch = webui.wallpaper_update_patch("upscale", request, state)
         self.assertEqual(patch[key]["panel"]["project-path"], "/other")
         saved = patch[key]["panel"]["saved-projects"]["/lake"]
-        self.assertEqual(saved, {**original, "scene-image-upscale": 2})
+        self.assertEqual(saved, {**original, "scene-image-upscale": 4})
         request["value"] = None
         reset = webui.wallpaper_update_patch("upscale", request, {**state, "global": patch})
         self.assertEqual(reset[key]["panel"]["saved-projects"]["/lake"], original)
-        for value in (True, -1, 3, "S"):
+        for value in (True, -1, 5, "S"):
             with self.assertRaises(ValueError):
                 webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
         with self.assertRaises(ValueError):
             webui.wallpaper_update_patch("upscale", {**request, "key": "video-upscale"}, state)
 
-    def test_restore_modes_are_only_available_for_video(self):
+    def test_restore_modes_for_video_and_scene_textures(self):
         state = {"global": {}, "outputs": [{"displayKey": "panel"}]}
-        for kind, key in (("video", "video-upscale"), ("scene", "scene-video-upscale")):
+        for kind, key in (("video", "video-upscale"), ("scene", "scene-video-upscale"),
+                          ("scene", "scene-image-upscale")):
             request = {"displayKey": "panel", "projectPath": "/lake", "projectType": kind,
                        "key": key}
-            for value in (3, 4):
+            for value in range(5):
                 patch = webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
                 saved = patch[webui.PER_OUTPUT_PROJECTS]["panel"]["saved-projects"]["/lake"]
                 self.assertEqual(saved[key], value)

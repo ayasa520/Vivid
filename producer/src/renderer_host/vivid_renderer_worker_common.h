@@ -46,7 +46,7 @@ typedef struct
     guint64 pool_generation;
     guint32 pool_buffer_count;
     guint64 next_frame_sequence;
-    VividVideoUpscaleStatus reported_upscale;
+    VividFrameUpscaleStatus reported_upscale;
     guint64 buffer_release_points[VIVID_RENDERER_MAX_POOL_BUFFERS];
     GMutex release_lock;
 } VividRendererWorkerCommon;
@@ -98,7 +98,7 @@ gboolean vivid_renderer_worker_common_publish_frame(
     GError** error);
 
 void vivid_renderer_worker_common_report_upscale(VividRendererWorkerCommon* common,
-                                                  VividVideoUpscaleStatus state);
+                                                 VividFrameUpscaleStatus state);
 
 VividRendererReleaseGate vivid_renderer_worker_common_release_gate(
     VividRendererWorkerCommon* common);

@@ -1277,6 +1277,7 @@ h2 {
   color: var(--text-2);
   font-size: 12px;
   line-height: 1.45;
+  white-space: pre-line;
 }
 
 .upscale-status:empty {

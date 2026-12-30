@@ -3,7 +3,7 @@
 
 #include <glib.h>
 
-/* The last delivered frame may contain both native-size and enlarged videos.
+/* A frame may contain both native-size and enlarged bindings of one texture.
  * A nonzero Vulkan result indicates that a source kept its original pixels. */
 typedef struct
 {
@@ -12,4 +12,14 @@ typedef struct
     guint restored;
     guint skipped;
     gint error;
-} VividVideoUpscaleStatus;
+} VividUpscaleStatus;
+
+/* The video-only producer and the original scene getter return one status. */
+typedef VividUpscaleStatus VividVideoUpscaleStatus;
+
+typedef struct
+{
+    VividUpscaleStatus video;
+    VividUpscaleStatus image;
+    gboolean reduced_image_resolution;
+} VividFrameUpscaleStatus;

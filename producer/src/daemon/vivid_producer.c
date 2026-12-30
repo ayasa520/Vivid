@@ -835,15 +835,14 @@ add_renderer_status(Producer* producer, JsonObject* object)
             continue;
         }
         const gchar* project = vivid_producer_renderer_project_path(route->renderer);
-        JsonObject* status = vivid_producer_renderer_video_upscale_status(route->renderer);
+        g_autoptr(JsonObject) status = vivid_producer_renderer_dup_upscale_status(route->renderer);
+        if (status)
+            json_object_set_string_member(status, "projectPath", project);
         for (guint j = 0; status && j < route->outputs->len; ++j) {
             const Output* output = g_ptr_array_index(route->outputs, j);
             if (!output->display_key || !*output->display_key)
                 continue;
-            JsonObject* entry = json_object_new();
-            json_object_set_string_member(entry, "projectPath", project);
-            json_object_set_object_member(entry, "video", json_object_ref(status));
-            json_object_set_object_member(upscales, output->display_key, entry);
+            json_object_set_object_member(upscales, output->display_key, json_object_ref(status));
         }
         const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
         if (!details || !details->len)

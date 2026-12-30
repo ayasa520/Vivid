@@ -190,20 +190,23 @@ const TRANSLATIONS = {
     'setting.scene-video-upscale.name': 'Scene video textures',
     'setting.scene-image-upscale.name': 'Scene images (experimental)',
     'setting.video-upscale.note': 'Soft restore smooths edges. Standard restore emphasizes lines. Both use more GPU time.',
+    'setting.scene-image-upscale.note': 'Vivid processes compatible color textures once and reuses the result. Reduced texture resolution disables image enhancement.',
     'settingOption.upscale.0': 'Off',
     'upscale.title': 'Super resolution',
     'upscale.enlarged': 'Active · {model} ×2',
     'upscale.native': 'Active · {restore} only',
     'upscale.soft': 'Soft restore',
     'upscale.standard': 'Standard restore',
-    'upscale.skipped': 'Original video · Below the ×2 activation threshold.',
-    'upscale.mixed': '{count} video textures also use native-size restoration.',
-    'upscale.original': '{count} video textures are below the ×2 activation threshold.',
+    'upscale.skipped': 'Below the ×2 threshold. Showing the original.',
+    'upscale.mixed': 'Textures with restoration only · {count}',
+    'upscale.original': 'Textures below the ×2 threshold · {count}',
     'upscale.none': 'No compatible video textures in this scene.',
-    'upscale.memory': 'GPU memory allocation failed. The affected video keeps its original pixels.',
-    'upscale.failed': 'Vulkan error {code}. The affected video keeps its original pixels.',
+    'upscale.noImages': 'No compatible image layers in this scene.',
+    'upscale.reduced': 'Image enhancement is inactive while texture resolution is reduced. Select High Quality to enable it.',
+    'upscale.memory': 'GPU memory allocation failed. Affected textures keep their original pixels.',
+    'upscale.failed': 'Vulkan error {code}. Affected textures keep their original pixels.',
     'upscale.inherit': 'Global',
-    'upscale.note': 'Video restoration also runs at native size. The ×2 pass runs only when both dimensions are enlarged by more than 20%.',
+    'upscale.note': 'Restoration also runs at native size and when downscaling. The ×2 pass runs only when both dimensions are enlarged by more than 20%.',
     'setting.content-fit.name': 'Fit Mode',
     'setting.content-fit.note': 'Wallpaper scaling on the monitor',
     'setting.current-config-display-key.name': 'Configuring Display',
@@ -414,6 +417,7 @@ const TRANSLATIONS = {
     'setting.scene-video-upscale.name': '场景视频纹理超分',
     'setting.scene-image-upscale.name': '场景图片超分（实验性）',
     'setting.video-upscale.note': '轻度修复让边缘更柔和，标准修复更突出线条。两档都会增加 GPU 负载。',
+    'setting.scene-image-upscale.note': '兼容的颜色贴图处理一次后会复用结果。降低纹理分辨率时，图片增强会停用。',
     'settingOption.upscale.0': '关闭',
     'settingOption.upscale.3': 'Anime4K M（轻度修复）',
     'settingOption.upscale.4': 'Anime4K M（标准修复）',
@@ -423,13 +427,15 @@ const TRANSLATIONS = {
     'upscale.soft': '轻度修复',
     'upscale.standard': '标准修复',
     'upscale.skipped': '未达到放大条件，当前保留原画。',
-    'upscale.mixed': '另有 {count} 个视频纹理仅执行修复。',
-    'upscale.original': '另有 {count} 个视频纹理未达到放大条件。',
+    'upscale.mixed': '另有 {count} 个纹理仅执行修复。',
+    'upscale.original': '另有 {count} 个纹理未达到放大条件。',
     'upscale.none': '当前场景没有可处理的视频纹理。',
-    'upscale.memory': '显存分配失败，受影响的视频保留原画。',
-    'upscale.failed': 'Vulkan 错误 {code}，受影响的视频保留原画。',
+    'upscale.noImages': '当前场景没有可处理的图片图层。',
+    'upscale.reduced': '当前纹理分辨率已降低，图片增强已停用。将纹理分辨率设为“高质量”即可启用。',
+    'upscale.memory': '显存分配失败，受影响的纹理保留原画。',
+    'upscale.failed': 'Vulkan 错误 {code}，受影响的纹理保留原画。',
     'upscale.inherit': '跟随全局',
-    'upscale.note': '视频修复在原尺寸下也会生效。仅当宽和高都放大超过 20% 时，才执行 ×2 超分。',
+    'upscale.note': '原尺寸或缩小时也会执行修复。仅当宽和高都放大超过 20% 时，才执行 ×2 超分。',
     'setting.content-fit.name': '适配模式',
     'setting.content-fit.note': '壁纸在显示器上的缩放方式',
     'setting.current-config-display-key.name': '当前配置的显示器',
@@ -928,14 +934,14 @@ function applyGfxQualityPreset(name) {
   sendConfigPatch(bundle);
 }
 
-const UPSCALE_OPTIONS = [['0', 'Off'], ['1', 'Anime4K S ×2'], ['2', 'Anime4K M ×2']];
-const VIDEO_UPSCALE_OPTIONS = [
-  ...UPSCALE_OPTIONS, ['3', 'Anime4K M (Soft restore)'], ['4', 'Anime4K M (Standard restore)'],
+const UPSCALE_OPTIONS = [
+  ['0', 'Off'], ['1', 'Anime4K S ×2'], ['2', 'Anime4K M ×2'],
+  ['3', 'Anime4K M (Soft restore)'], ['4', 'Anime4K M (Standard restore)'],
 ];
 const UPSCALE_SETTINGS = [
   {key: 'video-upscale', name: 'Video upscaling', note: 'Video restoration uses more GPU time.'},
   {key: 'scene-video-upscale', name: 'Scene video textures'},
-  {key: 'scene-image-upscale', name: 'Scene images (experimental)'},
+  {key: 'scene-image-upscale', name: 'Scene images (experimental)', note: 'Vivid caches the processed color textures.'},
 ].map(setting => ({
   ...setting, section: 'playback', type: 'select', valueType: 'integer', defaultValue: 0,
   afterSave() {
@@ -943,7 +949,7 @@ const UPSCALE_SETTINGS = [
     window.setTimeout(checkRendererStatus, 350);
   },
   optionKey: 'upscale',
-  options: setting.key === 'scene-image-upscale' ? UPSCALE_OPTIONS : VIDEO_UPSCALE_OPTIONS,
+  options: UPSCALE_OPTIONS,
 }));
 
 const SETTINGS = [
@@ -3293,22 +3299,32 @@ function updateInspectorPanelState() {
 }
 
 function updateUpscaleStatus() {
-  const label = dom.inspectorProperties.querySelector('.upscale-status');
+  const labels = dom.inspectorProperties.querySelectorAll('.upscale-status');
   const project = app.selectedProject;
-  if (!label || !project)
+  if (!labels.length || !project)
     return;
   const displayKey = wallpaperTargetDisplayKey();
   const entry = app.state['renderer-upscaling']?.[displayKey];
-  const key = project.type === 'scene' ? 'scene-video-upscale' : 'video-upscale';
-  const mode = savedProjectsForDisplay(displayKey)[project.path]?.[key] ?? app.global[key];
-  const status = entry?.video;
-  // A worker can still be presenting the previous project or mode. Only
-  // describe delivered frames matching the visible controls.
-  if (!mode || entry?.projectPath !== project.path || status?.mode !== mode) {
-    label.textContent = '';
-    return;
+  const saved = savedProjectsForDisplay(displayKey)[project.path];
+  for (const label of labels) {
+    const key = label.dataset.upscaleKey;
+    const image = key === 'scene-image-upscale';
+    const mode = saved?.[key] ?? app.global[key];
+    const status = image ? entry?.image : entry?.video;
+    // Each control only describes a delivered frame for the current
+    // wallpaper and its own mode, including while a change is in flight.
+    const current = mode && entry?.projectPath === project.path && status?.mode === mode;
+    const text = current ? upscaleStatusText(status, image) : '';
+    label.classList.toggle('has-error', Boolean(current && status.error));
+    if (label.textContent !== text)
+      label.textContent = text;
   }
+}
 
+function upscaleStatusText(status, image) {
+  if (image && status.reduced)
+    return t('upscale.reduced');
+  const {mode} = status;
   const messages = [];
   const restore = mode >= 3 ? t(mode === 3 ? 'upscale.soft' : 'upscale.standard') : '';
   if (status.upscaled) {
@@ -3328,10 +3344,7 @@ function updateUpscaleStatus() {
     messages.push(status.error === VK_ERROR_OUT_OF_DEVICE_MEMORY
       ? t('upscale.memory') : t('upscale.failed', {code: status.error}));
   }
-  label.classList.toggle('has-error', Boolean(status.error));
-  const text = messages.join(' ') || t('upscale.none');
-  if (label.textContent !== text)
-    label.textContent = text;
+  return messages.join('\n') || t(image ? 'upscale.noImages' : 'upscale.none');
 }
 
 async function saveUpscaleOverride(displayKey, project, key, control) {
@@ -3404,13 +3417,11 @@ function appendUpscaleControls(project) {
     control.addEventListener('change', () => saveUpscaleOverride(displayKey, project, setting.key, control));
     wrapper.append(control);
     row.append(name, wrapper);
-    group.append(row);
-    if (setting.key.endsWith('video-upscale')) {
-      const status = document.createElement('div');
-      status.className = 'upscale-status';
-      status.setAttribute('role', 'status');
-      group.append(status);
-    }
+    const status = document.createElement('div');
+    status.className = 'upscale-status';
+    status.dataset.upscaleKey = setting.key;
+    status.setAttribute('role', 'status');
+    group.append(row, status);
   }
   const note = document.createElement('div');
   note.className = 'property-note';

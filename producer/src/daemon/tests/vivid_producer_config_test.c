@@ -114,12 +114,12 @@ test_upscale_preferences(void)
     g_assert_true(vivid_producer_config_load(&config));
     g_assert_cmpint(config.video_upscale, ==, 3);
     g_assert_cmpint(config.scene_video_upscale, ==, 4);
-    g_assert_cmpint(config.scene_image_upscale, ==, 2);
+    g_assert_cmpint(config.scene_image_upscale, ==, 4);
     route = config;
     vivid_display_prefs_apply_upscale(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
     g_assert_cmpint(route.video_upscale, ==, 4);
     g_assert_cmpint(route.scene_video_upscale, ==, 3);
-    g_assert_cmpint(route.scene_image_upscale, ==, 2);
+    g_assert_cmpint(route.scene_image_upscale, ==, 3);
     vivid_producer_config_clear(&config);
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(root), ==, 0);

@@ -416,9 +416,8 @@ def wallpaper_update_patch(action, request, state):
         value = request.get("value")
         if key not in allowed.get(project_type, ()) or "value" not in request:
             raise ValueError("Invalid upscaling preference")
-        maximum = 2 if key == SCENE_IMAGE_UPSCALE else 4
-        if value is not None and (type(value) is not int or not 0 <= value <= maximum):
-            raise ValueError(f"Upscaling must be null or an integer from 0 to {maximum}")
+        if value is not None and (type(value) is not int or not 0 <= value <= 4):
+            raise ValueError("Upscaling must be null or an integer from 0 to 4")
         projects = per_output_projects(state).copy()
         entry = json_object(projects.get(display_key)).copy()
         saved = saved_projects(entry).copy()
