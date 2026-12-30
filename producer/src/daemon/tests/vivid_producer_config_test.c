@@ -74,8 +74,11 @@ test_display_project(void)
 static void
 test_upscale_preferences(void)
 {
+    g_autofree gchar* root = g_dir_make_tmp("vivid-upscale-XXXXXX", NULL);
+    g_assert_nonnull(root);
+    g_autofree gchar* path = g_build_filename(root, "config.json", NULL);
     VividProducerConfig config;
-    vivid_producer_config_init(&config, NULL);
+    vivid_producer_config_init(&config, path);
     g_assert_cmpint(config.video_upscale, ==, 0);
     g_assert_cmpint(config.scene_video_upscale, ==, 0);
     g_assert_cmpint(config.scene_image_upscale, ==, 0);
@@ -97,7 +100,29 @@ test_upscale_preferences(void)
     g_assert_cmpint(json_object_get_int_member(global, "video-upscale"), ==, 1);
     g_assert_cmpint(json_object_get_int_member(global, "scene-video-upscale"), ==, 2);
     g_assert_cmpint(json_object_get_int_member(global, "scene-image-upscale"), ==, 1);
+
+    g_autoptr(JsonNode) restore = json_from_string(
+        "{\"video-upscale\":3,\"scene-video-upscale\":4,\"scene-image-upscale\":4,"
+        "\"per-output-projects\":{\"DP-1\":{\"project-path\":\"one\",\"saved-projects\":{"
+        "\"one\":{\"video-upscale\":4,\"scene-video-upscale\":3,\"scene-image-upscale\":3}"
+        "}}}}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(restore), &changes, NULL));
+    g_assert_false(changes.rebind_outputs);
+    g_assert_true(vivid_producer_config_save(&config));
+    vivid_producer_config_reset_defaults(&config);
+    g_assert_true(vivid_producer_config_load(&config));
+    g_assert_cmpint(config.video_upscale, ==, 3);
+    g_assert_cmpint(config.scene_video_upscale, ==, 4);
+    g_assert_cmpint(config.scene_image_upscale, ==, 2);
+    route = config;
+    vivid_display_prefs_apply_upscale(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
+    g_assert_cmpint(route.video_upscale, ==, 4);
+    g_assert_cmpint(route.scene_video_upscale, ==, 3);
+    g_assert_cmpint(route.scene_image_upscale, ==, 2);
     vivid_producer_config_clear(&config);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
 }
 
 static void

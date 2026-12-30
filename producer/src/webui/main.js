@@ -189,11 +189,21 @@ const TRANSLATIONS = {
     'setting.video-upscale.name': 'Video upscaling',
     'setting.scene-video-upscale.name': 'Scene video textures',
     'setting.scene-image-upscale.name': 'Scene images (experimental)',
-    'setting.video-upscale.note': 'Enhance magnified content on the GPU. M uses more GPU time and memory.',
+    'setting.video-upscale.note': 'Soft restore smooths edges. Standard restore emphasizes lines. Both use more GPU time.',
     'settingOption.upscale.0': 'Off',
     'upscale.title': 'Super resolution',
+    'upscale.enlarged': 'Active · {model} ×2',
+    'upscale.native': 'Active · {restore} only',
+    'upscale.soft': 'Soft restore',
+    'upscale.standard': 'Standard restore',
+    'upscale.skipped': 'Original video · Below the ×2 activation threshold.',
+    'upscale.mixed': '{count} video textures also use native-size restoration.',
+    'upscale.original': '{count} video textures are below the ×2 activation threshold.',
+    'upscale.none': 'No compatible video textures in this scene.',
+    'upscale.memory': 'GPU memory allocation failed. The affected video keeps its original pixels.',
+    'upscale.failed': 'Vulkan error {code}. The affected video keeps its original pixels.',
     'upscale.inherit': 'Global',
-    'upscale.note': 'Applies above 1.2× magnification. Try S first on slower GPUs.',
+    'upscale.note': 'Video restoration also runs at native size. The ×2 pass runs only when both dimensions are enlarged by more than 20%.',
     'setting.content-fit.name': 'Fit Mode',
     'setting.content-fit.note': 'Wallpaper scaling on the monitor',
     'setting.current-config-display-key.name': 'Configuring Display',
@@ -403,11 +413,23 @@ const TRANSLATIONS = {
     'setting.video-upscale.name': '视频壁纸超分',
     'setting.scene-video-upscale.name': '场景视频纹理超分',
     'setting.scene-image-upscale.name': '场景图片超分（实验性）',
-    'setting.video-upscale.note': '用 GPU 增强放大后的画面。M 模型需要更多算力和显存。',
+    'setting.video-upscale.note': '轻度修复让边缘更柔和，标准修复更突出线条。两档都会增加 GPU 负载。',
     'settingOption.upscale.0': '关闭',
+    'settingOption.upscale.3': 'Anime4K M（轻度修复）',
+    'settingOption.upscale.4': 'Anime4K M（标准修复）',
     'upscale.title': '超分辨率',
+    'upscale.enlarged': '生效中 · {model} ×2',
+    'upscale.native': '生效中 · 仅{restore}',
+    'upscale.soft': '轻度修复',
+    'upscale.standard': '标准修复',
+    'upscale.skipped': '未达到放大条件，当前保留原画。',
+    'upscale.mixed': '另有 {count} 个视频纹理仅执行修复。',
+    'upscale.original': '另有 {count} 个视频纹理未达到放大条件。',
+    'upscale.none': '当前场景没有可处理的视频纹理。',
+    'upscale.memory': '显存分配失败，受影响的视频保留原画。',
+    'upscale.failed': 'Vulkan 错误 {code}，受影响的视频保留原画。',
     'upscale.inherit': '跟随全局',
-    'upscale.note': '仅对放大超过 20% 的兼容素材生效。建议先试 S，卡顿时关闭。',
+    'upscale.note': '视频修复在原尺寸下也会生效。仅当宽和高都放大超过 20% 时，才执行 ×2 超分。',
     'setting.content-fit.name': '适配模式',
     'setting.content-fit.note': '壁纸在显示器上的缩放方式',
     'setting.current-config-display-key.name': '当前配置的显示器',
@@ -738,6 +760,10 @@ async function checkRendererStatus() {
   try {
     const response = await requestJson('/api/renderer-status', {cache: 'no-store'});
     reportRendererErrors(selection, response.errors);
+    if (selection === app.selectionRequest) {
+      app.state['renderer-upscaling'] = response.upscaling ?? {};
+      updateUpscaleStatus();
+    }
     app.statusError = '';
   } catch (error) {
     if (selection !== app.selectionRequest)
@@ -902,14 +928,22 @@ function applyGfxQualityPreset(name) {
   sendConfigPatch(bundle);
 }
 
+const UPSCALE_OPTIONS = [['0', 'Off'], ['1', 'Anime4K S ×2'], ['2', 'Anime4K M ×2']];
+const VIDEO_UPSCALE_OPTIONS = [
+  ...UPSCALE_OPTIONS, ['3', 'Anime4K M (Soft restore)'], ['4', 'Anime4K M (Standard restore)'],
+];
 const UPSCALE_SETTINGS = [
-  {key: 'video-upscale', name: 'Video upscaling', note: 'M uses more GPU time and memory.'},
+  {key: 'video-upscale', name: 'Video upscaling', note: 'Video restoration uses more GPU time.'},
   {key: 'scene-video-upscale', name: 'Scene video textures'},
   {key: 'scene-image-upscale', name: 'Scene images (experimental)'},
 ].map(setting => ({
   ...setting, section: 'playback', type: 'select', valueType: 'integer', defaultValue: 0,
-  afterSave: renderInspector,
-  optionKey: 'upscale', options: [['0', 'Off'], ['1', 'Anime4K S ×2'], ['2', 'Anime4K M ×2']],
+  afterSave() {
+    renderInspector();
+    window.setTimeout(checkRendererStatus, 350);
+  },
+  optionKey: 'upscale',
+  options: setting.key === 'scene-image-upscale' ? UPSCALE_OPTIONS : VIDEO_UPSCALE_OPTIONS,
 }));
 
 const SETTINGS = [
@@ -2037,6 +2071,8 @@ function scheduleConfigPatch(definition, value) {
 function createSettingRow(definition) {
   const row = document.createElement('label');
   row.className = 'setting-row';
+  if (definition.optionKey === 'upscale')
+    row.classList.add('upscale-setting');
 
   const label = document.createElement('span');
   label.className = 'setting-label';
@@ -3256,6 +3292,48 @@ function updateInspectorPanelState() {
     dom.inspectorBackButton.style.display = '';
 }
 
+function updateUpscaleStatus() {
+  const label = dom.inspectorProperties.querySelector('.upscale-status');
+  const project = app.selectedProject;
+  if (!label || !project)
+    return;
+  const displayKey = wallpaperTargetDisplayKey();
+  const entry = app.state['renderer-upscaling']?.[displayKey];
+  const key = project.type === 'scene' ? 'scene-video-upscale' : 'video-upscale';
+  const mode = savedProjectsForDisplay(displayKey)[project.path]?.[key] ?? app.global[key];
+  const status = entry?.video;
+  // A worker can still be presenting the previous project or mode. Only
+  // describe delivered frames matching the visible controls.
+  if (!mode || entry?.projectPath !== project.path || status?.mode !== mode) {
+    label.textContent = '';
+    return;
+  }
+
+  const messages = [];
+  const restore = mode >= 3 ? t(mode === 3 ? 'upscale.soft' : 'upscale.standard') : '';
+  if (status.upscaled) {
+    const model = restore ? restore + ' + M' : mode === 1 ? 'S' : 'M';
+    messages.push(t('upscale.enlarged', {model}));
+  }
+  if (status.restored) {
+    messages.push(status.upscaled ? t('upscale.mixed', {count: status.restored})
+                                  : t('upscale.native', {restore}));
+  }
+  if (status.skipped) {
+    messages.push(status.upscaled ? t('upscale.original', {count: status.skipped})
+                                  : t('upscale.skipped'));
+  }
+  if (status.error) {
+    const VK_ERROR_OUT_OF_DEVICE_MEMORY = -2;
+    messages.push(status.error === VK_ERROR_OUT_OF_DEVICE_MEMORY
+      ? t('upscale.memory') : t('upscale.failed', {code: status.error}));
+  }
+  label.classList.toggle('has-error', Boolean(status.error));
+  const text = messages.join(' ') || t('upscale.none');
+  if (label.textContent !== text)
+    label.textContent = text;
+}
+
 async function saveUpscaleOverride(displayKey, project, key, control) {
   const request = app.selectionRequest;
   const value = control.value === '' ? null : Number(control.value);
@@ -3277,8 +3355,11 @@ async function saveUpscaleOverride(displayKey, project, key, control) {
     entry['saved-projects'] = {...saved, [project.path]: updated};
     delete entry.savedProjects;
     updateStateOutput();
-    if (current())
+    if (current()) {
       setLocalizedStatus('status.propertiesApplied', 'ok');
+      updateUpscaleStatus();
+      window.setTimeout(checkRendererStatus, 350);
+    }
   } catch (error) {
     if (current()) {
       renderInspector();
@@ -3295,7 +3376,7 @@ function appendUpscaleControls(project) {
     return false;
   const saved = savedProjectsForDisplay(displayKey)[project.path];
   const group = document.createElement('section');
-  group.className = 'property-group';
+  group.className = 'property-group upscale-group';
   const heading = document.createElement('div');
   heading.className = 'property-group-title';
   heading.textContent = t('upscale.title');
@@ -3324,12 +3405,19 @@ function appendUpscaleControls(project) {
     wrapper.append(control);
     row.append(name, wrapper);
     group.append(row);
+    if (setting.key.endsWith('video-upscale')) {
+      const status = document.createElement('div');
+      status.className = 'upscale-status';
+      status.setAttribute('role', 'status');
+      group.append(status);
+    }
   }
   const note = document.createElement('div');
   note.className = 'property-note';
   note.textContent = t('upscale.note');
   group.append(note);
   dom.inspectorProperties.append(group);
+  updateUpscaleStatus();
   return true;
 }
 
@@ -3457,6 +3545,8 @@ async function selectProject(project, {openInspector = false} = {}) {
     if (!ownsWallpaperSelection(request, displayKey, project))
       return;
     setLocalizedStatus('status.wallpaperSelected', 'ok');
+    if (app.inspectorOpen)
+      checkRendererStatus();
     populateSettings();
     if (!app.global['scene-assets-directory'])
       await refreshSceneAssets(app.assetRequest, false, false);

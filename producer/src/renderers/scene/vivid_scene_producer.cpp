@@ -102,6 +102,7 @@ struct _VividSceneProducer
     int antialiasing { 1 };
     int texture_resolution { 0 };
     int video_upscale {};
+    VividVideoUpscaleStatus upscale_status {};
     int image_upscale {};
     bool use_library_shaders { false };
     bool active_library_shaders { false };
@@ -1212,6 +1213,8 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
                                         frame->id(),
                                         *out_frame);
     out_frame->render_sequence = swapchain->presentedSequence();
+    const auto& state = frame->video_upscale;
+    self->upscale_status = { state.mode, state.upscaled, state.restored, state.skipped, state.error };
     /*
      * Pipelined offscreen rendering publishes the slot before its GPU work has
      * completed and stashes the exported acquire sync-file with the slot. When
@@ -1221,6 +1224,12 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     out_frame->acquire_sync_fd = swapchain->takeAcquireFd(
         static_cast<std::size_t>(frame->id()));
     return TRUE;
+}
+
+VividVideoUpscaleStatus
+vivid_scene_producer_upscale_status(const VividSceneProducer* self)
+{
+    return self->upscale_status;
 }
 
 void

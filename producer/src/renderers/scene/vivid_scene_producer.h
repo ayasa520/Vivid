@@ -9,6 +9,7 @@
 
 #include "../../graphics/vivid_gpu_devices.h"
 #include "../../renderer_api/vivid_producer_buffer.h"
+#include "../../renderer_api/vivid_upscale_status.h"
 #include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
@@ -85,6 +86,7 @@ void                 vivid_scene_producer_free(VividSceneProducer* self);
 /* Stage the library for the next project load. NULL enables discovery
  * from the project path, while an empty path disables shared files. */
 void vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image);
+VividVideoUpscaleStatus vivid_scene_producer_upscale_status(const VividSceneProducer* self);
 void vivid_scene_producer_set_assets(VividSceneProducer* self,
                                      gboolean use_library_shaders,
                                      const gchar* assets_directory);

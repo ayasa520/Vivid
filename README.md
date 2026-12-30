@@ -61,12 +61,26 @@ videos and experimental scene images. The gear on a wallpaper card overrides
 each default for that display and wallpaper. Choose Global to remove the override.
 All three settings default to off.
 
-Vivid runs [Anime4K](https://github.com/bloc97/Anime4K) CNN ×2 on Vulkan when
-magnification exceeds 1.2× on both axes. Try S first. M requires more GPU time
-and memory. If allocation fails Vivid tries the smaller model or the original
-image. Scene enhancement targets recognized primary color textures on
-orthographic image layers. Text, particles and render targets keep their normal
-rendering paths. Reduced texture resolution disables static image enhancement.
+[Anime4K](https://github.com/bloc97/Anime4K) S and M run the ×2 upscaler
+when both dimensions are enlarged by more than 20%. S uses less GPU time.
+Video wallpapers and embedded scene videos also offer two restoration modes.
+
+- Soft restore uses Restore CNN Soft M for softer edges.
+- Standard restore uses Restore CNN M for more pronounced lines.
+
+Both modes restore the video at its original resolution. They add Upscale CNN M
+×2 when the enlargement threshold is met. Native-size and downscaled playback
+run restoration alone. Restoration adds GPU work, especially for high-resolution
+videos.
+
+The wallpaper inspector shows which operations are active. Vivid reuses GPU
+memory across horizontal bands and retries with narrower bands if scratch
+allocation fails. If the selected model cannot run, Vivid keeps the original
+video and displays the reason in the inspector.
+
+Scene image enhancement targets recognized primary color textures on orthographic
+image layers. Text, particles and render targets keep their normal rendering
+paths. Reduced texture resolution disables static image enhancement.
 
 ### Flatpak producer
 

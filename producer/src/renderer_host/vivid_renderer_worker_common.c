@@ -462,6 +462,7 @@ vivid_renderer_worker_common_publish_pool(
     }
     g_mutex_lock(&common->release_lock);
     common->pool_generation = generation;
+    common->reported_upscale = (VividVideoUpscaleStatus){0};
     common->pool_buffer_count = pool->n_buffers;
     memset(common->buffer_release_points,
            0,
@@ -513,6 +514,35 @@ create_signaled_sync_file(VividRendererWorkerCommon* common,
         return FALSE;
     }
     return TRUE;
+}
+
+void
+vivid_renderer_worker_common_report_upscale(VividRendererWorkerCommon* common,
+                                            VividVideoUpscaleStatus state)
+{
+    /* Only the frame thread publishes these snapshots. Never block delivery
+     * or restart a worker on an optional state notification during quiesce. */
+    const VividVideoUpscaleStatus previous = common->reported_upscale;
+    if (state.mode == previous.mode && state.upscaled == previous.upscaled &&
+        state.restored == previous.restored && state.skipped == previous.skipped &&
+        state.error == previous.error)
+        return;
+
+    guint8 payload[VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES + 256] = {0};
+    const gint length = g_snprintf(
+        (gchar*)payload + VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES, 256,
+        "{\"video-upscale\":{\"mode\":%d,\"upscaled\":%u,\"restored\":%u,"
+        "\"skipped\":%u,\"error\":%d}}",
+        state.mode, state.upscaled, state.restored, state.skipped, state.error);
+    if (length < 0 || length >= 256)
+        return;
+    vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_STATE_CHANGED_CLEAR_ALPHA_OFFSET, 1.0f);
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_STATE_CHANGED_STATE_JSON_LENGTH_OFFSET,
+                                  (guint32)length);
+    if (vivid_renderer_host_publish_borrowed(common->host, VIVID_RENDERER_MSG_STATE_CHANGED, 0,
+                                              payload, VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES + length,
+                                              NULL, 0, NULL))
+        common->reported_upscale = state;
 }
 
 gboolean

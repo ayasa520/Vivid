@@ -522,9 +522,9 @@ vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerC
     if (!JSON_NODE_HOLDS_OBJECT(node))
         return;
     JsonObject* entry = json_node_get_object(node);
-    config->video_upscale = json_get_int_clamped(entry, "video-upscale", config->video_upscale, 0, 2);
+    config->video_upscale = json_get_int_clamped(entry, "video-upscale", config->video_upscale, 0, 4);
     config->scene_video_upscale =
-        json_get_int_clamped(entry, "scene-video-upscale", config->scene_video_upscale, 0, 2);
+        json_get_int_clamped(entry, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
         json_get_int_clamped(entry, "scene-image-upscale", config->scene_image_upscale, 0, 2);
 }
@@ -1028,9 +1028,9 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->gfx_texture_resolution =
         json_get_int_clamped(global, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->video_upscale =
-        json_get_int_clamped(global, "video-upscale", config->video_upscale, 0, 2);
+        json_get_int_clamped(global, "video-upscale", config->video_upscale, 0, 4);
     config->scene_video_upscale =
-        json_get_int_clamped(global, "scene-video-upscale", config->scene_video_upscale, 0, 2);
+        json_get_int_clamped(global, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
         json_get_int_clamped(global, "scene-image-upscale", config->scene_image_upscale, 0, 2);
     load_scene_assets(config, global);
@@ -1279,9 +1279,9 @@ apply_set_state_payload(VividProducerConfig* config,
     config->gfx_texture_resolution =
         json_get_int_clamped(payload, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->video_upscale =
-        json_get_int_clamped(payload, "video-upscale", config->video_upscale, 0, 2);
+        json_get_int_clamped(payload, "video-upscale", config->video_upscale, 0, 4);
     config->scene_video_upscale =
-        json_get_int_clamped(payload, "scene-video-upscale", config->scene_video_upscale, 0, 2);
+        json_get_int_clamped(payload, "scene-video-upscale", config->scene_video_upscale, 0, 4);
     config->scene_image_upscale =
         json_get_int_clamped(payload, "scene-image-upscale", config->scene_image_upscale, 0, 2);
     load_scene_assets(config, payload);

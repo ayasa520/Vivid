@@ -235,6 +235,8 @@ const gchar* vivid_producer_renderer_startup_error(
     VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_runtime_error(
     VividProducerRenderer* renderer);
+JsonObject* vivid_producer_renderer_video_upscale_status(
+    VividProducerRenderer* renderer);
 const GPtrArray* vivid_producer_renderer_scene_errors(
     VividProducerRenderer* renderer);
 void vivid_producer_renderer_clear_startup_error(

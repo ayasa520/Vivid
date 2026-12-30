@@ -81,7 +81,7 @@ bool apply_settings_json(VideoWorker* worker, const char* json, GError** error)
     int content_fit = worker->content_fit;
     bool looping = worker->looping;
     if (!json_int_member(object, "fps", fps) ||
-        !json_int_member(object, "video-upscale", upscale) || upscale < 0 || upscale > 2 ||
+        !json_int_member(object, "video-upscale", upscale) || upscale < 0 || upscale > 4 ||
         !json_int_member(object, "content-fit", content_fit) ||
         !json_bool_member(object, "loop", looping) ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3) {
@@ -276,6 +276,7 @@ gpointer video_frame_thread(gpointer user_data)
         const gint64 now = g_get_monotonic_time();
         const int fps = worker->fps;
         const gboolean ready = vivid_video_producer_next_frame(worker->producer, &frame);
+        const auto upscale = vivid_video_producer_upscale_status(worker->producer);
         g_mutex_unlock(&worker->backend_lock);
         if (!ready)
             continue;
@@ -301,6 +302,7 @@ gpointer video_frame_thread(gpointer user_data)
             vivid_renderer_frame_pump_stop(&worker->pump);
             break;
         }
+        vivid_renderer_worker_common_report_upscale(&worker->common, upscale);
     }
     return nullptr;
 }

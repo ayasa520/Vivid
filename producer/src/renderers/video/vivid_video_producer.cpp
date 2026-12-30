@@ -1203,15 +1203,11 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
     }
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
-    self->vulkan.prepare_upscale(src_width, src_height, self->vulkan.target_format, self->fill_mode);
+    if (!self->vulkan.prepare_rgba_upload(src_width, src_height, self->fill_mode,
+            [&](VkDeviceSize bytes) { return self->vulkan.ensure_cuda_buffer(source, bytes); }))
+        return false;
     int dst_width = self->vulkan.upscale ? src_width : static_cast<int>(self->width);
     int dst_height = self->vulkan.upscale ? src_height : static_cast<int>(self->height);
-    const auto rgba_size = static_cast<VkDeviceSize>(dst_width) * dst_height * 4u;
-    if (transfer && transfer->size != rgba_size)
-        vkQueueWaitIdle(self->vulkan.graphics_queue);
-    if (!self->vulkan.ensure_cuda_buffer(source, rgba_size))
-        return false;
-
     CUdeviceptr rgba_ptr = transfer->address;
     int rgba_pitch = dst_width * 4;
     VideoFitParameters fit = compute_video_fit_parameters(
@@ -1485,6 +1481,24 @@ vivid_video_producer_set_upscale(VividVideoProducer* self, int mode)
         self->vulkan.upscale_mode = mode;
         self->frame_requested = true;
     }
+}
+
+VividVideoUpscaleStatus
+vivid_video_producer_upscale_status(const VividVideoProducer* self)
+{
+    const auto& backend = self->vulkan;
+    VividVideoUpscaleStatus state {};
+    state.mode = backend.upscale_request.mode;
+    state.error = backend.upscale_error;
+    if (state.mode && !state.error) {
+        if (!backend.upscale)
+            state.skipped = 1;
+        else if (backend.upscale->Scale() == 2)
+            state.upscaled = 1;
+        else
+            state.restored = 1;
+    }
+    return state;
 }
 
 void

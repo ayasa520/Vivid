@@ -9,6 +9,7 @@
 
 #include "../../graphics/vivid_gpu_devices.h"
 #include "../../renderer_api/vivid_producer_buffer.h"
+#include "../../renderer_api/vivid_upscale_status.h"
 
 #include <glib.h>
 
@@ -80,6 +81,7 @@ void vivid_video_producer_set_audio_state(VividVideoProducer* self,
                                            gboolean             muted,
                                            gdouble              volume);
 void vivid_video_producer_set_upscale(VividVideoProducer* self, int mode);
+VividVideoUpscaleStatus vivid_video_producer_upscale_status(const VividVideoProducer* self);
 void vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing);
 void vivid_video_producer_set_looping(VividVideoProducer* self, gboolean looping);
 

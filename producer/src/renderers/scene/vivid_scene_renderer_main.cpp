@@ -127,7 +127,7 @@ bool apply_settings_json(SceneWorker* worker,
         !json_int_member(object, "gfx-texture-resolution", gfx_texture_resolution) ||
         !json_int_member(object, "scene-video-upscale", video_upscale) ||
         !json_int_member(object, "scene-image-upscale", image_upscale) ||
-        video_upscale < 0 || video_upscale > 2 || image_upscale < 0 || image_upscale > 2 ||
+        video_upscale < 0 || video_upscale > 4 || image_upscale < 0 || image_upscale > 2 ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3 ||
         gfx_volumetrics < 0 || gfx_volumetrics > 4 ||
         gfx_shadows < 0 || gfx_shadows > 4 ||
@@ -394,6 +394,7 @@ gpointer scene_frame_thread(gpointer user_data)
         g_mutex_lock(&worker->backend_lock);
         const gboolean ready =
             vivid_scene_producer_next_frame(worker->producer, &frame);
+        const auto upscale = vivid_scene_producer_upscale_status(worker->producer);
         g_mutex_unlock(&worker->backend_lock);
         if (ready) {
             g_autoptr(GError) error = nullptr;
@@ -408,6 +409,7 @@ gpointer scene_frame_thread(gpointer user_data)
                 vivid_renderer_frame_pump_stop(&worker->pump);
                 break;
             }
+            vivid_renderer_worker_common_report_upscale(&worker->common, upscale);
         }
     }
     return nullptr;

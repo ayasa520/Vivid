@@ -243,6 +243,8 @@ struct VividVideoVulkanBackend
                 uint32_t height,
                 const VividVideoVulkanExportRequest& request);
     void release_output();
+    void release_staging_buffer();
+    VkResult ensure_staging_buffer(VkDeviceSize bytes);
     void reset();
 
     VividVideoVulkanExportImage& in_progress_image();
@@ -254,7 +256,7 @@ struct VividVideoVulkanBackend
     guint64 drm_modifier() const { return target_modifier; }
 
 #ifdef WP_VIDEO_HAS_CUDA
-    bool ensure_cuda_buffer(const wallpaper::video::CudaFrame& frame, VkDeviceSize size);
+    VkResult ensure_cuda_buffer(const wallpaper::video::CudaFrame& frame, VkDeviceSize size);
 
     /*
      * Async CUDA/Vulkan ordering helpers. ensure_cuda_sync_interop() may fail
@@ -280,7 +282,26 @@ struct VividVideoVulkanBackend
         bool operator==(const UpscaleRequest&) const = default;
     } upscale_request {};
     std::shared_ptr<wallpaper::video::Upscale> upscale;
+    VkResult upscale_error { VK_SUCCESS };
     void prepare_upscale(uint32_t width, uint32_t height, VkFormat format, VideoFillMode fit);
+    void skip_upscale(VkResult error);
+    // CUDA and the CPU converter both need a native-size input when a
+    // filter runs. On allocation failure release the filter and retry this
+    // same frame through the normal output-size conversion path.
+    template <typename Allocate>
+    bool prepare_rgba_upload(uint32_t width, uint32_t height, VideoFillMode fit, Allocate allocate)
+    {
+        prepare_upscale(width, height, target_format, fit);
+        if (upscale) {
+            const auto status = allocate(static_cast<VkDeviceSize>(width) * height * 4);
+            if (status == VK_SUCCESS)
+                return true;
+            skip_upscale(status);
+        }
+        const auto& target = in_progress_image();
+        return allocate(static_cast<VkDeviceSize>(target.width) * target.height * 4) == VK_SUCCESS;
+    }
+
     void blit_upscaled(VkCommandBuffer cmd);
     bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
     bool submit_software_frame(wallpaper::video::FrameFormat& format,

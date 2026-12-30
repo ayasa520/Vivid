@@ -1262,6 +1262,33 @@ h2 {
   gap: 8px;
 }
 
+.upscale-group .property-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.upscale-setting .custom-select-trigger-text,
+.upscale-group .custom-select-trigger-text {
+  white-space: normal;
+  text-wrap: balance;
+}
+
+.upscale-status {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.upscale-status:empty {
+  display: none;
+}
+
+.upscale-status.has-error {
+  border-left: 3px solid var(--warning);
+  background: var(--warning-20);
+  padding: 6px 10px;
+}
+
 .property-group.is-hidden {
   display: none;
 }

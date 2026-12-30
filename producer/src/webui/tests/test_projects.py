@@ -130,6 +130,19 @@ class WallpaperSettingsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             webui.wallpaper_update_patch("upscale", {**request, "key": "video-upscale"}, state)
 
+    def test_restore_modes_are_only_available_for_video(self):
+        state = {"global": {}, "outputs": [{"displayKey": "panel"}]}
+        for kind, key in (("video", "video-upscale"), ("scene", "scene-video-upscale")):
+            request = {"displayKey": "panel", "projectPath": "/lake", "projectType": kind,
+                       "key": key}
+            for value in (3, 4):
+                patch = webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
+                saved = patch[webui.PER_OUTPUT_PROJECTS]["panel"]["saved-projects"]["/lake"]
+                self.assertEqual(saved[key], value)
+            for value in (True, -1, 5, "3", 3.0):
+                with self.assertRaises(ValueError):
+                    webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
+
     def test_renderer_error_reaches_wallpaper_selection(self):
         def response(opcode, request, **fields):
             fields[webui.J["CONTROL_ENVELOPE"]["requestId"]] = request

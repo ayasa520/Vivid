@@ -416,8 +416,9 @@ def wallpaper_update_patch(action, request, state):
         value = request.get("value")
         if key not in allowed.get(project_type, ()) or "value" not in request:
             raise ValueError("Invalid upscaling preference")
-        if value is not None and (type(value) is not int or value not in (0, 1, 2)):
-            raise ValueError("Upscaling must be null, 0, 1 or 2")
+        maximum = 2 if key == SCENE_IMAGE_UPSCALE else 4
+        if value is not None and (type(value) is not int or not 0 <= value <= maximum):
+            raise ValueError(f"Upscaling must be null or an integer from 0 to {maximum}")
         projects = per_output_projects(state).copy()
         entry = json_object(projects.get(display_key)).copy()
         saved = saved_projects(entry).copy()
@@ -996,8 +997,9 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             try:
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE,
                                            {J["CONTROL_ENVELOPE"]["statusOnly"]: True})
-                errors = response_payload(control).get("renderer-errors", [])
-                self._send_json(200, {"ok": True, "errors": errors})
+                state = response_payload(control)
+                self._send_json(200, {"ok": True, "errors": state.get("renderer-errors", []),
+                                      "upscaling": state.get("renderer-upscaling", {})})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
             return

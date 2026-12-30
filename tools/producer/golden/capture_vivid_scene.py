@@ -625,7 +625,7 @@ def build_parser():
     parser.add_argument("--shadows", type=int, choices=range(5), default=2)
     parser.add_argument("--postprocessing", type=int, choices=range(4), default=1)
     parser.add_argument("--antialiasing", type=int, choices=range(4), default=1)
-    parser.add_argument("--video-upscale", type=int, choices=range(3), default=0)
+    parser.add_argument("--video-upscale", type=int, choices=range(5), default=0)
     parser.add_argument("--image-upscale", type=int, choices=range(3), default=0)
     parser.add_argument("--texture-resolution", type=int, choices=range(3), default=0)
     parser.add_argument("--shader-source", choices=("builtin", "library"), default="builtin",
