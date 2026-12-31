@@ -17,7 +17,6 @@ export const workshopStrings = {
     'workshop.browser': 'Open in browser',
     'workshop.configure': 'Library settings',
     'workshop.hint': 'Click Subscribe on the item page in Steam. Vivid will detect the wallpaper after Steam downloads it.',
-    'workshop.waiting': 'Confirm the subscription in Steam. Vivid is checking your library for the download.',
     'workshop.noLibrary': 'After subscribing in Steam, add the Steam library containing Wallpaper Engine in Settings.',
     'workshop.error.failed': 'Unable to load the Workshop. Please try again.',
     'workshop.installed': 'Installed',
@@ -46,7 +45,6 @@ export const workshopStrings = {
     'workshop.browser': '在浏览器中打开',
     'workshop.configure': '壁纸库设置',
     'workshop.hint': '请在 Steam 作品页点击“订阅”。下载完成后，Vivid 会自动识别这张壁纸。',
-    'workshop.waiting': '请在 Steam 中确认订阅。Vivid 正在检查壁纸是否已下载到本地。',
     'workshop.noLibrary': '在 Steam 中订阅后，请到设置中添加 Wallpaper Engine 所在的 Steam 库。',
     'workshop.error.failed': '无法加载创意工坊，请稍后重试。',
     'workshop.installed': '已安装',
@@ -209,8 +207,11 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
     byId('Library').hidden = !needsLibrary;
     byId('Apply').hidden = !installed;
     byId('Meta').textContent = metadata(selected, true);
-    byId('Status').textContent = tr(installed ? 'installed' : needsLibrary ? 'noLibrary'
-      : pending.has(selected.id) ? 'waiting' : 'hint');
+    const status = byId('Status');
+    const statusKey = installed ? 'installed' : needsLibrary ? 'noLibrary'
+      : pending.has(selected.id) ? '' : 'hint';
+    status.hidden = !statusKey;
+    status.textContent = statusKey ? tr(statusKey) : '';
   }
 
   // Let the browser dispatch the user's link immediately. It cannot tell us
