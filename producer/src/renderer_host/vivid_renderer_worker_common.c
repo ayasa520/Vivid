@@ -461,6 +461,7 @@ vivid_renderer_worker_common_publish_pool(
     }
     g_mutex_lock(&common->release_lock);
     common->pool_generation = generation;
+    common->reported_upscale = (VividFrameUpscaleStatus){0};
     common->acquire_ready = negotiation->acquire_ready;
     common->pool_buffer_count = pool->n_buffers;
     memset(common->buffer_release_points,
@@ -513,6 +514,48 @@ create_signaled_sync_file(VividRendererWorkerCommon* common,
         return FALSE;
     }
     return TRUE;
+}
+
+static gboolean
+upscale_status_equal(VividUpscaleStatus a, VividUpscaleStatus b)
+{
+    return a.mode == b.mode && a.upscaled == b.upscaled && a.restored == b.restored &&
+        a.skipped == b.skipped && a.error == b.error;
+}
+
+void
+vivid_renderer_worker_common_report_upscale(VividRendererWorkerCommon* common,
+                                            VividFrameUpscaleStatus state)
+{
+    /* Only the frame thread publishes these snapshots. Never block delivery
+     * or restart a worker on an optional state notification during quiesce. */
+    const VividUpscaleStatus video = state.video;
+    const VividUpscaleStatus image = state.image;
+    if (upscale_status_equal(video, common->reported_upscale.video) &&
+        upscale_status_equal(image, common->reported_upscale.image) &&
+        state.reduced_image_resolution == common->reported_upscale.reduced_image_resolution)
+        return;
+
+    enum { json_capacity = 384 };
+    guint8 payload[VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES + json_capacity] = {0};
+    const gint length = g_snprintf(
+        (gchar*)payload + VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES, json_capacity,
+        "{\"video-upscale\":{\"mode\":%d,\"upscaled\":%u,\"restored\":%u,"
+        "\"skipped\":%u,\"error\":%d},"
+        "\"image-upscale\":{\"mode\":%d,\"upscaled\":%u,\"restored\":%u,"
+        "\"skipped\":%u,\"error\":%d,\"reduced\":%s}}",
+        video.mode, video.upscaled, video.restored, video.skipped, video.error,
+        image.mode, image.upscaled, image.restored, image.skipped, image.error,
+        state.reduced_image_resolution ? "true" : "false");
+    if (length < 0 || length >= json_capacity)
+        return;
+    vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_STATE_CHANGED_CLEAR_ALPHA_OFFSET, 1.0f);
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_STATE_CHANGED_STATE_JSON_LENGTH_OFFSET,
+                                  (guint32)length);
+    if (vivid_renderer_host_publish_borrowed(common->host, VIVID_RENDERER_MSG_STATE_CHANGED, 0,
+                                              payload, VIVID_RENDERER_STATE_CHANGED_FIXED_BYTES + length,
+                                              NULL, 0, NULL))
+        common->reported_upscale = state;
 }
 
 gboolean

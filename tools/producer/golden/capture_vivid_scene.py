@@ -22,7 +22,7 @@ Scenario files (--scenario) pin the complete input vector as JSON; CLI flags ove
     "dt": 0.0333333, "seed": 1, "epoch": 1700000000,
     "content_fit": 1, "mute": true, "volume": 50,
     "reflections": true, "volumetrics": 2, "shadows": 2, "postprocessing": 1,
-    "antialiasing": 1, "texture_resolution": 0,
+    "antialiasing": 1, "texture_resolution": 0, "video_upscale": 0, "image_upscale": 0,
     "user_properties": {"schemecolor": "1 1 1"},
     "media_state": null,
     "pointer": [0.5, 0.5],
@@ -378,9 +378,8 @@ def load_producer_capture_settings(config_path, display_key, project):
 
     # Match producer_apply_config_to_global_renderer / producer_render_route_apply_config:
     # graphics, audio gain and GPU selection come from global configuration; the display
-    # can override content-fit and mute. Saved user properties are keyed by the requested
-    # project path, so a comparison capture must not borrow the currently selected
-    # wallpaper's properties when --project names another wallpaper.
+    # can override content-fit and mute. Both upscaling and user properties belong
+    # to the project selected for this capture, which can differ from the live wallpaper.
     config_keys = {
         "render_node": "render-device",
         "content_fit": "content-fit",
@@ -393,6 +392,8 @@ def load_producer_capture_settings(config_path, display_key, project):
         "postprocessing": "gfx-postprocessing",
         "antialiasing": "gfx-antialiasing",
         "texture_resolution": "gfx-texture-resolution",
+        "video_upscale": "scene-video-upscale",
+        "image_upscale": "scene-image-upscale",
         "shader_source": "scene-shader-source",
         "assets_directory": "scene-assets-directory",
     }
@@ -407,6 +408,10 @@ def load_producer_capture_settings(config_path, display_key, project):
         if key in display:
             settings[argument] = display[key]
     saved_project = display.get("saved-projects", {}).get(project, {})
+    for argument in ("video_upscale", "image_upscale"):
+        key = config_keys[argument]
+        if key in saved_project:
+            settings[argument] = saved_project[key]
     return settings, dict(saved_project.get("user-properties", {}))
 
 
@@ -528,6 +533,7 @@ def save_frame(buffers, frame, output):
 
 
 SCENARIO_SETTING_KEYS = (
+    "project",
     "width",
     "height",
     "fps",
@@ -540,6 +546,8 @@ SCENARIO_SETTING_KEYS = (
     "postprocessing",
     "antialiasing",
     "texture_resolution",
+    "video_upscale",
+    "image_upscale",
     "shader_source",
     "assets_directory",
 )
@@ -620,6 +628,8 @@ def build_parser():
     parser.add_argument("--shadows", type=int, choices=range(5), default=2)
     parser.add_argument("--postprocessing", type=int, choices=range(4), default=1)
     parser.add_argument("--antialiasing", type=int, choices=range(4), default=1)
+    parser.add_argument("--video-upscale", type=int, choices=range(5), default=0)
+    parser.add_argument("--image-upscale", type=int, choices=range(5), default=0)
     parser.add_argument("--texture-resolution", type=int, choices=range(3), default=0)
     parser.add_argument("--shader-source", choices=("builtin", "library"), default="builtin",
                         help="Select Vivid or resource library shaders after project overrides.")
@@ -777,10 +787,8 @@ def build_parser():
     return parser
 
 
-def main():
-    parser = build_parser()
-    args = parser.parse_args()
-
+def parse_capture_inputs(parser, argv=None):
+    args = parser.parse_args(argv)
     scenario = load_scenario(parser, args.scenario) if args.scenario else {}
     # Precedence: producer config < scenario < explicit CLI flags. argparse cannot tell an
     # explicit flag from a default, so defaults are re-installed from the lower layers and the
@@ -790,10 +798,11 @@ def main():
     if args.config:
         if not args.display_key:
             parser.error("--config requires --display-key")
-        settings, saved_properties = load_producer_capture_settings(
-            args.config, args.display_key, args.project
+        # Resolve the project before looking up its saved settings. The display's
+        # current wallpaper is the fallback only when neither input names a project.
+        layered_defaults, saved_properties = load_producer_capture_settings(
+            args.config, args.display_key, args.project or scenario.get("project")
         )
-        layered_defaults.update(settings)
     elif args.display_key:
         parser.error("--display-key requires --config")
     for key in SCENARIO_SETTING_KEYS:
@@ -804,13 +813,17 @@ def main():
     for key in ("dt", "seed", "epoch", "audio"):
         if key in scenario and scenario[key] is not None:
             layered_defaults["fixed_dt" if key == "dt" else key] = scenario[key]
-    if "project" in scenario and not args.project:
-        layered_defaults["project"] = scenario["project"]
     if layered_defaults:
         parser.set_defaults(**layered_defaults)
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
     if not args.project:
         parser.error("provide --project, a scenario 'project', or --config with --display-key")
+    return args, scenario, saved_properties
+
+
+def main():
+    parser = build_parser()
+    args, scenario, saved_properties = parse_capture_inputs(parser)
     if args.shader_source not in ("builtin", "library") or not isinstance(args.assets_directory, str):
         parser.error("invalid shader source or assets directory")
     if args.prefer_shared_assets:
@@ -1007,6 +1020,8 @@ def main():
         "postprocessing": args.postprocessing,
         "antialiasing": args.antialiasing,
         "texture_resolution": args.texture_resolution,
+        "video_upscale": args.video_upscale,
+        "image_upscale": args.image_upscale,
         "user_properties": saved_properties,
         "media_state": json.loads(args.media_state) if args.media_state else None,
         "pointer": [args.pointer_x, args.pointer_y],
@@ -1082,6 +1097,10 @@ def main():
     audio_fixture = args.audio
     manifest_frames = []
 
+    if args.video_upscale or args.image_upscale:
+        lib.vivid_scene_producer_set_upscale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.vivid_scene_producer_set_upscale.restype = None
+        lib.vivid_scene_producer_set_upscale(producer, args.video_upscale, args.image_upscale)
     if can_set_assets:
         lib.vivid_scene_producer_set_assets(
             producer, args.shader_source == "library",

@@ -579,6 +579,21 @@ camel = "gfxTextureResolution"
 type = "int"
 
 [[config-keys.members]]
+kebab = "video-upscale"
+camel = "videoUpscale"
+type = "int"
+
+[[config-keys.members]]
+kebab = "scene-video-upscale"
+camel = "sceneVideoUpscale"
+type = "int"
+
+[[config-keys.members]]
+kebab = "scene-image-upscale"
+camel = "sceneImageUpscale"
+type = "int"
+
+[[config-keys.members]]
 kebab = "scene-shader-source"
 camel = "sceneShaderSource"
 type = "string"

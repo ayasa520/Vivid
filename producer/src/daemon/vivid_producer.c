@@ -831,9 +831,10 @@ build_outputs_json_array(Producer* producer)
 }
 
 static void
-add_renderer_errors(Producer* producer, JsonObject* object)
+add_renderer_status(Producer* producer, JsonObject* object)
 {
     JsonArray* errors = json_array_new();
+    JsonObject* upscales = json_object_new();
     for (guint i = 0; producer->routes && i < producer->routes->len; ++i) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
         if (!route || !route->renderer || !route->outputs->len ||
@@ -848,10 +849,19 @@ add_renderer_errors(Producer* producer, JsonObject* object)
             json_array_add_string_element(errors, message);
             continue;
         }
+        const gchar* project = vivid_producer_renderer_project_path(route->renderer);
+        g_autoptr(JsonObject) status = vivid_producer_renderer_dup_upscale_status(route->renderer);
+        if (status)
+            json_object_set_string_member(status, "projectPath", project);
+        for (guint j = 0; status && j < route->outputs->len; ++j) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            if (!output->display_key || !*output->display_key)
+                continue;
+            json_object_set_object_member(upscales, output->display_key, json_object_ref(status));
+        }
         const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
         if (!details || !details->len)
             continue;
-        const gchar* project = vivid_producer_renderer_project_path(route->renderer);
         g_autofree gchar* name = project && *project ? g_path_get_basename(project) : NULL;
         for (guint j = 0; j < details->len && json_array_get_length(errors) < 8; ++j) {
             g_autofree gchar* message = g_strdup_printf(
@@ -861,6 +871,7 @@ add_renderer_errors(Producer* producer, JsonObject* object)
         }
     }
     json_object_set_array_member(object, "renderer-errors", errors);
+    json_object_set_object_member(object, "renderer-upscaling", upscales);
 }
 
 static gchar*
@@ -871,13 +882,13 @@ build_control_state_json(Producer* producer, gboolean status_only)
      * or enumerating GPUs on each request. */
     if (status_only) {
         g_autoptr(JsonObject) status = json_object_new();
-        add_renderer_errors(producer, status);
+        add_renderer_status(producer, status);
         g_autoptr(JsonNode) node = json_node_init_object(json_node_alloc(), status);
         return json_to_string(node, FALSE);
     }
     g_autoptr(JsonNode) root = vivid_producer_config_snapshot(&producer->config);
     JsonObject* object = json_node_get_object(root);
-    add_renderer_errors(producer, object);
+    add_renderer_status(producer, object);
     const VividProducerConfig* config = &producer->config;
     const VividDisplayPrefs* prefs = vivid_producer_config_display_prefs(
         config, config->current_config_display_key);
@@ -4107,6 +4118,7 @@ producer_configure_renderer(Producer* producer,
         config.mute = vivid_json_get_boolean(prefs->project, "mute", config.mute);
     config.mute |= producer->policy_muted;
 
+    vivid_display_prefs_apply_upscale(prefs, &config);
     g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
     vivid_producer_renderer_apply_config(renderer, &config,
                                           vivid_display_prefs_project_path(prefs),

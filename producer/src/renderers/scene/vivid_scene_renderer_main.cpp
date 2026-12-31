@@ -37,6 +37,8 @@ struct SceneWorker {
     int gfx_postprocessing { 1 };
     int gfx_antialiasing { 1 };
     int gfx_texture_resolution { 0 };
+    int video_upscale {};
+    int image_upscale {};
     bool use_library_shaders { false };
     std::optional<std::string> assets_directory;
 };
@@ -96,6 +98,8 @@ bool apply_settings_json(SceneWorker* worker,
     int gfx_postprocessing = worker->gfx_postprocessing;
     int gfx_antialiasing = worker->gfx_antialiasing;
     int gfx_texture_resolution = worker->gfx_texture_resolution;
+    int video_upscale = worker->video_upscale;
+    int image_upscale = worker->image_upscale;
     auto* source = json_object_get_member(object, "scene-shader-source");
     auto* directory = json_object_get_member(object, "scene-assets-directory");
     if (source && (!JSON_NODE_HOLDS_VALUE(source) ||
@@ -121,6 +125,9 @@ bool apply_settings_json(SceneWorker* worker,
         !json_int_member(object, "gfx-postprocessing", gfx_postprocessing) ||
         !json_int_member(object, "gfx-antialiasing", gfx_antialiasing) ||
         !json_int_member(object, "gfx-texture-resolution", gfx_texture_resolution) ||
+        !json_int_member(object, "scene-video-upscale", video_upscale) ||
+        !json_int_member(object, "scene-image-upscale", image_upscale) ||
+        video_upscale < 0 || video_upscale > 4 || image_upscale < 0 || image_upscale > 4 ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3 ||
         gfx_volumetrics < 0 || gfx_volumetrics > 4 ||
         gfx_shadows < 0 || gfx_shadows > 4 ||
@@ -130,7 +137,7 @@ bool apply_settings_json(SceneWorker* worker,
         g_set_error_literal(error,
                             G_IO_ERROR,
                             G_IO_ERROR_INVALID_DATA,
-                            "scene runtime fps/content-fit/gfx-reflections/gfx-volumetrics/gfx-shadows/gfx-postprocessing/gfx-antialiasing/gfx-texture-resolution is invalid");
+                            "scene runtime settings are outside their declared ranges");
         return false;
     }
     worker->fps = fps;
@@ -141,6 +148,8 @@ bool apply_settings_json(SceneWorker* worker,
     worker->gfx_postprocessing = gfx_postprocessing;
     worker->gfx_antialiasing = gfx_antialiasing;
     worker->gfx_texture_resolution = gfx_texture_resolution;
+    worker->video_upscale = video_upscale;
+    worker->image_upscale = image_upscale;
     if (source)
         worker->use_library_shaders = g_strcmp0(json_node_get_string(source), "library") == 0;
     if (directory)
@@ -157,6 +166,7 @@ bool apply_settings_json(SceneWorker* worker,
 bool configure_scene(SceneWorker* worker, GError** error)
 {
     g_mutex_lock(&worker->backend_lock);
+    vivid_scene_producer_set_upscale(worker->producer, worker->video_upscale, worker->image_upscale);
     vivid_scene_producer_set_assets(worker->producer, worker->use_library_shaders,
                                     worker->assets_directory ? worker->assets_directory->c_str()
                                                              : nullptr);
@@ -384,6 +394,7 @@ gpointer scene_frame_thread(gpointer user_data)
         g_mutex_lock(&worker->backend_lock);
         const gboolean ready =
             vivid_scene_producer_next_frame(worker->producer, &frame);
+        const auto upscale = vivid_scene_producer_frame_upscale_status(worker->producer);
         g_mutex_unlock(&worker->backend_lock);
         if (ready) {
             g_autoptr(GError) error = nullptr;
@@ -398,6 +409,7 @@ gpointer scene_frame_thread(gpointer user_data)
                 vivid_renderer_frame_pump_stop(&worker->pump);
                 break;
             }
+            vivid_renderer_worker_common_report_upscale(&worker->common, upscale);
         }
     }
     return nullptr;

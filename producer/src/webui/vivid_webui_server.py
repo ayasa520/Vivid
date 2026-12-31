@@ -18,7 +18,9 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from vivid_protocol_codec import pack_control_header
-from vivid_protocol_config_keys import PER_OUTPUT_PROJECTS
+from vivid_protocol_config_keys import (
+    PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE, SCENE_VIDEO_UPSCALE, VIDEO_UPSCALE,
+)
 from vivid_protocol_json_fields import J
 from vivid_protocol_meta import error_name
 from vivid_protocol_constants import (
@@ -408,6 +410,28 @@ def wallpaper_update_patch(action, request, state):
     if not path:
         raise ValueError("projectPath is required")
     project_type = request.get("projectType") or request.get("type") or ""
+    if action == "upscale":
+        allowed = {"video": (VIDEO_UPSCALE,), "scene": (SCENE_IMAGE_UPSCALE, SCENE_VIDEO_UPSCALE)}
+        key = request.get("key")
+        value = request.get("value")
+        if key not in allowed.get(project_type, ()) or "value" not in request:
+            raise ValueError("Invalid upscaling preference")
+        if value is not None and (type(value) is not int or not 0 <= value <= 4):
+            raise ValueError("Upscaling must be null or an integer from 0 to 4")
+        projects = per_output_projects(state).copy()
+        entry = json_object(projects.get(display_key)).copy()
+        saved = saved_projects(entry).copy()
+        project = json_object(saved.get(path)).copy()
+        if value is None:
+            project.pop(key, None)
+        else:
+            project[key] = value
+        saved[path] = project
+        entry[SAVED_PROJECTS] = saved
+        entry.pop("savedProjects", None)
+        projects[display_key] = entry
+        return {PER_OUTPUT_PROJECTS: projects}
+
     properties = request.get("properties")
     if action == "properties":
         return wallpaper_properties_patch(state, display_key, path, project_type, properties)
@@ -972,8 +996,9 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             try:
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE,
                                            {J["CONTROL_ENVELOPE"]["statusOnly"]: True})
-                errors = response_payload(control).get("renderer-errors", [])
-                self._send_json(200, {"ok": True, "errors": errors})
+                state = response_payload(control)
+                self._send_json(200, {"ok": True, "errors": state.get("renderer-errors", []),
+                                      "upscaling": state.get("renderer-upscaling", {})})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
@@ -1069,7 +1094,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return
 
         if request_path in ("/api/wallpaper/select", "/api/wallpaper/properties",
-                            "/api/wallpaper/remove", "/api/wallpaper/mute"):
+                            "/api/wallpaper/remove", "/api/wallpaper/mute", "/api/wallpaper/upscale"):
             try:
                 request = self._read_json_body()
                 action = request_path.rsplit("/", 1)[1]

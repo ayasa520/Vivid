@@ -512,6 +512,23 @@ vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs)
         : VIVID_DISPLAY_PREFS_UNSET;
 }
 
+void
+vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerConfig* config)
+{
+    const gchar* path = vivid_display_prefs_project_path(prefs);
+    if (!*path || !json_object_has_member(prefs->saved_projects, path))
+        return;
+    JsonNode* node = json_object_get_member(prefs->saved_projects, path);
+    if (!JSON_NODE_HOLDS_OBJECT(node))
+        return;
+    JsonObject* entry = json_node_get_object(node);
+    config->video_upscale = json_get_int_clamped(entry, "video-upscale", config->video_upscale, 0, 4);
+    config->scene_video_upscale =
+        json_get_int_clamped(entry, "scene-video-upscale", config->scene_video_upscale, 0, 4);
+    config->scene_image_upscale =
+        json_get_int_clamped(entry, "scene-image-upscale", config->scene_image_upscale, 0, 4);
+}
+
 gchar*
 vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs)
 {
@@ -746,6 +763,9 @@ vivid_producer_config_reset_defaults(VividProducerConfig* config)
     config->gfx_postprocessing = 1;
     config->gfx_antialiasing = 1;
     config->gfx_texture_resolution = 0;
+    config->video_upscale = 0;
+    config->scene_video_upscale = 0;
+    config->scene_image_upscale = 0;
     config->use_library_shaders = FALSE;
     replace_string(&config->scene_assets_directory, "");
     config->startup_delay = 1000;
@@ -1007,6 +1027,12 @@ vivid_producer_config_load(VividProducerConfig* config)
         json_get_int_clamped(global, "gfx-antialiasing", config->gfx_antialiasing, 0, 3);
     config->gfx_texture_resolution =
         json_get_int_clamped(global, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
+    config->video_upscale =
+        json_get_int_clamped(global, "video-upscale", config->video_upscale, 0, 4);
+    config->scene_video_upscale =
+        json_get_int_clamped(global, "scene-video-upscale", config->scene_video_upscale, 0, 4);
+    config->scene_image_upscale =
+        json_get_int_clamped(global, "scene-image-upscale", config->scene_image_upscale, 0, 4);
     load_scene_assets(config, global);
     config->startup_delay = json_get_int_clamped(global, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
@@ -1113,6 +1139,9 @@ builder_add_config_global(JsonBuilder* builder, const VividProducerConfig* confi
     ADD_INT("gfx-postprocessing", config->gfx_postprocessing);
     ADD_INT("gfx-antialiasing", config->gfx_antialiasing);
     ADD_INT("gfx-texture-resolution", config->gfx_texture_resolution);
+    ADD_INT("video-upscale", config->video_upscale);
+    ADD_INT("scene-video-upscale", config->scene_video_upscale);
+    ADD_INT("scene-image-upscale", config->scene_image_upscale);
     ADD_STRING("scene-shader-source", vivid_scene_shader_source(config->use_library_shaders));
     ADD_STRING("scene-assets-directory", config->scene_assets_directory);
     ADD_INT("startup-delay", config->startup_delay);
@@ -1249,6 +1278,12 @@ apply_set_state_payload(VividProducerConfig* config,
         json_get_int_clamped(payload, "gfx-antialiasing", config->gfx_antialiasing, 0, 3);
     config->gfx_texture_resolution =
         json_get_int_clamped(payload, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
+    config->video_upscale =
+        json_get_int_clamped(payload, "video-upscale", config->video_upscale, 0, 4);
+    config->scene_video_upscale =
+        json_get_int_clamped(payload, "scene-video-upscale", config->scene_video_upscale, 0, 4);
+    config->scene_image_upscale =
+        json_get_int_clamped(payload, "scene-image-upscale", config->scene_image_upscale, 0, 4);
     load_scene_assets(config, payload);
     config->startup_delay = json_get_int_clamped(payload, "startup-delay", config->startup_delay, 0, 10000);
     config->show_panel_menu = vivid_json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);

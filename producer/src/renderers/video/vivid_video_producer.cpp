@@ -1277,22 +1277,17 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
         self->pipeline_failed = true;
         return false;
     }
-    const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(self->width) * self->height * 4u;
-    if (!self->vulkan.ensure_cuda_buffer(source, rgba_size))
-        return false;
-
-    CUdeviceptr rgba_ptr = transfer->address;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
-    int dst_width = static_cast<int>(self->width);
-    int dst_height = static_cast<int>(self->height);
-    int rgba_pitch = static_cast<int>(self->width) * 4;
-    VideoFitParameters fit =
-        compute_video_fit_parameters(self->fill_mode,
-                                     static_cast<uint32_t>(src_width),
-                                     static_cast<uint32_t>(src_height),
-                                     self->width,
-                                     self->height);
+    if (!self->vulkan.prepare_rgba_upload(src_width, src_height, self->fill_mode,
+            [&](VkDeviceSize bytes) { return self->vulkan.ensure_cuda_buffer(source, bytes); }))
+        return false;
+    int dst_width = self->vulkan.upscale ? src_width : static_cast<int>(self->width);
+    int dst_height = self->vulkan.upscale ? src_height : static_cast<int>(self->height);
+    CUdeviceptr rgba_ptr = transfer->address;
+    int rgba_pitch = dst_width * 4;
+    VideoFitParameters fit = compute_video_fit_parameters(
+        self->fill_mode, src_width, src_height, dst_width, dst_height);
     auto color = self->format.yuv();
     // The final PTX byte permutation selects from [R,G,R,G,B,A,B,A].
     // Pack the negotiated order into one aligned store per pixel.
@@ -1345,7 +1340,7 @@ upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
     if (self->vulkan.cuda_sync_interop_valid() &&
         !self->vulkan.cuda_stream_wait_copy_done(source.stream))
         return false;
-    CUresult cuda_result = self->cuda_kernel.launch(source, self->width, self->height, params);
+    CUresult cuda_result = self->cuda_kernel.launch(source, dst_width, dst_height, params);
     if (cuda_result == CUDA_SUCCESS &&
         (!self->vulkan.cuda_sync_interop_valid() ||
          !self->vulkan.cuda_stream_signal_kernel_done(source.stream)))
@@ -1561,6 +1556,33 @@ vivid_video_producer_set_audio_state(VividVideoProducer* self,
         return;
 
     self->audio.set_level(muted, volume);
+}
+
+void
+vivid_video_producer_set_upscale(VividVideoProducer* self, int mode)
+{
+    if (self && self->vulkan.upscale_mode != mode) {
+        self->vulkan.upscale_mode = mode;
+        self->frame_requested = true;
+    }
+}
+
+VividVideoUpscaleStatus
+vivid_video_producer_upscale_status(const VividVideoProducer* self)
+{
+    const auto& backend = self->vulkan;
+    VividVideoUpscaleStatus state {};
+    state.mode = backend.upscale_request.mode;
+    state.error = backend.upscale_error;
+    if (state.mode && !state.error) {
+        if (!backend.upscale)
+            state.skipped = 1;
+        else if (backend.upscale->Scale() == 2)
+            state.upscaled = 1;
+        else
+            state.restored = 1;
+    }
+    return state;
 }
 
 void

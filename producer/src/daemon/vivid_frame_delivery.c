@@ -632,6 +632,10 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
 void
 vivid_frame_delivery_finish(VividFrameDelivery* delivery)
 {
+    /* All recipients share the same worker frame. Only successful sends
+     * count here, before the delivery passes to the release thread. */
+    if (delivery->renderer && delivery->count)
+        vivid_producer_renderer_frame_forwarded(delivery->renderer, delivery->frame.release_point);
     if (delivery->frame.acquire_sync_fd >= 0)
         close(delivery->frame.acquire_sync_fd);
     if (delivery->copies == 0)

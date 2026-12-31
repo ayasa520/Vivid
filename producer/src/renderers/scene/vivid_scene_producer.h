@@ -9,6 +9,7 @@
 
 #include "../../graphics/vivid_gpu_devices.h"
 #include "../../renderer_api/vivid_producer_buffer.h"
+#include "../../renderer_api/vivid_upscale_status.h"
 #include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
@@ -81,6 +82,10 @@ typedef struct
 
 VividSceneProducer* vivid_scene_producer_new(void);
 void                 vivid_scene_producer_free(VividSceneProducer* self);
+
+void vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image);
+VividVideoUpscaleStatus vivid_scene_producer_upscale_status(const VividSceneProducer* self);
+VividFrameUpscaleStatus vivid_scene_producer_frame_upscale_status(const VividSceneProducer* self);
 
 /* Stage the library for the next project load. NULL enables discovery
  * from the project path, while an empty path disables shared files. */

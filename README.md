@@ -54,6 +54,38 @@ CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
 tries a software decoder, including on Jetson systems with only V4L2 decoding.
 Rendering still requires Vulkan and DMA-BUF support.
 
+### Super resolution
+
+Settings → Playback has separate defaults for video wallpapers, embedded scene
+videos and experimental scene images. The gear on a wallpaper card overrides
+each default for that display and wallpaper. Choose Global to remove the override.
+All three settings default to off.
+
+[Anime4K](https://github.com/bloc97/Anime4K) S and M run the ×2 upscaler
+when both dimensions are enlarged by more than 20%. S uses less GPU time.
+Video wallpapers, embedded scene videos and scene images all support two
+restoration modes.
+
+- Soft restore uses Restore CNN Soft M for softer edges.
+- Standard restore uses Restore CNN M for more pronounced lines.
+
+Both modes restore the source at its original resolution. They add Upscale CNN M
+×2 when the enlargement threshold is met. At native size and when downscaling,
+only restoration runs. Videos are processed on each new frame. Static images
+are processed once per source, mode and scale. Vivid then releases the temporary
+GPU buffers and reuses the processed texture.
+
+The wallpaper inspector reports image and video processing separately. Vivid
+reuses GPU memory across horizontal bands and retries with narrower bands if
+scratch allocation fails. If the selected model cannot run, Vivid keeps the
+original pixels and displays the reason in the inspector.
+
+Scene image enhancement targets recognized primary color textures on orthographic
+image layers. For padded textures, only the visible image counts toward the
+enlargement threshold. Masks, text, particles and render targets keep their
+normal rendering paths. Reduced texture resolution disables static image enhancement.
+Choose High Quality under Texture resolution to keep it enabled.
+
 ### Flatpak producer
 
 Install the Flatpak bundle for the current user, then start Vivid from the
@@ -154,7 +186,7 @@ the update after publication. Vivid leaves driver and extension management to th
 
 ## Build
 
-Producer build artifacts are written under `producer/.build`.
+Producer build artifacts are written under `producer/.build`. Building the upscale shaders requires Python 3 and `glslangValidator` or `glslang`.
 
 ### AppImage
 

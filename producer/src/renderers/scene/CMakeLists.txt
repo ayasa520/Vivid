@@ -133,9 +133,13 @@ if(VIVID_BUILD_SCENE_CAPTURE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
   )
 
   if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME golden_capture_settings
+      COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/producer/golden/test_capture_settings.py"
+    )
     # Compare the host Python layout with the capture library's native ABI
     # without enumerating a GPU or passing an unchecked buffer to C.
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME golden_gpu_abi
       COMMAND "${Python3_EXECUTABLE}" -B
               "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/producer/golden/check_gpu_abi.py"

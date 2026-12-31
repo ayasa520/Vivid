@@ -101,6 +101,9 @@ struct _VividSceneProducer
     int postprocessing { 1 };
     int antialiasing { 1 };
     int texture_resolution { 0 };
+    int video_upscale {};
+    int image_upscale {};
+    VividFrameUpscaleStatus upscale_status {};
     bool use_library_shaders { false };
     bool active_library_shaders { false };
     std::optional<std::string> requested_assets_directory;
@@ -378,6 +381,20 @@ vivid_scene_producer_free(VividSceneProducer* self)
 }
 
 void
+vivid_scene_producer_set_upscale(VividSceneProducer* self, int video, int image)
+{
+    g_return_if_fail(self != nullptr);
+    if (self->scene && self->scene_ready) {
+        if (self->video_upscale != video)
+            self->scene->setPropertyInt32(wallpaper::PROPERTY_VIDEO_UPSCALE, video);
+        if (self->image_upscale != image)
+            self->scene->setPropertyInt32(wallpaper::PROPERTY_IMAGE_UPSCALE, image);
+    }
+    self->video_upscale = video;
+    self->image_upscale = image;
+}
+
+void
 vivid_scene_producer_set_assets(VividSceneProducer* self,
                                 gboolean use_library_shaders,
                                 const gchar* assets_directory)
@@ -528,6 +545,8 @@ vivid_scene_producer_configure(VividSceneProducer* self,
         self->active_library_shaders = self->use_library_shaders;
         self->scene->setPropertyBool(wallpaper::PROPERTY_BUILTIN_SHADERS,
                                      !self->use_library_shaders);
+        self->scene->setPropertyInt32(wallpaper::PROPERTY_VIDEO_UPSCALE, self->video_upscale);
+        self->scene->setPropertyInt32(wallpaper::PROPERTY_IMAGE_UPSCALE, self->image_upscale);
         configure_scene_wallpaper(*self->scene,
                                   self->project,
                                   self->volume,
@@ -1194,6 +1213,11 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
                                         frame->id(),
                                         *out_frame);
     out_frame->render_sequence = swapchain->presentedSequence();
+    const auto status = [](const wallpaper::UpscaleStatus& source) -> VividUpscaleStatus {
+        return { source.mode, source.upscaled, source.restored, source.skipped, source.error };
+    };
+    self->upscale_status = { status(frame->upscale.video), status(frame->upscale.image),
+                             frame->upscale.reduced_image_resolution };
     /*
      * Pipelined offscreen rendering publishes the slot before its GPU work has
      * completed and stashes the exported acquire sync-file with the slot. When
@@ -1203,6 +1227,18 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     out_frame->acquire_sync_fd = swapchain->takeAcquireFd(
         static_cast<std::size_t>(frame->id()));
     return TRUE;
+}
+
+VividVideoUpscaleStatus
+vivid_scene_producer_upscale_status(const VividSceneProducer* self)
+{
+    return self->upscale_status.video;
+}
+
+VividFrameUpscaleStatus
+vivid_scene_producer_frame_upscale_status(const VividSceneProducer* self)
+{
+    return self->upscale_status;
 }
 
 void

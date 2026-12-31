@@ -9,6 +9,8 @@
   "identity-settings": ["render-device", "target-extent", "scene-shader-source", "scene-assets-directory"],
   "runtime-settings": [
     "content-fit",
+    "scene-video-upscale",
+    "scene-image-upscale",
     "fps",
     "gfx-reflections",
     "gfx-volumetrics",
