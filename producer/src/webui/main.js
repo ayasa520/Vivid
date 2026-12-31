@@ -39,9 +39,7 @@ const dom = {
   inspectorPreview: document.querySelector('#inspectorPreview'),
   inspectorProperties: document.querySelector('#inspectorProperties'),
   playbackControls: document.querySelector('#playbackControls'),
-  playbackSummary: document.querySelector('#playbackSummary'),
   wallpaperControls: document.querySelector('#wallpaperControls'),
-  propertiesSummary: document.querySelector('#propertiesSummary'),
   library: document.querySelector('#wallpaperLibrary'),
   libraryGroups: [...document.querySelectorAll('.library-group')],
   sceneAssetsDirectory: document.querySelector('#sceneAssetsDirectory'),
@@ -171,9 +169,6 @@ const TRANSLATIONS = {
     'inspector.playback': 'Playback and display',
     'inspector.properties': 'Wallpaper properties',
     'inspector.inherit': 'Global',
-    'inspector.custom': '{count} custom',
-    'inspector.propertyCount': '{count} settings',
-    'inspector.oneProperty': '1 setting',
     'inspector.mutedDisplay': 'Audio is muted for this display.',
     'settingOption.mute.true': 'On',
     'settingOption.mute.false': 'Off',
@@ -445,9 +440,6 @@ const TRANSLATIONS = {
     'inspector.playback': '播放与显示',
     'inspector.properties': '壁纸自带设置',
     'inspector.inherit': '跟随全局',
-    'inspector.custom': '已自定义 {count} 项',
-    'inspector.propertyCount': '{count} 项',
-    'inspector.oneProperty': '1 项',
     'inspector.mutedDisplay': '当前显示器已静音。',
     'settingOption.mute.true': '开启',
     'settingOption.mute.false': '关闭',
@@ -3485,7 +3477,6 @@ function updateInspectorVisibility() {
   if (!app.selectedProject)
     return;
   const isVisible = createPropertyVisibility(app.selectedProject, app.selectedOverrides);
-  let count = 0;
   for (const section of app.propertySections) {
     const groupVisible = !section.groupProperty || isVisible(section.groupProperty);
     let visibleRowCount = 0;
@@ -3497,8 +3488,6 @@ function updateInspectorVisibility() {
         for (const {option, item} of entry.conditionalOptions)
           item.hidden = !isVisible(option);
       }
-      if (visible && entry.property.editable)
-        count++;
       if (visible)
         visibleRowCount++;
     }
@@ -3507,8 +3496,6 @@ function updateInspectorVisibility() {
     section.element.classList.toggle('is-hidden', !sectionVisible);
     section.title?.classList.toggle('is-hidden', !sectionVisible);
   }
-  dom.propertiesSummary.textContent = count === 1
-    ? t('inspector.oneProperty') : t('inspector.propertyCount', {count});
 }
 
 function colorComponents(value) {
@@ -3786,14 +3773,7 @@ async function persistWallpaperOverride(displayKey, project, key, value) {
     throw failure;
 }
 
-function updatePlaybackSummary() {
-  const count = dom.playbackControls.querySelectorAll('[data-override].is-custom').length;
-  dom.playbackSummary.textContent = count ? t('inspector.custom', {count}) : t('inspector.inherit');
-  dom.playbackSummary.classList.toggle('is-custom', count > 0);
-}
-
 function setPlaybackValue(row, value) {
-  row.classList.toggle('is-custom', value != null);
   if (row.dataset.override === 'volume') {
     const slider = row.querySelector('input[type="range"]');
     slider.value = value ?? app.global.volume ?? 50;
@@ -3845,7 +3825,6 @@ async function saveWallpaperOverride(displayKey, project, key, value) {
       const row = dom.playbackControls.querySelector(`[data-override="${key}"]`);
       if (row)
         setPlaybackValue(row, savedProjectsForDisplay(displayKey)[project.path]?.[key]);
-      updatePlaybackSummary();
       updateUpscaleStatus();
     }
   }
@@ -3901,7 +3880,6 @@ function renderPlaybackControls() {
   const project = app.selectedProject;
   if (!displayKey) {
     group.textContent = t('display.empty');
-    dom.playbackSummary.textContent = '';
     return;
   }
   const saved = savedProjectsForDisplay(displayKey)[project.path];
@@ -3924,7 +3902,6 @@ function renderPlaybackControls() {
     wrapper.className = 'property-control';
     const save = value => {
       setPlaybackValue(row, value);
-      updatePlaybackSummary();
       saveWallpaperOverride(displayKey, project, key, value);
     };
     if (key === 'volume') {
@@ -3958,7 +3935,6 @@ function renderPlaybackControls() {
     group.append(note);
   }
   enhanceAllSelects(group);
-  updatePlaybackSummary();
   updateUpscaleStatus();
 }
 
@@ -3997,7 +3973,6 @@ function renderInspector() {
     empty.className = 'property-note';
     empty.textContent = t('empty.noConfigurableProperties');
     dom.wallpaperControls.append(empty);
-    dom.propertiesSummary.textContent = t('inspector.propertyCount', {count: 0});
     return;
   }
 

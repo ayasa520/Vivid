@@ -1312,7 +1312,7 @@ h2 {
   width: 7px;
   height: 7px;
   flex: none;
-  margin: 0 2px 0 4px;
+  margin: 0 2px 0 auto;
   border: solid var(--text-3);
   border-width: 0 2px 2px 0;
   transform: rotate(-45deg);
@@ -1328,16 +1328,7 @@ h2 {
   transform: translateY(-2px) rotate(45deg);
 }
 
-.inspector-summary {
-  margin-left: auto;
-  font-size: 12px;
-  font-weight: 500;
-  text-align: right;
-  color: var(--text-2);
-}
-
-.inspector-section > summary .icon,
-.inspector-summary.is-custom {
+.inspector-section > summary .icon {
   color: var(--accent);
 }
 
