@@ -378,9 +378,8 @@ def load_producer_capture_settings(config_path, display_key, project):
 
     # Match producer_apply_config_to_global_renderer / producer_render_route_apply_config:
     # graphics, audio gain and GPU selection come from global configuration; the display
-    # can override content-fit and mute. Saved user properties are keyed by the requested
-    # project path, so a comparison capture must not borrow the currently selected
-    # wallpaper's properties when --project names another wallpaper.
+    # can override content-fit and mute. Both upscaling and user properties belong
+    # to the project selected for this capture, which can differ from the live wallpaper.
     config_keys = {
         "render_node": "render-device",
         "content_fit": "content-fit",
@@ -534,6 +533,7 @@ def save_frame(buffers, frame, output):
 
 
 SCENARIO_SETTING_KEYS = (
+    "project",
     "width",
     "height",
     "fps",
@@ -787,10 +787,8 @@ def build_parser():
     return parser
 
 
-def main():
-    parser = build_parser()
-    args = parser.parse_args()
-
+def parse_capture_inputs(parser, argv=None):
+    args = parser.parse_args(argv)
     scenario = load_scenario(parser, args.scenario) if args.scenario else {}
     # Precedence: producer config < scenario < explicit CLI flags. argparse cannot tell an
     # explicit flag from a default, so defaults are re-installed from the lower layers and the
@@ -800,10 +798,11 @@ def main():
     if args.config:
         if not args.display_key:
             parser.error("--config requires --display-key")
-        settings, saved_properties = load_producer_capture_settings(
-            args.config, args.display_key, args.project
+        # Resolve the project before looking up its saved settings. The display's
+        # current wallpaper is the fallback only when neither input names a project.
+        layered_defaults, saved_properties = load_producer_capture_settings(
+            args.config, args.display_key, args.project or scenario.get("project")
         )
-        layered_defaults.update(settings)
     elif args.display_key:
         parser.error("--display-key requires --config")
     for key in SCENARIO_SETTING_KEYS:
@@ -814,13 +813,17 @@ def main():
     for key in ("dt", "seed", "epoch", "audio"):
         if key in scenario and scenario[key] is not None:
             layered_defaults["fixed_dt" if key == "dt" else key] = scenario[key]
-    if "project" in scenario and not args.project:
-        layered_defaults["project"] = scenario["project"]
     if layered_defaults:
         parser.set_defaults(**layered_defaults)
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
     if not args.project:
         parser.error("provide --project, a scenario 'project', or --config with --display-key")
+    return args, scenario, saved_properties
+
+
+def main():
+    parser = build_parser()
+    args, scenario, saved_properties = parse_capture_inputs(parser)
     if args.shader_source not in ("builtin", "library") or not isinstance(args.assets_directory, str):
         parser.error("invalid shader source or assets directory")
     if args.prefer_shared_assets:

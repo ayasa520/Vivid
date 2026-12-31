@@ -2352,8 +2352,8 @@ function perOutputProjects() {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
-function savedProjectsForDisplay(displayKey) {
-  const entry = perOutputEntryByKey(displayKey);
+function savedProjectsForDisplay(displayKey, projects = perOutputProjects()) {
+  const entry = projects[displayKey];
   const saved = entry?.['saved-projects'] ?? entry?.savedProjects;
   return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
 }
@@ -3351,17 +3351,33 @@ function upscaleStatusText(status, image) {
   return messages.join('\n') || t(image ? 'upscale.noImages' : 'upscale.none');
 }
 
-async function saveUpscaleOverride(displayKey, project, key, control) {
-  const request = app.selectionRequest;
-  const value = control.value === '' ? null : Number(control.value);
-  const current = () => ownsWallpaperSelection(request, displayKey, project);
-  control.disabled = true;
-  setLocalizedStatus('status.applyingProperties', 'working');
+async function persistUpscaleOverride(displayKey, project, key, value) {
   try {
     await requestJson('/api/wallpaper/upscale', {
       method: 'POST',
       body: JSON.stringify({displayKey, projectPath: project.path, projectType: project.type, key, value}),
     });
+    return value;
+  } catch (error) {
+    if (!/^CONTROL_SUPERSEDED:/.test(error.message))
+      throw error;
+    // SET_STATE saves the override before waiting for the renderer's first
+    // frame. Another edit can supersede that wait. Read back only this key
+    // so an in-flight sibling control keeps its selection and disabled state.
+    const state = controlPayload(await requestJson('/api/state', {cache: 'no-store'}));
+    const projects = state.global['per-output-projects'];
+    return savedProjectsForDisplay(displayKey, projects)[project.path]?.[key] ?? null;
+  }
+}
+
+async function saveUpscaleOverride(displayKey, project, key, control) {
+  const request = app.selectionRequest;
+  const current = () => ownsWallpaperSelection(request, displayKey, project);
+  control.disabled = true;
+  setLocalizedStatus('status.applyingProperties', 'working');
+  try {
+    const value = await persistUpscaleOverride(displayKey, project, key,
+      control.value === '' ? null : Number(control.value));
     const entry = perOutputEntryByKey(displayKey);
     const saved = savedProjectsForDisplay(displayKey);
     const updated = {...saved[project.path]};
@@ -3373,13 +3389,16 @@ async function saveUpscaleOverride(displayKey, project, key, control) {
     delete entry.savedProjects;
     updateStateOutput();
     if (current()) {
+      const select = dom.inspectorProperties.querySelector(`select[data-upscale="${key}"]`);
+      if (select)
+        setSelectValue(select, value);
       setLocalizedStatus('status.propertiesApplied', 'ok');
       updateUpscaleStatus();
       window.setTimeout(checkRendererStatus, 350);
     }
   } catch (error) {
     if (current()) {
-      renderInspector();
+      setSelectValue(control, savedProjectsForDisplay(displayKey)[project.path]?.[key]);
       setStatus(error.message, 'error');
     }
   } finally {

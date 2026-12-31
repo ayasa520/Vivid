@@ -218,6 +218,9 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
     VividProducerRendererBufferSet* out_set);
 gboolean vivid_producer_renderer_next_dmabuf_frame(VividProducerRenderer*      renderer,
                                                     VividProducerRendererFrame* out_frame);
+/* Called on the producer main context once a worker frame reaches a display socket. */
+void vivid_producer_renderer_frame_forwarded(VividProducerRenderer* renderer,
+                                              guint64 release_point);
 guint vivid_producer_renderer_pending_dmabuf_frame_count(
     VividProducerRenderer* renderer);
 /*

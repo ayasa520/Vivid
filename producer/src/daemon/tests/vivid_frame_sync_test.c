@@ -21,6 +21,7 @@ struct _VividProducerRenderer
     gint refs;
     gint completions;
     gint failures;
+    guint64 last_forwarded_point;
     GQueue frames;
     guint64 expected_points[3];
 };
@@ -68,6 +69,12 @@ vivid_producer_renderer_complete_frame_release(VividProducerRenderer* renderer,
     const guint64 expected = renderer->expected_points[index];
     g_assert_cmpuint(point, ==, expected ? expected : 7);
     return TRUE;
+}
+
+void
+vivid_producer_renderer_frame_forwarded(VividProducerRenderer* renderer, guint64 point)
+{
+    renderer->last_forwarded_point = point;
 }
 
 void
@@ -457,6 +464,7 @@ test_display_pause(void)
                                              VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
     vivid_frame_delivery_finish(delivery);
     int first = take_frame_token(pair[1], 10, TRUE, TRUE, 1, 0);
+    g_assert_cmpuint(renderer.last_forwarded_point, ==, 1);
 
     /* Separate worker notifications can fill the ring after PAUSE. Only
      * the superseded frame may be completed before the display replies. */
@@ -470,6 +478,7 @@ test_display_pause(void)
         g_queue_push_tail(&renderer.frames, &tail[i]);
         vivid_frame_queue_discard_paused(queue, &renderer);
         g_assert_cmpuint(renderer.frames.length, ==, 1);
+        g_assert_cmpuint(renderer.last_forwarded_point, ==, 1);
     }
     dispatch_for(550);
     g_assert_cmpint(renderer.completions, ==, 1);
@@ -479,6 +488,7 @@ test_display_pause(void)
                                              VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
     vivid_frame_delivery_finish(delivery);
     int replacement = take_frame_token(pair[1], 10, FALSE, TRUE, 3, 2);
+    g_assert_cmpuint(renderer.last_forwarded_point, ==, 3);
     g_assert_cmpint(vivid_display_send_release(first, -1), ==, 0);
     close(first);
     while (g_main_context_iteration(NULL, FALSE)) {}

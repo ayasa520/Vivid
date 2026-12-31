@@ -72,6 +72,9 @@ struct _VividProducerRenderer
     gchar* runtime_error;
     GPtrArray* scene_errors;
     JsonObject* upscale_status;
+    JsonObject* pending_upscale_status;
+    guint64 pending_upscale_point;
+    guint64 last_forwarded_point;
     guint64 generation;
     gboolean waiting_for_unbind;
     gboolean process_was_active;
@@ -639,6 +642,32 @@ copy_upscale_status(JsonObject* snapshot, const gchar* key, JsonNode* state)
 }
 
 static void
+clear_upscale_status(VividProducerRenderer* renderer)
+{
+    g_clear_pointer(&renderer->upscale_status, json_object_unref);
+    g_clear_pointer(&renderer->pending_upscale_status, json_object_unref);
+    renderer->pending_upscale_point = 0;
+    renderer->last_forwarded_point = 0;
+}
+
+static void
+publish_delivered_upscale_status(VividProducerRenderer* renderer)
+{
+    if (!renderer->pending_upscale_status ||
+        renderer->pending_upscale_point > renderer->last_forwarded_point)
+        return;
+    g_clear_pointer(&renderer->upscale_status, json_object_unref);
+    renderer->upscale_status = g_steal_pointer(&renderer->pending_upscale_status);
+}
+
+void
+vivid_producer_renderer_frame_forwarded(VividProducerRenderer* renderer, guint64 release_point)
+{
+    renderer->last_forwarded_point = release_point;
+    publish_delivered_upscale_status(renderer);
+}
+
+static void
 store_upscale_status(VividProducerRenderer* renderer, const VividRendererPacket* packet)
 {
     /* The transport checked the tail length. Keep only the status fields
@@ -660,8 +689,15 @@ store_upscale_status(VividProducerRenderer* renderer, const VividRendererPacket*
     copy_upscale_status(snapshot, "image", json_object_get_member(state, "image-upscale"));
     if (!json_object_get_size(snapshot))
         return;
-    g_clear_pointer(&renderer->upscale_status, json_object_unref);
-    renderer->upscale_status = g_steal_pointer(&snapshot);
+    /* Both workers send a changed snapshot immediately after FRAME_READY
+     * on the same ordered stream. Delivery can run before or after that
+     * notification. A paused route may also discard or retain the frame.
+     * Keep the previous display state until this point or a later frame
+     * is forwarded, since unchanged snapshots are not sent again on resume. */
+    renderer->pending_upscale_point = vivid_renderer_process_last_release_point(renderer->process);
+    g_clear_pointer(&renderer->pending_upscale_status, json_object_unref);
+    renderer->pending_upscale_status = g_steal_pointer(&snapshot);
+    publish_delivered_upscale_status(renderer);
 }
 
 static void
@@ -678,7 +714,7 @@ renderer_process_packet(VividRendererProcess* process,
         return;
     }
     if (packet->header.opcode == VIVID_RENDERER_MSG_BIND_BUFFERS) {
-        g_clear_pointer(&renderer->upscale_status, json_object_unref);
+        clear_upscale_status(renderer);
         renderer->process_pool_published = TRUE;
         renderer->generation++;
         g_message("VividProducerRenderer: route=%s instance=%" G_GUINT64_FORMAT
@@ -737,7 +773,7 @@ renderer_reset_process_contract(VividProducerRenderer* renderer)
     renderer->process_height = renderer->target_height;
     renderer->process_was_active = FALSE;
     g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
-    g_clear_pointer(&renderer->upscale_status, json_object_unref);
+    clear_upscale_status(renderer);
     renderer->process_pool_published = FALSE;
     renderer->process_stop_requested = FALSE;
     g_mutex_lock(&renderer->release_lock);
@@ -934,7 +970,7 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer->render_device);
     g_free(renderer->runtime_error);
     g_clear_pointer(&renderer->scene_errors, g_ptr_array_unref);
-    g_clear_pointer(&renderer->upscale_status, json_object_unref);
+    clear_upscale_status(renderer);
     g_free(renderer->media_state_json);
     g_free(renderer->user_properties_json);
     g_free(renderer->resource_path);
