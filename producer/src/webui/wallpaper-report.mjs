@@ -77,10 +77,12 @@ export function wallpaperDiagnostics({project, environment, state, displayKey, e
   add('Display', global['multi-display-mode'], `${outputs.length} output${outputs.length === 1 ? '' : 's'}`,
     displayInfo(output));
 
-  const fit = entry?.['content-fit'] ?? global['content-fit'];
-  const mute = entry?.mute ?? global.mute;
+  const fit = saved?.['content-fit'] ?? entry?.['content-fit'] ?? global['content-fit'];
+  const mute = entry?.mute || (saved?.mute ?? global.mute);
+  const volume = saved?.volume ?? global.volume;
   add('Playback', ['', 'cover', 'fill', 'stretch'][fit],
-    typeof mute === 'boolean' && (mute ? 'muted' : 'unmuted'));
+    typeof mute === 'boolean' && (mute ? 'muted' : 'unmuted'),
+    Number.isInteger(volume) && `volume=${volume}%`);
   if (project.type === 'scene') {
     const assets = state['scene-assets-error'] ? 'unavailable'
       : global['scene-assets-directory'] ? 'custom'

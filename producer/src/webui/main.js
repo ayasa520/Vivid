@@ -38,6 +38,10 @@ const dom = {
   inspectorReport: document.querySelector('#inspectorReport'),
   inspectorPreview: document.querySelector('#inspectorPreview'),
   inspectorProperties: document.querySelector('#inspectorProperties'),
+  playbackControls: document.querySelector('#playbackControls'),
+  playbackSummary: document.querySelector('#playbackSummary'),
+  wallpaperControls: document.querySelector('#wallpaperControls'),
+  propertiesSummary: document.querySelector('#propertiesSummary'),
   library: document.querySelector('#wallpaperLibrary'),
   libraryGroups: [...document.querySelectorAll('.library-group')],
   sceneAssetsDirectory: document.querySelector('#sceneAssetsDirectory'),
@@ -93,6 +97,8 @@ const app = {
   stateOutputRenderHandle: null,
   populatingSettings: false,
   inspectorOpen: false,
+  inspectorTarget: null,
+  playbackEdits: new Map(),
   displayModalOpen: false,
   assetRequest: 0,
   rendererErrors: new Map(),
@@ -151,7 +157,7 @@ const TRANSLATIONS = {
     'display.subtitle': 'Wallpaper changes apply to the highlighted display.',
     'display.title': 'Choose Display',
     'display.toggleMute': 'Mute wallpaper',
-    'empty.noConfigurableProperties': 'This wallpaper has no configurable properties.',
+    'empty.noConfigurableProperties': 'This wallpaper has no built-in settings.',
     'empty.noMatches': 'No wallpapers match the current filters.',
     'empty.setLibrary': 'Add a Steam library, local folder or video file in Settings.',
     'empty.noProjects': 'No wallpapers found. Check the sources in Settings and refresh.',
@@ -162,6 +168,15 @@ const TRANSLATIONS = {
     'gpu.missingNvidiaExtension': 'No usable Vulkan GPU. Flatpak did not mount {extension} for the running NVIDIA driver. Run flatpak update on the host, then restart Vivid.',
     'inspector.noneSelected': 'No wallpaper selected',
     'inspector.wallpaper': 'Wallpaper',
+    'inspector.playback': 'Playback and display',
+    'inspector.properties': 'Wallpaper properties',
+    'inspector.inherit': 'Global',
+    'inspector.custom': '{count} custom',
+    'inspector.propertyCount': '{count} settings',
+    'inspector.oneProperty': '1 setting',
+    'inspector.mutedDisplay': 'Audio is muted for this display.',
+    'settingOption.mute.true': 'On',
+    'settingOption.mute.false': 'Off',
     'label.filter': 'Filter',
     'label.language': 'Language',
     'label.search': 'Search',
@@ -269,7 +284,6 @@ const TRANSLATIONS = {
     'upscale.reduced': 'Image enhancement is inactive while texture resolution is reduced. Select High Quality to enable it.',
     'upscale.memory': 'GPU memory allocation failed. Affected textures keep their original pixels.',
     'upscale.failed': 'Vulkan error {code}. Affected textures keep their original pixels.',
-    'upscale.inherit': 'Global',
     'upscale.note': 'Restoration also runs at native size and when downscaling. The ×2 pass runs only when both dimensions are enlarged by more than 20%.',
     'setting.content-fit.name': 'Fit Mode',
     'setting.content-fit.note': 'Wallpaper scaling on the monitor',
@@ -417,7 +431,7 @@ const TRANSLATIONS = {
     'display.subtitle': '更换壁纸会应用到高亮的显示器。',
     'display.title': '选择显示器',
     'display.toggleMute': '静音壁纸',
-    'empty.noConfigurableProperties': '这个壁纸没有可配置属性。',
+    'empty.noConfigurableProperties': '这张壁纸没有自带设置。',
     'empty.noMatches': '没有壁纸匹配当前筛选条件。',
     'empty.setLibrary': '请在设置的“壁纸库”中添加 Steam 库、本地文件夹或视频文件。',
     'empty.noProjects': '未找到壁纸，请检查设置中的壁纸来源并刷新。',
@@ -428,6 +442,15 @@ const TRANSLATIONS = {
     'gpu.missingNvidiaExtension': '未找到可用的 Vulkan GPU。Flatpak 未加载与当前 NVIDIA 驱动匹配的扩展 {extension}。请在宿主机运行 flatpak update，然后重启 Vivid。',
     'inspector.noneSelected': '未选择壁纸',
     'inspector.wallpaper': '壁纸',
+    'inspector.playback': '播放与显示',
+    'inspector.properties': '壁纸自带设置',
+    'inspector.inherit': '跟随全局',
+    'inspector.custom': '已自定义 {count} 项',
+    'inspector.propertyCount': '{count} 项',
+    'inspector.oneProperty': '1 项',
+    'inspector.mutedDisplay': '当前显示器已静音。',
+    'settingOption.mute.true': '开启',
+    'settingOption.mute.false': '关闭',
     'label.filter': '筛选',
     'label.language': '语言',
     'label.search': '搜索',
@@ -537,7 +560,6 @@ const TRANSLATIONS = {
     'upscale.reduced': '当前纹理分辨率已降低，图片增强已停用。将纹理分辨率设为“高质量”即可启用。',
     'upscale.memory': '显存分配失败，受影响的纹理保留原画。',
     'upscale.failed': 'Vulkan 错误 {code}，受影响的纹理保留原画。',
-    'upscale.inherit': '跟随全局',
     'upscale.note': '原尺寸或缩小时也会执行修复。仅当宽和高都放大超过 20% 时，才执行 ×2 超分。',
     'setting.content-fit.name': '适配模式',
     'setting.content-fit.note': '壁纸在显示器上的缩放方式',
@@ -1157,7 +1179,7 @@ const UPSCALE_SETTINGS = [
 ].map(setting => ({
   ...setting, section: 'playback', type: 'select', valueType: 'integer', defaultValue: 0,
   afterSave() {
-    renderInspector();
+    renderPlaybackControls();
     window.setTimeout(checkRendererStatus, 350);
   },
   optionKey: 'upscale',
@@ -1170,6 +1192,7 @@ const SETTINGS = [
     key: 'content-fit',
     name: 'Fit Mode',
     note: 'Wallpaper scaling on the monitor',
+    afterSave: renderPlaybackControls,
     type: 'select',
     valueType: 'integer',
     options: [
@@ -1208,8 +1231,10 @@ const SETTINGS = [
     dynamicOptions: primaryDisplayOptions,
     afterSave: () => refreshState(),
   },
-  {section: 'general', key: 'mute', name: 'Mute Audio', type: 'boolean'},
-  {section: 'general', key: 'volume', name: 'Volume Level', type: 'range', min: 0, max: 100, step: 1},
+  {section: 'general', key: 'mute', name: 'Mute Audio', type: 'boolean', afterSave: renderPlaybackControls,
+    options: [['false', 'Off'], ['true', 'On']]},
+  {section: 'general', key: 'volume', name: 'Volume Level', type: 'range', min: 0, max: 100, step: 1,
+    afterSave: renderPlaybackControls},
   {section: 'general', key: 'show-panel-menu', name: 'Show Panel Menu', type: 'boolean'},
   {section: 'general', key: 'change-wallpaper', name: 'Change Wallpaper Automatically', type: 'boolean'},
   {
@@ -1434,6 +1459,7 @@ const SETTINGS = [
   },
 ];
 
+const PLAYBACK_SETTINGS = SETTINGS.filter(({key}) => ['content-fit', 'mute', 'volume'].includes(key));
 const displaySettingsHiddenFromSettingsPage = new Set([
   'multi-display-mode',
   'current-config-display-key',
@@ -2881,6 +2907,7 @@ async function togglePerOutputMute(displayKey) {
   const mute = !perOutputMuted(displayKey);
   const entry = {...previous, mute};
   app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: entry};
+  renderPlaybackControls();
   renderDisplayModal();
   updateStateOutput();
   try {
@@ -2891,6 +2918,7 @@ async function togglePerOutputMute(displayKey) {
   } catch (error) {
     if (perOutputEntryByKey(displayKey) === entry) {
       app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: previous};
+      renderPlaybackControls();
       renderDisplayModal();
       updateStateOutput();
       setStatus(error.message, 'error', error.target);
@@ -3457,6 +3485,7 @@ function updateInspectorVisibility() {
   if (!app.selectedProject)
     return;
   const isVisible = createPropertyVisibility(app.selectedProject, app.selectedOverrides);
+  let count = 0;
   for (const section of app.propertySections) {
     const groupVisible = !section.groupProperty || isVisible(section.groupProperty);
     let visibleRowCount = 0;
@@ -3468,6 +3497,8 @@ function updateInspectorVisibility() {
         for (const {option, item} of entry.conditionalOptions)
           item.hidden = !isVisible(option);
       }
+      if (visible && entry.property.editable)
+        count++;
       if (visible)
         visibleRowCount++;
     }
@@ -3476,6 +3507,8 @@ function updateInspectorVisibility() {
     section.element.classList.toggle('is-hidden', !sectionVisible);
     section.title?.classList.toggle('is-hidden', !sectionVisible);
   }
+  dom.propertiesSummary.textContent = count === 1
+    ? t('inspector.oneProperty') : t('inspector.propertyCount', {count});
 }
 
 function colorComponents(value) {
@@ -3719,115 +3752,231 @@ function upscaleStatusText(status, image) {
   return messages.join('\n') || t(image ? 'upscale.noImages' : 'upscale.none');
 }
 
-async function persistUpscaleOverride(displayKey, project, key, value) {
+async function persistWallpaperOverride(displayKey, project, key, value) {
+  let failure;
   try {
-    await requestJson('/api/wallpaper/upscale', {
+    const endpoint = key.endsWith('-upscale') ? '/api/wallpaper/upscale' : '/api/wallpaper/playback';
+    await requestJson(endpoint, {
       method: 'POST',
       body: JSON.stringify({displayKey, projectPath: project.path, projectType: project.type, key, value}),
     });
-    return value;
   } catch (error) {
-    if (!/^CONTROL_SUPERSEDED:/.test(error.message))
+    if (error.message.startsWith('CONTROL_RENDERER_START_FAILED:'))
+      failure = error;
+    else if (!error.message.startsWith('CONTROL_SUPERSEDED:'))
       throw error;
-    // SET_STATE saves the override before waiting for the renderer's first
-    // frame. Another edit can supersede that wait. Read back only this key
-    // so an in-flight sibling control keeps its selection and disabled state.
+    // SET_STATE saves settings before waiting for a frame. A newer edit can
+    // interrupt the wait, or a renderer can fail to start. Reconcile just
+    // this key so concurrent edits to other settings remain intact.
     const state = controlPayload(await requestJson('/api/state'));
-    const projects = state.global['per-output-projects'];
-    return savedProjectsForDisplay(displayKey, projects)[project.path]?.[key] ?? null;
+    value = savedProjectsForDisplay(displayKey, state.global['per-output-projects'])[project.path]?.[key] ?? null;
+  }
+
+  const entry = perOutputEntryByKey(displayKey);
+  const saved = savedProjectsForDisplay(displayKey);
+  const updated = {...saved[project.path]};
+  if (value === null)
+    delete updated[key];
+  else
+    updated[key] = value;
+  entry['saved-projects'] = {...saved, [project.path]: updated};
+  delete entry.savedProjects;
+  updateStateOutput();
+  if (failure)
+    throw failure;
+}
+
+function updatePlaybackSummary() {
+  const count = dom.playbackControls.querySelectorAll('[data-override].is-custom').length;
+  dom.playbackSummary.textContent = count ? t('inspector.custom', {count}) : t('inspector.inherit');
+  dom.playbackSummary.classList.toggle('is-custom', count > 0);
+}
+
+function setPlaybackValue(row, value) {
+  row.classList.toggle('is-custom', value != null);
+  if (row.dataset.override === 'volume') {
+    const slider = row.querySelector('input[type="range"]');
+    slider.value = value ?? app.global.volume ?? 50;
+    slider.style.setProperty('--volume-progress', slider.value + '%');
+    row.querySelector('input[type="checkbox"]').checked = value == null;
+    row.querySelector('output').textContent = slider.value + '%';
+  } else {
+    setSelectValue(row.querySelector('select'), value);
   }
 }
 
-async function saveUpscaleOverride(displayKey, project, key, control) {
-  const request = app.selectionRequest;
-  const current = () => ownsWallpaperSelection(request, displayKey, project);
-  control.disabled = true;
+async function saveWallpaperOverride(displayKey, project, key, value) {
+  const id = JSON.stringify([displayKey, project.path, key]);
+  const pending = app.playbackEdits.get(id);
+  if (pending) {
+    pending.value = value;
+    pending.request = app.selectionRequest;
+    return;
+  }
+  const edit = {value, request: app.selectionRequest};
+  app.playbackEdits.set(id, edit);
+  const target = {displayKey, projectPath: project.path};
+  const current = () => ownsWallpaperSelection(edit.request, displayKey, project);
   setLocalizedStatus('status.applyingProperties', 'working');
   try {
-    const value = await persistUpscaleOverride(displayKey, project, key,
-      control.value === '' ? null : Number(control.value));
-    const entry = perOutputEntryByKey(displayKey);
-    const saved = savedProjectsForDisplay(displayKey);
-    const updated = {...saved[project.path]};
-    if (value === null)
-      delete updated[key];
-    else
-      updated[key] = value;
-    entry['saved-projects'] = {...saved, [project.path]: updated};
-    delete entry.savedProjects;
-    updateStateOutput();
+    // Keep only the newest slider position while a write is pending. Even
+    // if an intermediate write fails, the final position still needs saving.
+    let sent;
+    do {
+      sent = edit.value;
+      try {
+        await persistWallpaperOverride(displayKey, project, key, sent);
+      } catch (error) {
+        if (sent === edit.value)
+          throw error;
+      }
+    } while (sent !== edit.value);
     if (current()) {
-      const select = dom.inspectorProperties.querySelector(`select[data-upscale="${key}"]`);
-      if (select)
-        setSelectValue(select, value);
       setLocalizedStatus('status.propertiesApplied', 'ok');
-      updateUpscaleStatus();
-      window.setTimeout(checkRendererStatus, 350);
+      if (key.endsWith('-upscale'))
+        window.setTimeout(checkRendererStatus, 350);
     }
   } catch (error) {
-    if (current()) {
-      setSelectValue(control, savedProjectsForDisplay(displayKey)[project.path]?.[key]);
-      setStatus(error.message, 'error', error.target ?? {projectPath: project.path, displayKey});
-    }
+    if (current())
+      setStatus(error.message, 'error', error.target ?? target);
   } finally {
-    control.disabled = false;
+    app.playbackEdits.delete(id);
+    if (sameWallpaper(target, app.inspectorTarget)) {
+      const row = dom.playbackControls.querySelector(`[data-override="${key}"]`);
+      if (row)
+        setPlaybackValue(row, savedProjectsForDisplay(displayKey)[project.path]?.[key]);
+      updatePlaybackSummary();
+      updateUpscaleStatus();
+    }
   }
 }
 
-function appendUpscaleControls(project) {
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  if (!displayKey || !['scene', 'video'].includes(project.type))
-    return false;
+function appendVolumeControl(setting, label, wrapper, save) {
+  const inherit = document.createElement('label');
+  inherit.className = 'volume-inherit';
+  const follow = document.createElement('input');
+  follow.type = 'checkbox';
+  inherit.append(follow, t('inspector.inherit'));
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = setting.min;
+  slider.max = setting.max;
+  slider.step = setting.step;
+  slider.setAttribute('aria-label', label.textContent);
+  const output = document.createElement('output');
+  output.className = 'value-output';
+  slider.addEventListener('input', () => save(slider.valueAsNumber));
+  follow.addEventListener('change', () => save(follow.checked ? null : slider.valueAsNumber));
+  label.append(inherit);
+  wrapper.append(slider, output);
+}
+
+function appendPlaybackSelect(setting, wrapper, inheritedValue, save) {
+  const {key} = setting;
+  const control = document.createElement('select');
+  control.setAttribute('aria-label', settingName(setting));
+  if (setting.optionKey === 'upscale')
+    control.dataset.upscale = key;
+  const options = settingOptions(setting);
+  const selected = options.find(([value]) => value === String(inheritedValue));
+  const inherited = (selected ?? options[0])[1].replace('Anime4K ', '');
+  control.append(new Option(t('inspector.inherit') + ' · ' + inherited, ''));
+  for (const [value, label] of options)
+    control.append(new Option(label, value));
+  control.addEventListener('change', () => {
+    if (control.value === '')
+      save(null);
+    else
+      save(key === 'mute' ? control.value === 'true' : Number(control.value));
+  });
+  wrapper.append(control);
+}
+
+function renderPlaybackControls() {
+  const group = dom.playbackControls;
+  group.replaceChildren();
+  if (!app.inspectorTarget)
+    return;
+  const {displayKey} = app.inspectorTarget;
+  const project = app.selectedProject;
+  if (!displayKey) {
+    group.textContent = t('display.empty');
+    dom.playbackSummary.textContent = '';
+    return;
+  }
   const saved = savedProjectsForDisplay(displayKey)[project.path];
-  const group = document.createElement('section');
-  group.className = 'property-group upscale-group';
-  const heading = document.createElement('div');
-  heading.className = 'property-group-title';
-  heading.textContent = t('upscale.title');
-  group.append(heading);
-  for (const setting of UPSCALE_SETTINGS) {
-    if (!setting.key.startsWith(project.type + '-'))
-      continue;
+  const upscale = UPSCALE_SETTINGS.filter(setting => setting.key.startsWith(project.type + '-'));
+  for (const setting of [...PLAYBACK_SETTINGS, ...upscale]) {
+    const {key} = setting;
+    if (setting === upscale[0]) {
+      const heading = document.createElement('div');
+      heading.className = 'property-group-title';
+      heading.textContent = t('upscale.title');
+      group.append(heading);
+    }
     const row = document.createElement('div');
     row.className = 'property-row';
+    row.dataset.override = key;
     const name = document.createElement('div');
-    name.className = 'property-label';
+    name.className = 'property-label property-name';
     name.textContent = settingName(setting);
     const wrapper = document.createElement('div');
     wrapper.className = 'property-control';
-    const control = document.createElement('select');
-    control.setAttribute('aria-label', name.textContent);
-    control.dataset.upscale = setting.key;
-    const options = settingOptions(setting);
-    const global = options.find(([v]) => Number(v) === (app.global[setting.key] ?? 0));
-    const inherited = (global ?? options[0])[1].replace('Anime4K ', '');
-    control.append(new Option(t('upscale.inherit') + ' · ' + inherited, ''));
-    for (const [value, label] of options)
-      control.append(new Option(label, value));
-    control.value = String(saved?.[setting.key] ?? '');
-    control.addEventListener('change', () => saveUpscaleOverride(displayKey, project, setting.key, control));
-    wrapper.append(control);
+    const save = value => {
+      setPlaybackValue(row, value);
+      updatePlaybackSummary();
+      saveWallpaperOverride(displayKey, project, key, value);
+    };
+    if (key === 'volume') {
+      appendVolumeControl(setting, name, wrapper, save);
+    } else {
+      // Older configurations can specify a default fit for the display.
+      const displayFit = key === 'content-fit' ? perOutputEntryByKey(displayKey)[key] : null;
+      appendPlaybackSelect(setting, wrapper, displayFit ?? app.global[key], save);
+    }
     row.append(name, wrapper);
-    const status = document.createElement('div');
-    status.className = 'upscale-status';
-    status.dataset.upscaleKey = setting.key;
-    status.setAttribute('role', 'status');
-    group.append(row, status);
+    const edit = app.playbackEdits.get(JSON.stringify([displayKey, project.path, key]));
+    setPlaybackValue(row, edit ? edit.value : saved?.[key]);
+    if (setting.optionKey === 'upscale') {
+      const status = document.createElement('div');
+      status.className = 'upscale-status';
+      status.dataset.upscaleKey = key;
+      status.setAttribute('role', 'status');
+      row.append(status);
+    } else if (key === 'mute' && perOutputMuted(displayKey)) {
+      const note = document.createElement('div');
+      note.className = 'property-note';
+      note.textContent = t('inspector.mutedDisplay');
+      row.append(note);
+    }
+    group.append(row);
   }
-  const note = document.createElement('div');
-  note.className = 'property-note';
-  note.textContent = t('upscale.note');
-  group.append(note);
-  dom.inspectorProperties.append(group);
+  if (upscale.length) {
+    const note = document.createElement('div');
+    note.className = 'property-note';
+    note.textContent = t('upscale.note');
+    group.append(note);
+  }
+  enhanceAllSelects(group);
+  updatePlaybackSummary();
   updateUpscaleStatus();
-  return true;
 }
 
 function renderInspector() {
   updateInspectorPanelState();
   dom.inspectorPreview.replaceChildren();
-  dom.inspectorProperties.replaceChildren();
+  dom.wallpaperControls.replaceChildren();
   app.propertySections = [];
+  const target = app.inspectorOpen
+    ? {displayKey: outputDisplayKey(wallpaperTargetOutput()), projectPath: app.selectedProject.path}
+    : null;
+  if (!sameWallpaper(target, app.inspectorTarget)) {
+    for (const section of dom.inspectorProperties.querySelectorAll('details'))
+      section.open = false;
+    dom.inspectorProperties.scrollTop = 0;
+    app.inspectorTarget = target;
+  }
+  renderPlaybackControls();
   if (!app.inspectorOpen)
     return;
 
@@ -3842,23 +3991,19 @@ function renderInspector() {
     dom.inspectorPreview.append(image);
   }
 
-  const enhanced = appendUpscaleControls(project);
   const properties = project.sceneProperties ?? [];
-  if (properties.length === 0 && enhanced) {
-    enhanceAllSelects(dom.inspectorProperties);
-    return;
-  }
   if (properties.length === 0) {
     const empty = document.createElement('p');
-    empty.className = 'empty-state is-visible';
+    empty.className = 'property-note';
     empty.textContent = t('empty.noConfigurableProperties');
-    dom.inspectorProperties.append(empty);
+    dom.wallpaperControls.append(empty);
+    dom.propertiesSummary.textContent = t('inspector.propertyCount', {count: 0});
     return;
   }
 
   let currentGroup = document.createElement('section');
   currentGroup.className = 'property-group';
-  dom.inspectorProperties.append(currentGroup);
+  dom.wallpaperControls.append(currentGroup);
   let currentSection = {
     groupProperty: null,
     element: currentGroup,
@@ -3873,7 +4018,7 @@ function renderInspector() {
       currentGroup.className = 'property-group';
       const title = createMarkupElement(property.text, property.name, 'property-group-title rich-markup', project);
       currentGroup.append(title);
-      dom.inspectorProperties.append(currentGroup);
+      dom.wallpaperControls.append(currentGroup);
       currentSection = {
         groupProperty: property,
         element: currentGroup,
@@ -3888,7 +4033,7 @@ function renderInspector() {
     currentSection.rows.push(entry);
   }
   updateInspectorVisibility();
-  enhanceAllSelects(dom.inspectorProperties);
+  enhanceAllSelects(dom.wallpaperControls);
 }
 
 function scrollProjectCardIntoView(projectPath = activeProjectPath()) {
@@ -4523,6 +4668,7 @@ function installEventHandlers() {
    Custom Select Dropdown
    =================================================== */
 const selectViews = new WeakMap();
+let nextSelectId = 0;
 
 function setSelectValue(select, value) {
   select.value = value ?? '';
@@ -4538,6 +4684,8 @@ function enhanceSelect(nativeSelect) {
   const trigger = document.createElement('div');
   trigger.className = 'custom-select-trigger';
   trigger.tabIndex = 0;
+  trigger.setAttribute('role', 'combobox');
+  trigger.setAttribute('aria-expanded', 'false');
 
   const text = document.createElement('span');
   text.className = 'custom-select-trigger-text';
@@ -4556,6 +4704,10 @@ function enhanceSelect(nativeSelect) {
 
   const dropdown = document.createElement('div');
   dropdown.className = 'custom-select-dropdown';
+  dropdown.id = `select-menu-${++nextSelectId}`;
+  dropdown.setAttribute('role', 'listbox');
+  dropdown.setAttribute('aria-hidden', 'true');
+  trigger.setAttribute('aria-controls', dropdown.id);
 
   wrapper.append(trigger, dropdown);
   nativeSelect.parentNode.insertBefore(wrapper, nativeSelect);
@@ -4571,6 +4723,10 @@ function enhanceSelect(nativeSelect) {
 
   function syncText() {
     text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
+    const label = nativeSelect.getAttribute('aria-label') || wrapper.closest('.property-row, label')
+      ?.querySelector('.property-name, .setting-name, .visually-hidden')?.textContent;
+    if (label)
+      trigger.setAttribute('aria-label', label);
   }
 
   function choose(option) {
@@ -4590,6 +4746,9 @@ function enhanceSelect(nativeSelect) {
     for (const option of choices) {
       const item = document.createElement('div');
       item.className = 'custom-select-option';
+      item.id = `${dropdown.id}-${dropdown.childElementCount}`;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(option.selected));
       item.textContent = option.textContent;
       if (option.selected) item.classList.add('is-selected');
       item.addEventListener('mousedown', evt => {
@@ -4603,13 +4762,21 @@ function enhanceSelect(nativeSelect) {
   function updateActive() {
     for (let i = 0; i < dropdown.children.length; i++)
       dropdown.children[i].classList.toggle('is-active', i === activeIndex);
-    dropdown.children[activeIndex]?.scrollIntoView({block: 'nearest'});
+    const active = dropdown.children[activeIndex];
+    if (active) {
+      trigger.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({block: 'nearest'});
+    } else {
+      trigger.removeAttribute('aria-activedescendant');
+    }
   }
 
   function open() {
     if (isOpen || nativeSelect.disabled) return;
     isOpen = true;
     wrapper.classList.add('is-open');
+    trigger.setAttribute('aria-expanded', 'true');
+    dropdown.setAttribute('aria-hidden', 'false');
     renderOptions();
     updateActive();
   }
@@ -4618,6 +4785,9 @@ function enhanceSelect(nativeSelect) {
     if (!isOpen) return;
     isOpen = false;
     wrapper.classList.remove('is-open');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.removeAttribute('aria-activedescendant');
+    dropdown.setAttribute('aria-hidden', 'true');
   }
 
   function onKey(evt) {

@@ -197,6 +197,58 @@ class WallpaperSettingsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             webui.wallpaper_update_patch("upscale", {**request, "key": "video-upscale"}, state)
 
+    def test_wallpaper_playback_settings_preserve_properties_and_other_wallpapers(self):
+        key = webui.PER_OUTPUT_PROJECTS
+        original = {"user-properties": {"volume": {"value": 37}, "mute": {"value": True}},
+                    "scene-video-upscale": 2}
+        other = {"project-path": "/lake", "saved-projects": {"/lake": {"volume": 90}}}
+        entry = {"project-path": "/other", "mute": True, "content-fit": 2,
+                 "savedProjects": {"/lake": original, "/other": {"volume": 20}}}
+        state = {"global": {key: {"panel": entry, "external": other}},
+                 "outputs": [{"displayKey": "panel"}, {"displayKey": "external"}]}
+        request = {"displayKey": "panel", "projectPath": "/lake", "projectType": "scene"}
+        snapshot = state
+        for setting, value in (("mute", False), ("volume", 0), ("content-fit", 3)):
+            patch = webui.wallpaper_update_patch(
+                "playback", {**request, "key": setting, "value": value}, snapshot)
+            snapshot = {**state, "global": patch}
+        expected = {**original, "mute": False, "volume": 0, "content-fit": 3}
+        self.assertEqual(webui.stored_project_entry(snapshot, "panel", "/lake"), expected)
+        self.assertEqual(patch[key]["external"], other)
+        self.assertEqual(patch[key]["panel"]["project-path"], "/other")
+        self.assertTrue(patch[key]["panel"]["mute"])
+        self.assertEqual(patch[key]["panel"]["content-fit"], 2)
+        self.assertEqual(webui.stored_project_entry(snapshot, "panel", "/other"), {"volume": 20})
+        self.assertNotIn("volume", original)
+        selected = webui.wallpaper_update_patch("select", request, snapshot)
+        self.assertEqual(selected[key]["panel"]["saved-projects"]["/lake"],
+                         {**expected, "project-type": "scene"})
+        for setting in ("mute", "volume", "content-fit"):
+            patch = webui.wallpaper_update_patch(
+                "playback", {**request, "key": setting, "value": None}, snapshot)
+            snapshot = {**state, "global": patch}
+        self.assertEqual(webui.stored_project_entry(snapshot, "panel", "/lake"), original)
+
+    def test_playback_values_are_typed_and_scoped_to_supported_projects(self):
+        state = {"global": {}, "outputs": [{"displayKey": "panel"}]}
+        request = {"displayKey": "panel", "projectPath": "/lake"}
+        for kind in ("scene", "web", "video"):
+            for key, value in (("volume", 100), ("mute", True), ("content-fit", 1)):
+                edit = {**request, "projectType": kind, "key": key, "value": value}
+                patch = webui.wallpaper_update_patch("playback", edit, state)
+                saved = patch[webui.PER_OUTPUT_PROJECTS]["panel"]["saved-projects"]["/lake"]
+                self.assertEqual(saved, {key: value})
+        for key, values in (("content-fit", (True, 0, 4, "1", 2.0)), ("mute", (0, 1, "false")),
+                            ("volume", (False, -1, 101, 0.5, "60")), ("video-upscale", (None, 1))):
+            for value in values:
+                with self.assertRaises(ValueError):
+                    webui.wallpaper_update_patch("playback", {
+                        **request, "projectType": "video", "key": key, "value": value,
+                    }, state)
+        for fields in ({"projectType": "web"}, {"projectType": "other", "value": 42}):
+            with self.assertRaises(ValueError):
+                webui.wallpaper_update_patch("playback", {**request, "key": "volume", **fields}, state)
+
     def test_restore_modes_for_video_and_scene_textures(self):
         state = {"global": {}, "outputs": [{"displayKey": "panel"}]}
         for kind, key in (("video", "video-upscale"), ("scene", "scene-video-upscale"),

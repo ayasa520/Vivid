@@ -4125,14 +4125,9 @@ producer_configure_renderer(Producer* producer,
     const VividDisplayPrefs* prefs =
         vivid_producer_config_display_prefs(&producer->config, display_key);
     VividProducerConfig config = producer->config;
-    const gint fit = vivid_display_prefs_content_fit(prefs);
-    if (fit != VIVID_DISPLAY_PREFS_UNSET)
-        config.content_fit = fit;
-    if (prefs)
-        config.mute = vivid_json_get_boolean(prefs->project, "mute", config.mute);
+    vivid_display_prefs_apply_settings(prefs, &config);
     config.mute |= producer->policy_muted;
 
-    vivid_display_prefs_apply_upscale(prefs, &config);
     g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
     vivid_producer_renderer_apply_config(renderer, &config,
                                           vivid_display_prefs_project_path(prefs),

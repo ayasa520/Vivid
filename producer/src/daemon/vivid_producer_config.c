@@ -504,24 +504,42 @@ vivid_display_prefs_project_path(const VividDisplayPrefs* prefs)
     return prefs ? vivid_json_get_string(prefs->project, "project-path", "") : "";
 }
 
+static JsonObject*
+display_prefs_saved_project(const VividDisplayPrefs* prefs)
+{
+    const gchar* path = vivid_display_prefs_project_path(prefs);
+    if (!*path)
+        return NULL;
+    JsonNode* node = json_object_get_member(prefs->saved_projects, path);
+    return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
+}
+
 gint
 vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs)
 {
-    return prefs
-        ? json_get_int_clamped(prefs->project, "content-fit", VIVID_DISPLAY_PREFS_UNSET, 1, 3)
-        : VIVID_DISPLAY_PREFS_UNSET;
+    if (!prefs)
+        return VIVID_DISPLAY_PREFS_UNSET;
+    const gint fallback = json_get_int_clamped(
+        prefs->project, "content-fit", VIVID_DISPLAY_PREFS_UNSET, 1, 3);
+    return json_get_int_clamped(display_prefs_saved_project(prefs), "content-fit", fallback, 1, 3);
 }
 
 void
-vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerConfig* config)
+vivid_display_prefs_apply_settings(const VividDisplayPrefs* prefs, VividProducerConfig* config)
 {
-    const gchar* path = vivid_display_prefs_project_path(prefs);
-    if (!*path || !json_object_has_member(prefs->saved_projects, path))
+    if (!prefs)
         return;
-    JsonNode* node = json_object_get_member(prefs->saved_projects, path);
-    if (!JSON_NODE_HOLDS_OBJECT(node))
-        return;
-    JsonObject* entry = json_node_get_object(node);
+    const gint fit = vivid_display_prefs_content_fit(prefs);
+    if (fit != VIVID_DISPLAY_PREFS_UNSET)
+        config->content_fit = fit;
+
+    /* Resolve the active wallpaper on the route's copy of the global settings.
+     * A display muted from the monitor menu stays silent across wallpaper
+     * switches, even when a wallpaper explicitly enables its own audio. */
+    JsonObject* entry = display_prefs_saved_project(prefs);
+    config->mute = vivid_json_get_boolean(prefs->project, "mute", FALSE) ||
+        vivid_json_get_boolean(entry, "mute", config->mute);
+    config->volume = json_get_int_clamped(entry, "volume", config->volume, 0, 100);
     config->video_upscale = json_get_int_clamped(entry, "video-upscale", config->video_upscale, 0, 4);
     config->scene_video_upscale =
         json_get_int_clamped(entry, "scene-video-upscale", config->scene_video_upscale, 0, 4);
@@ -532,11 +550,7 @@ vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerC
 gchar*
 vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs)
 {
-    const gchar* path = vivid_display_prefs_project_path(prefs);
-    if (!*path || !json_object_has_member(prefs->saved_projects, path))
-        return NULL;
-
-    JsonObject* entry = json_object_get_object_member(prefs->saved_projects, path);
+    JsonObject* entry = display_prefs_saved_project(prefs);
     if (!entry)
         return NULL;
     JsonNode* node = json_object_get_member(entry, "user-properties");

@@ -376,10 +376,8 @@ def load_producer_capture_settings(config_path, display_key, project):
     display = global_config["per-output-projects"][display_key]
     project = project or display["project-path"]
 
-    # Match producer_apply_config_to_global_renderer / producer_render_route_apply_config:
-    # graphics, audio gain and GPU selection come from global configuration; the display
-    # can override content-fit and mute. Both upscaling and user properties belong
-    # to the project selected for this capture, which can differ from the live wallpaper.
+    # Resolve overrides for the requested capture, which can differ from the
+    # live wallpaper on this display. A muted display always stays silent.
     config_keys = {
         "render_node": "render-device",
         "content_fit": "content-fit",
@@ -408,14 +406,15 @@ def load_producer_capture_settings(config_path, display_key, project):
         [source["path"] for source in sources if source["type"] == "steam"]
         if isinstance(sources, list) else [global_config.get("change-wallpaper-directory-path", "")]
     )
-    for argument, key in (("content_fit", "content-fit"), ("mute", "mute")):
-        if key in display:
-            settings[argument] = display[key]
+    if "content-fit" in display:
+        settings["content_fit"] = display["content-fit"]
     saved_project = display.get("saved-projects", {}).get(project, {})
-    for argument in ("video_upscale", "image_upscale"):
+    for argument in ("content_fit", "mute", "volume", "video_upscale", "image_upscale"):
         key = config_keys[argument]
-        if key in saved_project:
+        if saved_project.get(key) is not None:
             settings[argument] = saved_project[key]
+    if display.get("mute"):
+        settings["mute"] = True
     return settings, dict(saved_project.get("user-properties", {}))
 
 

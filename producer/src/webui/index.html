@@ -118,7 +118,30 @@
             <button id="inspectorReport" class="secondary-button" type="button" data-i18n="report.action">Report issue</button>
           </div>
           <div id="inspectorPreview" class="inspector-preview"></div>
-          <div id="inspectorProperties" class="inspector-properties"></div>
+          <div id="inspectorProperties" class="inspector-properties">
+            <details class="inspector-section" id="playbackSection">
+              <summary>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 7h4m5 0h9M3 17h9m5 0h4"/>
+                  <circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>
+                </svg>
+                <span data-i18n="inspector.playback">Playback and display</span>
+                <span class="inspector-summary" id="playbackSummary"></span>
+              </summary>
+              <div id="playbackControls" class="inspector-controls playback-controls"></div>
+            </details>
+            <details class="inspector-section" id="propertiesSection">
+              <summary>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="3"/>
+                  <circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L6 20"/>
+                </svg>
+                <span data-i18n="inspector.properties">Wallpaper properties</span>
+                <span class="inspector-summary" id="propertiesSummary"></span>
+              </summary>
+              <div id="wallpaperControls" class="inspector-controls"></div>
+            </details>
+          </div>
         </aside>
       </section>
     </section>

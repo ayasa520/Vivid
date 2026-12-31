@@ -147,7 +147,7 @@ const VividDisplayPrefs* vivid_producer_config_display_prefs(
 
 const gchar* vivid_display_prefs_project_path(const VividDisplayPrefs* prefs);
 gint vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs);
-void vivid_display_prefs_apply_upscale(const VividDisplayPrefs* prefs, VividProducerConfig* config);
+void vivid_display_prefs_apply_settings(const VividDisplayPrefs* prefs, VividProducerConfig* config);
 gchar* vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs);
 
 JsonNode* vivid_producer_config_snapshot(const VividProducerConfig* config);

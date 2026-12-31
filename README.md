@@ -54,12 +54,20 @@ CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
 tries a software decoder, including on Jetson systems with only V4L2 decoding.
 Rendering still requires Vulkan and DMA-BUF support.
 
+### Per-wallpaper settings
+
+Click the gear on a wallpaper card to open two sections, both collapsed by default.
+**Playback and display** lets you set fit mode, mute, volume and supported super
+resolution options for this wallpaper on the selected display. Each setting
+follows the global default until you change it. Choose **Global** to restore
+that link. For volume, drag the slider to set a level or check **Global** to
+follow the global volume again. **Wallpaper properties** contains the controls
+provided by the wallpaper author.
+
 ### Super resolution
 
 Settings → Playback has separate defaults for video wallpapers, embedded scene
-videos and experimental scene images. The gear on a wallpaper card overrides
-each default for that display and wallpaper. Choose Global to remove the override.
-All three settings default to off.
+videos and experimental scene images. All three global settings default to off.
 
 [Anime4K](https://github.com/bloc97/Anime4K) S and M run the ×2 upscaler
 when both dimensions are enlarged by more than 20%. S uses less GPU time.

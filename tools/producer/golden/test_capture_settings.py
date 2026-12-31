@@ -32,9 +32,11 @@ class CaptureSettingsTest(unittest.TestCase):
     def test_project_precedence(self):
         display = {
             "project-path": "/current",
+            "content-fit": 2,
             "saved-projects": {
                 "/current": {"scene-image-upscale": 0, "scene-video-upscale": 0},
                 "/capture": {
+                    "content-fit": 3, "mute": False, "volume": 0,
                     "scene-image-upscale": 3,
                     "scene-video-upscale": 2,
                     "user-properties": {"tint": "1 0 0"},
@@ -43,7 +45,8 @@ class CaptureSettingsTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
-            config.write_text(json.dumps({"global": {"per-output-projects": {"DP-1": display}}}))
+            global_config = {"volume": 75, "mute": True, "per-output-projects": {"DP-1": display}}
+            config.write_text(json.dumps({"global": global_config}))
             scenario = Path(directory) / "scenario.json"
             scenario.write_text(json.dumps({"project": "/capture"}))
             cli = ["--library", "libVividScene.so", "--output", "frame.png",
@@ -51,11 +54,17 @@ class CaptureSettingsTest(unittest.TestCase):
 
             args, _, saved = parse_capture_inputs(build_parser(), cli)
             self.assertEqual((args.project, args.image_upscale, args.video_upscale), ("/capture", 3, 2))
+            self.assertEqual((args.content_fit, args.mute, args.volume), (3, False, 0))
             self.assertEqual(saved, {"tint": "1 0 0"})
 
             args, _, saved = parse_capture_inputs(build_parser(), cli + ["--project", "/current"])
             self.assertEqual((args.project, args.image_upscale, args.video_upscale), ("/current", 0, 0))
+            self.assertEqual((args.content_fit, args.mute, args.volume), (2, True, 75))
             self.assertEqual(saved, {})
+
+            display["mute"] = True
+            config.write_text(json.dumps({"global": global_config}))
+            self.assertTrue(load_producer_capture_settings(config, "DP-1", "/capture")[0]["mute"])
 
 
 if __name__ == "__main__":

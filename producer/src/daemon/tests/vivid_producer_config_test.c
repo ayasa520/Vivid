@@ -91,7 +91,7 @@ test_upscale_preferences(void)
     g_assert_true(vivid_producer_config_apply_control(
         &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
     VividProducerConfig route = config;
-    vivid_display_prefs_apply_upscale(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
+    vivid_display_prefs_apply_settings(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
     g_assert_cmpint(route.video_upscale, ==, 1);
     g_assert_cmpint(route.scene_video_upscale, ==, 0);
     g_assert_cmpint(route.scene_image_upscale, ==, 2);
@@ -116,10 +116,79 @@ test_upscale_preferences(void)
     g_assert_cmpint(config.scene_video_upscale, ==, 4);
     g_assert_cmpint(config.scene_image_upscale, ==, 4);
     route = config;
-    vivid_display_prefs_apply_upscale(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
+    vivid_display_prefs_apply_settings(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
     g_assert_cmpint(route.video_upscale, ==, 4);
     g_assert_cmpint(route.scene_video_upscale, ==, 3);
     g_assert_cmpint(route.scene_image_upscale, ==, 3);
+    vivid_producer_config_clear(&config);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+}
+
+static void
+test_wallpaper_playback_preferences(void)
+{
+    g_autofree gchar* root = g_dir_make_tmp("vivid-playback-XXXXXX", NULL);
+    g_autofree gchar* path = g_build_filename(root, "config.json", NULL);
+    VividProducerConfig config;
+    vivid_producer_config_init(&config, path);
+    VividConfigChanges changes;
+    g_autoptr(JsonNode) initial = json_from_string(
+        "{\"mute\":true,\"volume\":63,\"content-fit\":1,\"per-output-projects\":{"
+        "\"DP-1\":{\"project-path\":\"a\",\"content-fit\":2,\"saved-projects\":{"
+        "\"a\":{\"content-fit\":3,\"mute\":false,\"volume\":0,\"user-properties\":{\"volume\":82}},"
+        "\"b\":{\"volume\":90}}},\"DP-2\":{\"project-path\":\"a\",\"mute\":true,"
+        "\"saved-projects\":{\"a\":{\"mute\":false}}}}}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(initial), &changes, NULL));
+    g_assert_true(vivid_producer_config_save(&config));
+    vivid_producer_config_reset_defaults(&config);
+    g_assert_true(vivid_producer_config_load(&config));
+
+    const VividDisplayPrefs* prefs = vivid_producer_config_display_prefs(&config, "DP-1");
+    VividProducerConfig route = config;
+    vivid_display_prefs_apply_settings(prefs, &route);
+    g_assert_cmpint(vivid_display_prefs_content_fit(prefs), ==, 3);
+    g_assert_cmpint(route.content_fit, ==, 3);
+    g_assert_false(route.mute);
+    g_assert_cmpint(route.volume, ==, 0);
+    g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
+    g_assert_cmpstr(properties, ==, "{\"volume\":82}");
+
+    route = config;
+    vivid_display_prefs_apply_settings(vivid_producer_config_display_prefs(&config, "DP-2"), &route);
+    g_assert_true(route.mute);
+    g_assert_cmpint(route.content_fit, ==, 1);
+    g_assert_cmpint(route.volume, ==, 63);
+
+    const struct {
+        const gchar* patch;
+        gboolean rebind;
+        gint fit;
+        gboolean mute;
+        gint volume;
+    } steps[] = {
+        {"{\"per-output-projects\":{\"DP-1\":{\"project-path\":\"a\",\"content-fit\":2,\"mute\":false,"
+         "\"saved-projects\":{\"a\":{\"content-fit\":1,\"volume\":100}}}}}", TRUE, 1, TRUE, 100},
+        {"{\"volume\":24,\"mute\":false}", FALSE, 1, FALSE, 100},
+        {"{\"per-output-projects\":{\"DP-1\":{\"project-path\":\"a\",\"content-fit\":2,"
+         "\"saved-projects\":{\"a\":{\"content-fit\":1,\"mute\":true}}}}}", FALSE, 1, TRUE, 24},
+        {"{\"per-output-projects\":{\"DP-1\":{\"project-path\":\"a\",\"content-fit\":2,"
+         "\"saved-projects\":{\"b\":{\"content-fit\":3,\"volume\":100}}}}}", TRUE, 2, FALSE, 24},
+        {"{\"per-output-projects\":{\"DP-1\":{\"project-path\":\"a\"}}}", TRUE, 1, FALSE, 24},
+        {"{\"content-fit\":2,\"mute\":true,\"volume\":77}", TRUE, 2, TRUE, 77},
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(steps); ++i) {
+        g_autoptr(JsonNode) patch = json_from_string(steps[i].patch, NULL);
+        g_assert_true(vivid_producer_config_apply_control(
+            &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+        g_assert_cmpint(changes.rebind_outputs, ==, steps[i].rebind);
+        route = config;
+        vivid_display_prefs_apply_settings(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
+        g_assert_cmpint(route.content_fit, ==, steps[i].fit);
+        g_assert_cmpint(route.mute, ==, steps[i].mute);
+        g_assert_cmpint(route.volume, ==, steps[i].volume);
+    }
     vivid_producer_config_clear(&config);
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(root), ==, 0);
@@ -316,6 +385,7 @@ main(int argc, char** argv)
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
     g_test_add_func("/config/display-project", test_display_project);
     g_test_add_func("/config/upscale-preferences", test_upscale_preferences);
+    g_test_add_func("/config/wallpaper-playback-preferences", test_wallpaper_playback_preferences);
     g_test_add_func("/config/wallpaper-sources", test_wallpaper_sources);
     g_test_add_func("/config/scene-asset-sources", test_scene_asset_sources);
     g_test_add_func("/config/output-changes", test_output_changes);

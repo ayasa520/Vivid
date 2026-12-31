@@ -67,6 +67,20 @@ test('a local video report omits filenames and unrelated configuration', () => {
   assert.doesNotMatch(result, /Family|user|@|Workshop|Scene/);
 });
 
+test('playback diagnostics describe the chosen wallpaper and respect display mute', () => {
+  const project = {path: '/lake', type: 'video'};
+  const entry = {'content-fit': 2, 'saved-projects': {
+    '/lake': {'content-fit': 3, mute: false, volume: 0, 'user-properties': {volume: 90}},
+  }};
+  const state = {global: {'content-fit': 1, mute: true, volume: 60, 'per-output-projects': {panel: entry}}};
+  const report = () => wallpaperDiagnostics({project, state, environment: {}, displayKey: 'panel', errors: []});
+  assert.match(report(), /Playback: stretch · unmuted · volume=0%/);
+  entry.mute = true;
+  assert.match(report(), /Playback: stretch · muted · volume=0%/);
+  project.path = '/other';
+  assert.match(report(), /Playback: fill · muted · volume=60%/);
+});
+
 test('drafts preserve edited text and never interpret it as extra query parameters', () => {
   const title = 'Video + 音频 &labels=bug #123';
   const description = '黑屏 🖥️\nA+B & ? = % #';
