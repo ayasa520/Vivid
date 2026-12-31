@@ -96,6 +96,36 @@ def default_socket_path():
     return str(pathlib.Path(host_runtime_dir) / "vivid" / "display-v1.sock")
 
 
+def report_environment():
+    """Identify the running build and host without exposing paths or hostnames."""
+    flatpak = pathlib.Path("/.flatpak-info").is_file()
+    package = "native"
+    if flatpak:
+        package = "Flatpak"
+    elif os.environ.get("APPIMAGE") or os.environ.get("APPDIR"):
+        package = "AppImage"
+    try:
+        version = pathlib.Path(__file__).with_name("version.txt").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        version = os.environ.get("VIVID_BUILD_VERSION", "development")
+
+    # /etc/os-release inside Flatpak describes the runtime, not the host.
+    release = pathlib.Path("/run/host/os-release" if flatpak else "/etc/os-release")
+    try:
+        lines = release.read_text(encoding="utf-8").splitlines()
+        distro = next((line.partition("=")[2].strip('"') for line in lines if line.startswith("PRETTY_NAME=")),
+                      "Linux")
+    except (OSError, UnicodeError):
+        distro = "Linux"
+    kernel = os.uname()
+    return {
+        "version": version, "package": package, "os": distro,
+        "kernel": kernel.release, "arch": kernel.machine,
+        "desktop": os.environ.get("XDG_CURRENT_DESKTOP", ""),
+        "session": os.environ.get("XDG_SESSION_TYPE", ""),
+    }
+
+
 def encode_frame(opcode, body=b""):
     if len(body) > MAX_BODY_BYTES:
         raise ValueError(f"frame body too large: {len(body)} bytes")
@@ -998,6 +1028,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                                            {J["CONTROL_ENVELOPE"]["statusOnly"]: True})
                 state = response_payload(control)
                 self._send_json(200, {"ok": True, "errors": state.get("renderer-errors", []),
+                                      "errorTargets": state.get("renderer-error-targets", {}),
                                       "upscaling": state.get("renderer-upscaling", {})})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
@@ -1006,7 +1037,8 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
         if request_path == "/api/state":
             try:
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE)
-                self._send_json(200, {"ok": True, "control": control})
+                self._send_json(200, {"ok": True, "control": control,
+                                      "environment": self.server.report_environment})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
@@ -1147,6 +1179,7 @@ def main():
     httpd = ThreadingHTTPServer((args.host, args.port), VividWebUIHandler)
     httpd.socket_path = args.socket
     httpd.web_root = args.web_root
+    httpd.report_environment = report_environment()
     print(f"VividWebUI: http://{args.host}:{args.port}", flush=True)
     httpd.serve_forever()
 

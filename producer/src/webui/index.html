@@ -115,6 +115,7 @@
               <p id="inspectorSubtitle" data-i18n="inspector.noneSelected">No wallpaper selected</p>
             </div>
             <span id="inspectorType" class="type-badge" data-i18n="type.none">None</span>
+            <button id="inspectorReport" class="secondary-button" type="button" data-i18n="report.action">Report issue</button>
           </div>
           <div id="inspectorPreview" class="inspector-preview"></div>
           <div id="inspectorProperties" class="inspector-properties"></div>
@@ -215,9 +216,52 @@
     <p id="errorHint" hidden></p>
     <pre id="errorDetails"></pre>
     <form method="dialog" class="error-actions">
+      <div id="errorReports"></div>
       <button type="button" id="errorSettings" class="secondary-button" data-i18n="error.settings" hidden>Resource settings</button>
       <button type="submit" class="primary-button" data-i18n="action.close" autofocus>Close</button>
     </form>
+  </dialog>
+
+  <dialog id="reportDialog" class="report-dialog" aria-labelledby="reportTitle" aria-describedby="reportProject reportPrivacy">
+    <header class="report-header">
+      <div>
+        <h2 id="reportTitle" data-i18n="report.title">Report a wallpaper issue</h2>
+        <p id="reportProject"></p>
+      </div>
+      <button id="reportClose" type="button" class="icon-button secondary-button" data-i18n-aria-label="action.close" aria-label="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <label>
+      <span data-i18n="report.subject">Title</span>
+      <input id="reportSubject" type="text" maxlength="120" autocomplete="off">
+    </label>
+    <label>
+      <span data-i18n="report.description">What went wrong?</span>
+      <textarea id="reportDescription" rows="3" data-i18n-placeholder="report.placeholder" autocomplete="off" autofocus></textarea>
+    </label>
+    <label>
+      <span data-i18n="report.diagnostics">Diagnostics (editable)</span>
+      <textarea id="reportDiagnostics" rows="8" spellcheck="false" autocomplete="off"></textarea>
+    </label>
+    <p id="reportPrivacy"></p>
+    <p id="reportLength" hidden></p>
+    <p id="reportStatus" role="status"></p>
+    <textarea id="reportManualCopy" readonly hidden data-i18n-aria-label="report.copy"></textarea>
+    <footer class="report-actions">
+      <button id="reportCopy" type="button" class="secondary-button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"/></svg>
+        <span data-i18n="report.copy">Copy report</span>
+      </button>
+      <a id="reportMail" class="secondary-button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>
+        <span data-i18n="report.mail">Draft email</span>
+      </a>
+      <a id="reportGithub" class="primary-button" target="_blank" rel="noopener noreferrer">
+        <span data-i18n="report.github">New GitHub issue</span>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3 10 14M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>
+      </a>
+    </footer>
   </dialog>
 
   <script src="./main.js" type="module"></script>

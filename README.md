@@ -155,6 +155,19 @@ to automatic discovery. The settings page shows the resolved path.
 If loading fails, the controller displays a dialog with the diagnostic.
 See [scene resources and compatibility checks](docs/scene-assets.md).
 
+## Report a wallpaper issue
+
+Hover over a wallpaper card and click the **Report issue** icon in the upper
+left. This leaves the current wallpaper running. You can also choose **Report
+issue** in the wallpaper properties panel or a wallpaper error dialog.
+
+Describe what happened and how to reproduce it. Review the Workshop link if
+available, Vivid version, system, GPU, display settings and relevant errors.
+You can edit or remove these details. Choose **Draft email** to open your
+email client or **New GitHub issue** to open a public issue draft for Vivid.
+Send or submit it there. If the report is too long for a link or you have
+no email client configured, use **Copy report** to copy the body.
+
 ## Use local video wallpapers
 
 In **Settings → Wallpaper Library**, enter a video file path or a folder containing

@@ -834,6 +834,7 @@ static void
 add_renderer_status(Producer* producer, JsonObject* object)
 {
     JsonArray* errors = json_array_new();
+    JsonObject* error_targets = json_object_new();
     JsonObject* upscales = json_object_new();
     for (guint i = 0; producer->routes && i < producer->routes->len; ++i) {
         RenderRoute* route = g_ptr_array_index(producer->routes, i);
@@ -842,6 +843,20 @@ add_renderer_status(Producer* producer, JsonObject* object)
             continue;
         const gchar* startup = vivid_producer_renderer_startup_error(route->renderer);
         const gchar* runtime = vivid_producer_renderer_runtime_error(route->renderer);
+        const gchar* project = vivid_producer_renderer_project_path(route->renderer);
+        const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
+        /* A delayed error can belong to a different monitor than the one
+         * being edited. Keep the existing messages and identify their source
+         * once per failed route, in the same snapshot as the diagnostics. */
+        if (startup || runtime || (details && details->len && json_array_get_length(errors) < 8)) {
+            const Output* primary = route->clone_route ? producer_primary_output(producer) : NULL;
+            const gchar* key = primary ? primary->display_key : route->display_key;
+            g_autofree gchar* id = g_strdup_printf("%u", route->route_id);
+            JsonObject* target = json_object_new();
+            json_object_set_string_member(target, "projectPath", project ? project : "");
+            json_object_set_string_member(target, "displayKey", key ? key : "");
+            json_object_set_object_member(error_targets, id, target);
+        }
         if (startup || runtime) {
             g_autofree gchar* message = g_strdup_printf(
                 startup ? "renderer route %u failed to start: %s" : "renderer route %u failed: %s",
@@ -849,7 +864,6 @@ add_renderer_status(Producer* producer, JsonObject* object)
             json_array_add_string_element(errors, message);
             continue;
         }
-        const gchar* project = vivid_producer_renderer_project_path(route->renderer);
         g_autoptr(JsonObject) status = vivid_producer_renderer_dup_upscale_status(route->renderer);
         if (status)
             json_object_set_string_member(status, "projectPath", project);
@@ -859,7 +873,6 @@ add_renderer_status(Producer* producer, JsonObject* object)
                 continue;
             json_object_set_object_member(upscales, output->display_key, json_object_ref(status));
         }
-        const GPtrArray* details = vivid_producer_renderer_scene_errors(route->renderer);
         if (!details || !details->len)
             continue;
         g_autofree gchar* name = project && *project ? g_path_get_basename(project) : NULL;
@@ -871,6 +884,7 @@ add_renderer_status(Producer* producer, JsonObject* object)
         }
     }
     json_object_set_array_member(object, "renderer-errors", errors);
+    json_object_set_object_member(object, "renderer-error-targets", error_targets);
     json_object_set_object_member(object, "renderer-upscaling", upscales);
 }
 

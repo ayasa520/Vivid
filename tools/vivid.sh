@@ -31,7 +31,7 @@ Usage:
   tools/vivid.sh protocol {regen|check}
 
   tools/vivid.sh test
-  # Runs the native suites via ctest and the WebUI tests via unittest.
+  # Runs the native suites via ctest and WebUI tests via unittest and Node.js (if available).
   # Requires a prior `tools/vivid.sh build direct-run`, which also builds the
   # test executables.
 
@@ -563,6 +563,13 @@ run_tests() {
     echo "==> WebUI tests"
     if ! (cd "${VIVID_WEBUI_SOURCE_DIR}" && python3 -m unittest discover -s tests); then
         failed=1
+    fi
+    if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)'; then
+        if ! (cd "${VIVID_WEBUI_SOURCE_DIR}" && node --test tests/*.test.mjs); then
+            failed=1
+        fi
+    else
+        echo "Skip: WebUI JavaScript tests require Node.js 18 or later" >&2
     fi
     local test_dir
     for test_dir in "${VIVID_DIRECT_RUN_SCENE_BUILD_DIR}" "${VIVID_DIRECT_RUN_DAEMON_BUILD_DIR}"; do

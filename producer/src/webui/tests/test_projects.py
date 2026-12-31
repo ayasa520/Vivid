@@ -9,6 +9,43 @@ from unittest import mock
 import vivid_webui_server as webui
 
 
+class ReportEnvironmentTest(unittest.TestCase):
+    def test_packaged_version_and_host_distribution_without_launch_paths(self):
+        with mock.patch.dict(webui.os.environ, {
+            "APPIMAGE": "/private/Vivid.AppImage", "VIVID_BUILD_VERSION": "development",
+            "XDG_CURRENT_DESKTOP": "KDE", "XDG_SESSION_TYPE": "wayland",
+        }, clear=True), mock.patch.object(pathlib.Path, "is_file", return_value=False), \
+                mock.patch.object(pathlib.Path, "read_text", side_effect=["1.2.3\n", 'PRETTY_NAME="Test Linux"']):
+            info = webui.report_environment()
+        self.assertEqual(info["package"], "AppImage")
+        self.assertEqual(info["version"], "1.2.3")
+        self.assertEqual(info["os"], "Test Linux")
+        self.assertEqual(info["desktop"], "KDE")
+        self.assertEqual(info["session"], "wayland")
+        self.assertNotIn("private", json.dumps(info))
+
+    def test_missing_optional_metadata_does_not_block_the_controller(self):
+        with mock.patch.dict(webui.os.environ, {"VIVID_BUILD_VERSION": "dev-123"}, clear=True), \
+                mock.patch.object(pathlib.Path, "read_text", side_effect=OSError):
+            info = webui.report_environment()
+        self.assertEqual(info["version"], "dev-123")
+        self.assertEqual(info["os"], "Linux")
+
+    def test_renderer_errors_keep_their_targets_in_the_status_snapshot(self):
+        handler = webui.VividWebUIHandler.__new__(webui.VividWebUIHandler)
+        handler.server = mock.Mock(socket_path="unused")
+        handler.path = "/api/renderer-status"
+        handler._send_json = mock.Mock()
+        errors = ["renderer route 7 failed to start: missing scene"]
+        targets = {"7": {"displayKey": "secondary", "projectPath": "/lake"}}
+        state = {"renderer-errors": errors, "renderer-error-targets": targets}
+        with mock.patch.object(webui, "producer_control", return_value={"payload": state}):
+            handler.do_GET()
+        handler._send_json.assert_called_once_with(200, {
+            "ok": True, "errors": errors, "errorTargets": targets, "upscaling": {},
+        })
+
+
 class ResourceDirectoryTest(unittest.TestCase):
     def setUp(self):
         handler = webui.VividWebUIHandler

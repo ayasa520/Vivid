@@ -236,7 +236,8 @@ textarea {
 }
 
 /* ----- Buttons ----- */
-button {
+button,
+:where(.report-actions) a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -262,11 +263,13 @@ button:hover {
   background: var(--fill-2);
 }
 
-button:active {
+button:active,
+.report-actions a:active {
   transform: scale(0.95);
 }
 
-button:focus-visible {
+button:focus-visible,
+.report-actions a:focus-visible {
   outline: 2px solid var(--accent-60);
   outline-offset: 2px;
 }
@@ -278,15 +281,15 @@ button:disabled {
 }
 
 /* Primary button (accent) */
-button.primary-button,
-button:not(.secondary-button):not(.danger-button):not(.tab):not(.icon-button):not(.project-select-button):not(.project-settings-button):not(.inspector-back-button):not(.display-monitor):not(.display-monitor-menu-button):not(.display-monitor-menu-item) {
+.primary-button,
+button:not(.secondary-button):not(.danger-button):not(.tab):not(.icon-button):not(.project-select-button):not(.project-action):not(.inspector-back-button):not(.display-monitor):not(.display-monitor-menu-button):not(.display-monitor-menu-item) {
   background: var(--accent);
   color: #fff;
   box-shadow: 0 4px 14px var(--accent-40);
 }
 
-button.primary-button:hover,
-button:not(.secondary-button):not(.danger-button):not(.tab):not(.icon-button):not(.project-select-button):not(.project-settings-button):not(.inspector-back-button):not(.display-monitor):not(.display-monitor-menu-button):not(.display-monitor-menu-item):hover {
+.primary-button:hover,
+button:not(.secondary-button):not(.danger-button):not(.tab):not(.icon-button):not(.project-select-button):not(.project-action):not(.inspector-back-button):not(.display-monitor):not(.display-monitor-menu-button):not(.display-monitor-menu-item):hover {
   background: var(--accent-hover);
   box-shadow: 0 6px 20px var(--accent-40);
 }
@@ -1029,15 +1032,22 @@ h2 {
 }
 
 .project-select-button:focus-visible,
-.project-settings-button:focus-visible {
+.project-action:focus-visible {
   outline: 2px solid var(--accent-60);
   outline-offset: 2px;
 }
 
-/* Settings gear button on card */
+/* Wallpaper card actions */
 .project-settings-button {
-  position: absolute;
   right: 14px;
+}
+
+.project-report-button {
+  left: 14px;
+}
+
+.project-action {
+  position: absolute;
   top: 14px;
   z-index: 4;
   display: inline-grid;
@@ -1062,22 +1072,22 @@ h2 {
     color 200ms ease;
 }
 
-.project-card:hover .project-settings-button,
-.project-card:focus-within .project-settings-button,
-.project-card.is-active .project-settings-button {
+.project-card:hover .project-action,
+.project-card:focus-within .project-action,
+.project-card.is-active .project-action {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0) scale(1);
 }
 
-.project-settings-button:hover {
+.project-action:hover {
   border-color: var(--accent-40);
   background: var(--content-solid);
   color: var(--accent);
   box-shadow: var(--edge-glow), 0 8px 24px var(--accent-20);
 }
 
-.project-settings-button .icon {
+.project-action .icon {
   width: 16px;
   height: 16px;
 }
@@ -1222,6 +1232,13 @@ h2 {
 .inspector-back-button {
   display: inline-flex;
   flex: 0 0 auto;
+}
+
+#inspectorReport {
+  flex-shrink: 0;
+  padding: 4px 9px;
+  min-height: 30px;
+  font-size: 12px;
 }
 
 #inspectorTitle {
@@ -1514,7 +1531,8 @@ h2 {
 }
 
 .assets-directory-actions,
-.error-actions {
+.error-actions,
+.report-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -1522,7 +1540,8 @@ h2 {
   margin-top: 6px;
 }
 
-.error-dialog {
+.error-dialog,
+.report-dialog {
   width: min(490px, calc(100% - 32px));
   max-height: calc(100dvh - 32px);
   margin: auto;
@@ -1534,11 +1553,13 @@ h2 {
   padding: 20px;
 }
 
-.error-dialog::backdrop {
+.error-dialog::backdrop,
+.report-dialog::backdrop {
   background: rgb(0 0 0 / 42%);
 }
 
-.error-dialog [hidden] {
+.error-dialog [hidden],
+.report-dialog [hidden] {
   display: none;
 }
 
@@ -1562,6 +1583,102 @@ h2 {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 14px 0 18px;
+}
+
+#errorReports {
+  display: contents;
+}
+
+#errorReports button {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.report-dialog[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(590px, calc(100% - 24px));
+  gap: 14px;
+  overscroll-behavior: contain;
+}
+
+.report-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.report-header > div {
+  min-width: 0;
+}
+
+.report-header h2 {
+  margin: 0 0 3px;
+  font-size: 19px;
+}
+
+.report-dialog p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+#reportProject {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.report-dialog label {
+  display: grid;
+  gap: 6px;
+}
+
+.report-dialog label span {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.report-dialog textarea {
+  padding-block: 9px;
+  line-height: 1.5;
+}
+
+.report-dialog textarea::placeholder {
+  color: var(--text-3);
+}
+
+#reportDiagnostics {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--fill-1);
+}
+
+#reportLength {
+  padding: 8px 10px;
+  background: var(--warning-20);
+  border-radius: var(--radius-sm);
+}
+
+#reportStatus:empty {
+  display: none;
+}
+
+#reportCopy {
+  margin-right: auto;
+}
+
+.report-actions a {
+  text-decoration: none;
+}
+
+:root[data-theme="dark"] .report-actions .primary-button {
+  color: var(--bg);
 }
 
 .reset-section {
@@ -2078,6 +2195,17 @@ pre {
 
 /* ----- Responsive: Extra small (< 460px) ----- */
 @media (max-width: 460px) {
+  .report-dialog[open] {
+    padding: 14px;
+    gap: 10px;
+  }
+
+  .report-actions > * {
+    flex: 1 0 auto;
+    font-size: 13px;
+    padding-inline: 10px;
+  }
+
   .app-shell {
     width: min(100vw - 12px, 1480px);
     --app-block-padding: 12px;

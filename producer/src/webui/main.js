@@ -1,3 +1,5 @@
+import {reportDraft, reportEmail, wallpaperDiagnostics, workshopId} from './wallpaper-report.mjs';
+
 const dom = {
   statusText: document.querySelector('#statusText'),
   gpuWarning: document.querySelector('#gpuWarning'),
@@ -32,6 +34,7 @@ const dom = {
   inspector: document.querySelector('.inspector'),
   inspectorSubtitle: document.querySelector('#inspectorSubtitle'),
   inspectorType: document.querySelector('#inspectorType'),
+  inspectorReport: document.querySelector('#inspectorReport'),
   inspectorPreview: document.querySelector('#inspectorPreview'),
   inspectorProperties: document.querySelector('#inspectorProperties'),
   sceneAssetsDirectory: document.querySelector('#sceneAssetsDirectory'),
@@ -43,6 +46,20 @@ const dom = {
   errorDetails: document.querySelector('#errorDetails'),
   errorHint: document.querySelector('#errorHint'),
   errorSettings: document.querySelector('#errorSettings'),
+  errorReports: document.querySelector('#errorReports'),
+  reportDialog: document.querySelector('#reportDialog'),
+  reportProject: document.querySelector('#reportProject'),
+  reportSubject: document.querySelector('#reportSubject'),
+  reportDescription: document.querySelector('#reportDescription'),
+  reportDiagnostics: document.querySelector('#reportDiagnostics'),
+  reportPrivacy: document.querySelector('#reportPrivacy'),
+  reportLength: document.querySelector('#reportLength'),
+  reportStatus: document.querySelector('#reportStatus'),
+  reportCopy: document.querySelector('#reportCopy'),
+  reportManualCopy: document.querySelector('#reportManualCopy'),
+  reportMail: document.querySelector('#reportMail'),
+  reportGithub: document.querySelector('#reportGithub'),
+  reportClose: document.querySelector('#reportClose'),
   settingsForm: document.querySelector('#settingsForm'),
   stateDetails: document.querySelector('.state-details'),
   stateOutput: document.querySelector('#stateOutput'),
@@ -50,6 +67,7 @@ const dom = {
 
 const app = {
   state: {},
+  environment: {},
   global: {},
   projects: [],
   projectByPath: new Map(),
@@ -71,7 +89,8 @@ const app = {
   inspectorOpen: false,
   displayModalOpen: false,
   assetRequest: 0,
-  rendererErrors: new Set(),
+  rendererErrors: new Map(),
+  errorReports: [],
   statusRequestPending: false,
   statusError: '',
   locale: 'en',
@@ -149,6 +168,22 @@ const TRANSLATIONS = {
     'rating.Everyone': 'Everyone',
     'rating.Mature': 'Mature',
     'rating.Questionable': 'Questionable',
+    'report.action': 'Report issue',
+    'report.wallpaper': 'Report an issue with {title}',
+    'report.title': 'Report a wallpaper issue',
+    'report.subject': 'Title',
+    'report.defaultSubject': '[Vivid] {type} wallpaper issue',
+    'report.description': 'What went wrong?',
+    'report.placeholder': 'What did you see, and how can we reproduce it? For example, the screen stays black but the audio plays.',
+    'report.diagnostics': 'Diagnostics (editable)',
+    'report.privacy': 'Review the draft before sending. GitHub issues are public. Email goes to {email}.',
+    'report.copy': 'Copy report',
+    'report.copied': 'Report copied.',
+    'report.manualCopy': 'Copy the selected text manually.',
+    'report.longMail': 'The email link can only fill in the title. Copy the report first and paste it into the email.',
+    'report.longBoth': 'These links can only fill in the title. Copy the report first and paste it into the draft.',
+    'report.mail': 'Draft email',
+    'report.github': 'New GitHub issue',
     'reset.defaultsDescription': 'Restore all global settings and wallpaper-specific settings to their defaults.',
     'section.playback': 'Playback',
     'section.developer': 'Developer',
@@ -376,6 +411,22 @@ const TRANSLATIONS = {
     'rating.Everyone': '全年龄',
     'rating.Mature': '成人',
     'rating.Questionable': '敏感',
+    'report.action': '报告问题',
+    'report.wallpaper': '报告“{title}”的问题',
+    'report.title': '报告壁纸问题',
+    'report.subject': '标题',
+    'report.defaultSubject': '[Vivid] {type}壁纸异常',
+    'report.description': '问题描述',
+    'report.placeholder': '请描述异常现象和复现步骤。例如，切换到这张壁纸后有声音，但画面一直是黑色。',
+    'report.diagnostics': '诊断信息（可编辑）',
+    'report.privacy': '请先检查草稿。GitHub Issue 提交后会公开，邮件将发给 {email}。',
+    'report.copy': '复制报告',
+    'report.copied': '报告已复制。',
+    'report.manualCopy': '请手动复制下方已选中的内容。',
+    'report.longMail': '正文较长，邮件只能预填标题。请先复制报告，再粘贴到邮件正文。',
+    'report.longBoth': '正文较长，两个渠道都只能预填标题。请先复制报告，再粘贴到草稿中。',
+    'report.mail': '写邮件',
+    'report.github': '新建 GitHub Issue',
     'reset.defaultsDescription': '恢复所有全局设置和壁纸特有设置为默认值。',
     'section.playback': '回放',
     'section.developer': '开发者',
@@ -718,10 +769,34 @@ function issueKey(message) {
   return String(message).replace(/^[A-Z_]+:\s*/, '');
 }
 
-function showIssue(message) {
+function rendererErrorTarget(message, targets) {
+  const route = message.match(/^renderer route (\d+)\b/)?.[1];
+  return targets?.[route];
+}
+
+function sameWallpaper(left, right) {
+  return left?.projectPath === right?.projectPath && left?.displayKey === right?.displayKey;
+}
+
+function showIssue(message, target = null) {
   const key = issueKey(message);
   if (!key || /^CONTROL_SUPERSEDED:/.test(message))
     return;
+  if (!dom.errorDialog.open) {
+    app.errorReports = [];
+    dom.errorReports.replaceChildren();
+  }
+  // A single dialog can contain failures from multiple displays. Keep each
+  // report scoped to one wallpaper and its own per-display settings.
+  if (target?.projectPath) {
+    let report = app.errorReports.find(item => sameWallpaper(item, target));
+    if (!report) {
+      report = {...target, errors: new Set()};
+      app.errorReports.push(report);
+      renderErrorReports();
+    }
+    report.errors.add(key);
+  }
   if (dom.errorDialog.open && dom.errorDetails.textContent.split('\n\n').some(item => issueKey(item) === key))
     return;
   let hint = '';
@@ -745,27 +820,30 @@ function showIssue(message) {
     dom.errorDialog.showModal();
 }
 
-function reportRendererErrors(selection, errors = []) {
+function reportRendererErrors(selection, errors = [], targets = {}) {
   // A snapshot requested before or during a wallpaper change may still
   // describe the outgoing renderer, even after the new first frame arrives.
   if (selection !== app.selectionRequest)
     return;
-  const active = new Set(errors.map(issueKey));
-  for (const error of active) {
-    if (!app.rendererErrors.has(error))
-      setStatus(error, 'error');
+  const active = new Map();
+  for (const error of errors.map(issueKey)) {
+    const previous = app.rendererErrors.get(error);
+    const target = rendererErrorTarget(error, targets) ?? previous;
+    if (!app.rendererErrors.has(error) || !sameWallpaper(previous, target))
+      setStatus(error, 'error', target);
+    active.set(error, target);
   }
   app.rendererErrors = active;
 }
 
 async function checkRendererStatus() {
   const selection = app.settledSelectionRequest;
-  if (document.hidden || app.statusRequestPending || selection !== app.selectionRequest)
+  if (document.hidden || dom.reportDialog.open || app.statusRequestPending || selection !== app.selectionRequest)
     return;
   app.statusRequestPending = true;
   try {
     const response = await requestJson('/api/renderer-status', {cache: 'no-store'});
-    reportRendererErrors(selection, response.errors);
+    reportRendererErrors(selection, response.errors, response.errorTargets);
     if (selection === app.selectionRequest) {
       app.state['renderer-upscaling'] = response.upscaling ?? {};
       updateUpscaleStatus();
@@ -782,15 +860,15 @@ async function checkRendererStatus() {
   }
 }
 
-function setStatus(text, state = 'neutral') {
+function setStatus(text, state = 'neutral', target = null) {
   if (state === 'error') {
     if (/^CONTROL_SUPERSEDED:/.test(text))
       return;
     const key = issueKey(text);
-    if (!key.startsWith('renderer route ') || !app.rendererErrors.has(key))
-      showIssue(text);
+    if (!app.rendererErrors.has(key) || !sameWallpaper(app.rendererErrors.get(key), target))
+      showIssue(text, target);
     if (key.startsWith('renderer route '))
-      app.rendererErrors.add(key);
+      app.rendererErrors.set(key, target);
   }
   app.statusLocalization = null;
   dom.statusText.title = text;
@@ -802,6 +880,88 @@ function setLocalizedStatus(key, state = 'neutral', replacements = {}) {
   const text = t(key, replacements);
   dom.statusText.title = text;
   dom.statusText.dataset.state = state;
+}
+
+function updateReportDraft() {
+  const draft = reportDraft(dom.reportSubject.value, dom.reportDescription.value, dom.reportDiagnostics.value);
+  dom.reportGithub.href = draft.github;
+  dom.reportMail.href = draft.mail;
+  dom.reportLength.hidden = draft.mail.includes('&body=');
+  dom.reportLength.textContent = t(draft.github.includes('&body=') ? 'report.longMail' : 'report.longBoth');
+  dom.reportStatus.textContent = '';
+  dom.reportManualCopy.hidden = true;
+  dom.reportCopy.disabled = !draft.body;
+  return draft;
+}
+
+async function copyReport() {
+  const {body} = updateReportDraft();
+  try {
+    await navigator.clipboard.writeText(body);
+    dom.reportStatus.textContent = t('report.copied');
+  } catch (error) {
+    dom.reportStatus.textContent = t('report.manualCopy');
+    dom.reportManualCopy.value = body;
+    dom.reportManualCopy.hidden = false;
+    dom.reportManualCopy.focus();
+    dom.reportManualCopy.select();
+  }
+}
+
+function openWallpaperReport(project, target = null) {
+  // Reporting from a card must not load the wallpaper or change the display.
+  // Prefer the current output when the project is playing on several screens.
+  const current = wallpaperTargetDisplayKey();
+  let displayKey = target?.displayKey || current;
+  if (!target && multiDisplayMode() === 'independent' && activeProjectPath() !== project.path) {
+    const playing = sortedLiveOutputs().find(output =>
+      projectPathFromOutputEntry(perOutputEntryByKey(outputDisplayKey(output))) === project.path);
+    displayKey = outputDisplayKey(playing) || current;
+  }
+  const errors = new Set(target?.errors);
+  for (const [message, source] of app.rendererErrors) {
+    if (source?.projectPath === project.path && source.displayKey === displayKey)
+      errors.add(message);
+  }
+  const id = workshopId(project);
+  dom.reportProject.textContent = project.title || project.basename || formatPathName(project.path);
+  dom.reportSubject.value = t('report.defaultSubject', {type: formatType(project.type)}) +
+    (id ? ` · Workshop ${id}` : '');
+  dom.reportDescription.value = '';
+  dom.reportDiagnostics.value = wallpaperDiagnostics({
+    project, displayKey, state: app.state, environment: app.environment, errors: [...errors],
+  });
+  dom.reportPrivacy.textContent = t('report.privacy', {email: reportEmail});
+  updateReportDraft();
+  dom.reportDialog.showModal();
+}
+
+function renderErrorReports() {
+  dom.errorReports.replaceChildren();
+  for (const target of app.errorReports) {
+    // The initial renderer snapshot can arrive before the library is loaded.
+    const entry = perOutputEntryByKey(target.displayKey);
+    const project = projectByPath(target.projectPath) ?? {
+      path: target.projectPath, type: entry['project-type'] ?? entry.projectType,
+      title: formatPathName(target.projectPath),
+    };
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-button';
+    button.title = t('report.wallpaper', {title: project.title});
+    button.textContent = app.errorReports.length === 1 ? t('report.action') : button.title;
+    button.addEventListener('click', () => openWallpaperReport(project, target));
+    dom.errorReports.append(button);
+  }
+}
+
+function clearReportDraft() {
+  dom.reportSubject.value = '';
+  dom.reportDescription.value = '';
+  dom.reportDiagnostics.value = '';
+  dom.reportManualCopy.value = '';
+  dom.reportGithub.removeAttribute('href');
+  dom.reportMail.removeAttribute('href');
 }
 
 /*
@@ -1294,8 +1454,19 @@ async function requestJson(path, options = {}) {
     },
   });
   const payload = await response.json();
-  if (!response.ok || !payload.ok)
-    throw new Error(payload.error ?? `HTTP ${response.status}`);
+  if (!response.ok || !payload.ok) {
+    const error = new Error(payload.error ?? `HTTP ${response.status}`);
+    if (options.method === 'POST' && error.message.startsWith('CONTROL_RENDERER_START_FAILED:')) {
+      // SET_STATE waits for every output. The first worker to fail may not
+      // belong to the display that initiated the change. Only use the route
+      // if the diagnostic is still present in the matching status snapshot.
+      const key = issueKey(error.message);
+      const status = await requestJson('/api/renderer-status', {cache: 'no-store'}).catch(() => null);
+      if (status?.errors?.includes(key))
+        error.target = rendererErrorTarget(key, status.errorTargets);
+    }
+    throw error;
+  }
   return payload;
 }
 
@@ -1943,7 +2114,7 @@ function syncSceneAssets(state, selection, updateInput, warnIfMissing = true) {
   if (source.value !== app.global['scene-shader-source'])
     setSelectValue(source, app.global['scene-shader-source']);
   showAssetDirectory(state);
-  reportRendererErrors(selection, state['renderer-errors']);
+  reportRendererErrors(selection, state['renderer-errors'], state['renderer-error-targets']);
   if (state['scene-assets-error'])
     setStatus(state['scene-assets-error'], 'error');
   else if (warnIfMissing && app.global['scene-shader-source'] === 'library' &&
@@ -2024,7 +2195,7 @@ async function sendConfigPatch(patch, afterSave = null) {
     }
   } catch (error) {
     if (!assets || request === app.assetRequest)
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target);
   } finally {
     if (assets && request === app.assetRequest)
       await refreshSceneAssets(request, directory === dom.sceneAssetsDirectory.value, applied);
@@ -2048,7 +2219,7 @@ async function resetAllDefaults() {
     await refreshState({projects: true});
     setLocalizedStatus('status.defaultsRestored', 'ok');
   } catch (error) {
-    setStatus(error.message, 'error');
+    setStatus(error.message, 'error', error.target);
   }
 }
 
@@ -2525,7 +2696,7 @@ async function togglePerOutputMute(displayKey) {
       app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: previous};
       renderDisplayModal();
       updateStateOutput();
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target);
     }
   }
 }
@@ -2569,7 +2740,7 @@ async function removeWallpaperForCurrentDisplay() {
     renderDisplayModal();
   } catch (error) {
     if (request === app.selectionRequest)
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target);
   }
 }
 
@@ -3167,7 +3338,7 @@ async function sendWallpaperProperties(edit) {
       setLocalizedStatus('status.propertiesApplied', 'ok');
   } catch (error) {
     if (isCurrent())
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target ?? {projectPath: edit.project.path, displayKey: edit.displayKey});
   } finally {
     if (app.pendingPropertyEdit === edit)
       app.pendingPropertyEdit = null;
@@ -3399,7 +3570,7 @@ async function saveUpscaleOverride(displayKey, project, key, control) {
   } catch (error) {
     if (current()) {
       setSelectValue(control, savedProjectsForDisplay(displayKey)[project.path]?.[key]);
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target ?? {projectPath: project.path, displayKey});
     }
   } finally {
     control.disabled = false;
@@ -3586,7 +3757,7 @@ async function selectProject(project, {openInspector = false} = {}) {
       await refreshSceneAssets(app.assetRequest, false, false);
   } catch (error) {
     if (ownsWallpaperSelection(request, displayKey, project))
-      setStatus(error.message, 'error');
+      setStatus(error.message, 'error', error.target ?? {projectPath: project.path, displayKey});
   }
 }
 
@@ -3819,7 +3990,7 @@ function createProjectCard(project) {
 
   const settingsButton = document.createElement('button');
   settingsButton.type = 'button';
-  settingsButton.className = 'project-settings-button';
+  settingsButton.className = 'project-action project-settings-button';
   settingsButton.title = t('action.openWallpaperSettings');
   settingsButton.setAttribute('aria-label', t('action.openWallpaperSettings'));
   settingsButton.innerHTML = `
@@ -3829,8 +4000,19 @@ function createProjectCard(project) {
     </svg>
   `;
 
+  const reportButton = document.createElement('button');
+  reportButton.type = 'button';
+  reportButton.className = 'project-action project-report-button';
+  reportButton.title = t('report.action');
+  reportButton.setAttribute('aria-label', t('report.wallpaper', {title: title.textContent}));
+  reportButton.innerHTML = `
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M21 14a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3z"/>
+      <path d="M12 7v3m0 3h.01"/>
+    </svg>
+  `;
   selectButton.append(thumb, meta);
-  card.append(selectButton, settingsButton);
+  card.append(selectButton, reportButton, settingsButton);
   return card;
 }
 
@@ -3914,6 +4096,10 @@ function handleProjectGridClick(event) {
   const project = projectByPath(card.dataset.projectPath);
   if (!project)
     return;
+  if (target.closest('.project-report-button')) {
+    openWallpaperReport(project);
+    return;
+  }
   if (target.closest('.project-settings-button')) {
     event.stopPropagation();
     openProjectSettings(project);
@@ -3928,6 +4114,7 @@ async function refreshState({projects = false} = {}) {
   const selection = app.settledSelectionRequest;
   try {
     const response = await requestJson('/api/state');
+    app.environment = response.environment ?? {};
     app.state = controlPayload(response);
     app.global = app.state.global ?? {};
     ++app.assetRequest;
@@ -3969,6 +4156,8 @@ async function refreshProjects() {
       app.global = app.state.global ?? app.global;
     }
     app.projects = prepareProjects(response.projects ?? []);
+    if (dom.errorDialog.open)
+      renderErrorReports();
     app.global['change-wallpaper-directory-path'] = response.libraryPath ?? '';
     applySettingControlValue(
       SETTINGS.find(item => item.key === 'change-wallpaper-directory-path'),
@@ -4027,6 +4216,11 @@ function setLocale(locale, {persist = true} = {}) {
 }
 
 function installEventHandlers() {
+  dom.inspectorReport.addEventListener('click', () => openWallpaperReport(app.selectedProject));
+  dom.reportDialog.addEventListener('input', updateReportDraft);
+  dom.reportDialog.addEventListener('close', clearReportDraft);
+  dom.reportClose.addEventListener('click', () => dom.reportDialog.close());
+  dom.reportCopy.addEventListener('click', copyReport);
   dom.sceneAssetsChoose.addEventListener('click', chooseAssetsDirectory);
   dom.sceneAssetsApply.addEventListener('click', () => applyAssetsDirectory());
   dom.sceneAssetsAuto.addEventListener('click', () => applyAssetsDirectory(true));
@@ -4116,7 +4310,7 @@ function installEventHandlers() {
     }
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && app.displayModalOpen && !dom.errorDialog.open)
+    if (event.key === 'Escape' && app.displayModalOpen && !dom.errorDialog.open && !dom.reportDialog.open)
       closeDisplayModal();
   });
   dom.settingsForm.addEventListener('submit', event => event.preventDefault());
