@@ -1,3 +1,4 @@
+import {wallpaperSources} from './wallpaper-library.mjs';
 import {reportDraft, reportEmail, wallpaperDiagnostics, workshopId} from './wallpaper-report.mjs';
 
 const dom = {
@@ -893,7 +894,7 @@ async function checkRendererStatus() {
     return;
   app.statusRequestPending = true;
   try {
-    const response = await requestJson('/api/renderer-status', {cache: 'no-store'});
+    const response = await requestJson('/api/renderer-status');
     reportRendererErrors(selection, response.errors, response.errorTargets);
     if (selection === app.selectionRequest) {
       app.state['renderer-upscaling'] = response.upscaling ?? {};
@@ -1489,6 +1490,7 @@ const allowedMarkupAttributes = {
 
 async function requestJson(path, options = {}) {
   const response = await fetch(path, {
+    cache: 'no-store',
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -1504,7 +1506,7 @@ async function requestJson(path, options = {}) {
       // belong to the display that initiated the change. Only use the route
       // if the diagnostic is still present in the matching status snapshot.
       const key = issueKey(error.message);
-      const status = await requestJson('/api/renderer-status', {cache: 'no-store'}).catch(() => null);
+      const status = await requestJson('/api/renderer-status').catch(() => null);
       if (status?.errors?.includes(key))
         error.target = rendererErrorTarget(key, status.errorTargets);
     }
@@ -2138,6 +2140,22 @@ function applySettingControlValue(definition, value) {
     output.textContent = `${control.value || 0}`;
 }
 
+function syncLibrary(response, state = app.state) {
+  const sources = wallpaperSources(response, state, app.sources);
+  // Only a completed scan reports availability. Preserve its indicators
+  // across settings refreshes and avoid replacing a focused remove button.
+  const sameSources = sources.length === app.sources.length &&
+    sources.every(({type, path}, i) => type === app.sources[i].type && path === app.sources[i].path);
+  const {unavailable} = response;
+  const sameAvailability = !unavailable || (unavailable.length === app.unavailableSources.size &&
+    unavailable.every(i => app.unavailableSources.has(i)));
+  if (sameSources && sameAvailability)
+    return;
+  app.sources = sources;
+  app.unavailableSources = new Set(unavailable);
+  renderLibrary();
+}
+
 function renderLibrary() {
   for (const group of dom.libraryGroups) {
     const list = group.querySelector('.library-paths');
@@ -2232,7 +2250,6 @@ async function updateLibrary(group, operation, paths) {
       input.focus();
   }
   // The producer may have saved the list even if a scene failed to restart.
-  // Read it back without replacing unrelated controls or pending edits.
   await refreshProjects({syncSources: true});
 }
 
@@ -3715,7 +3732,7 @@ async function persistUpscaleOverride(displayKey, project, key, value) {
     // SET_STATE saves the override before waiting for the renderer's first
     // frame. Another edit can supersede that wait. Read back only this key
     // so an in-flight sibling control keeps its selection and disabled state.
-    const state = controlPayload(await requestJson('/api/state', {cache: 'no-store'}));
+    const state = controlPayload(await requestJson('/api/state'));
     const projects = state.global['per-output-projects'];
     return savedProjectsForDisplay(displayKey, projects)[project.path]?.[key] ?? null;
   }
@@ -4291,12 +4308,15 @@ function handleProjectGridClick(event) {
 async function refreshState({projects = false} = {}) {
   setLocalizedStatus('status.connecting', 'working');
   const selection = app.settledSelectionRequest;
+  const libraryRequest = app.projectRequest;
   try {
     const response = await requestJson('/api/state');
     app.environment = response.environment ?? {};
     app.state = controlPayload(response);
     app.global = app.state.global ?? {};
     ++app.assetRequest;
+    if (libraryRequest === app.projectRequest)
+      syncLibrary(response);
     updateStateOutput();
     populateSettings();
     syncSceneAssets(app.state, selection, true);
@@ -4317,24 +4337,29 @@ async function refreshState({projects = false} = {}) {
 
 async function refreshProjects({syncSources = false} = {}) {
   const request = ++app.projectRequest;
-  const assets = syncSources ? ++app.assetRequest : 0;
-  const selection = app.settledSelectionRequest;
   setLocalizedStatus('status.loadingWallpapers', 'working');
   try {
-    const response = await requestJson(syncSources ? '/api/projects' : '/api/projects?includeState=0');
+    if (syncSources) {
+      // A saved edit is visible even if scanning its projects takes a long
+      // time or fails. Leave unrelated settings and pending edits alone.
+      const assets = ++app.assetRequest;
+      const selection = app.settledSelectionRequest;
+      const snapshot = await requestJson('/api/state');
+      if (request !== app.projectRequest)
+        return;
+      const state = controlPayload(snapshot);
+      app.global['wallpaper-sources'] = state.global['wallpaper-sources'];
+      app.global['change-wallpaper-directory-path'] = state.global['change-wallpaper-directory-path'];
+      syncLibrary(snapshot, state);
+      if (assets === app.assetRequest)
+        syncSceneAssets(state, selection, false);
+      updateStateOutput();
+    }
+    const response = await requestJson('/api/projects?includeState=0');
     // A scan of a large library may finish after a later add or removal.
     if (request !== app.projectRequest)
       return;
-    if (response.state) {
-      const global = response.state.global;
-      app.global['wallpaper-sources'] = global['wallpaper-sources'];
-      app.global['change-wallpaper-directory-path'] = global['change-wallpaper-directory-path'];
-      if (assets === app.assetRequest)
-        syncSceneAssets(response.state, selection, false);
-    }
-    app.sources = response.sources ?? [];
-    app.unavailableSources = new Set(response.unavailable);
-    renderLibrary();
+    syncLibrary(response);
     app.projects = prepareProjects(response.projects ?? []);
     if (dom.errorDialog.open)
       renderErrorReports();

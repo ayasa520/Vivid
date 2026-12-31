@@ -1136,8 +1136,9 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
         if request_path == "/api/state":
             try:
-                control = producer_control(self.server.socket_path, CONTROL_GET_STATE)
+                control, state = self._producer_state()
                 self._send_json(200, {"ok": True, "control": control,
+                                      "sources": wallpaper_sources(global_config_from_state(state)),
                                       "environment": self.server.report_environment})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})

@@ -345,6 +345,28 @@ class ProjectLibraryTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = pathlib.Path(folder.name).resolve()
 
+    @mock.patch.object(webui, "projects_from_roots")
+    def test_settings_include_sources_before_a_project_scan(self, scan):
+        workshop = self.root / "steamapps" / "workshop" / "content" / "431960"
+        workshop.mkdir(parents=True)
+        legacy = {webui.CHANGE_WALLPAPER_DIRECTORY_PATH: str(workshop)}
+        steam = {"type": "steam", "path": str(self.root)}
+        sources = [steam, {"type": "video", "path": "/offline/movie.mp4"}]
+        handler = webui.VividWebUIHandler.__new__(webui.VividWebUIHandler)
+        handler.server = mock.Mock(socket_path="unused", report_environment={})
+        handler.path = "/api/state"
+        handler._send_json = mock.Mock()
+        for config, expected in ((legacy, [steam]), ({webui.WALLPAPER_SOURCES: sources}, sources),
+                                 ({**legacy, webui.WALLPAPER_SOURCES: []}, [])):
+            control = {"payload": {"global": config}}
+            with mock.patch.object(webui, "producer_control", return_value=control):
+                handler.do_GET()
+            handler._send_json.assert_called_with(200, {
+                "ok": True, "control": control, "environment": {}, "sources": expected,
+            })
+        scan.assert_not_called()
+        self.assertNotIn(webui.WALLPAPER_SOURCES, legacy)
+
     def test_legacy_source_and_explicit_clear(self):
         steam = self.root / "steamapps" / "workshop" / "content" / "431960"
         project = steam / "123"
