@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {hasWorkshopLibrary, workshopLinks, workshopProject, workshopStrings} from '../workshop.mjs';
+import {hasWorkshopLibrary, workshopLinks, workshopPages, workshopProject, workshopStrings} from '../workshop.mjs';
+import {changedFilters, workshopTag} from '../workshop-filters.mjs';
 
 const id = '9007199254740993';
 const root = '/media/Data/Steam/steamapps/workshop/content/431960';
@@ -39,4 +40,30 @@ test('the two Workshop translations have the same entries and substitutions', ()
   assert.deepEqual(Object.keys(chinese).sort(), Object.keys(english).sort());
   for (const key of Object.keys(english))
     assert.deepEqual(chinese[key].match(/\{\w+\}/g), english[key].match(/\{\w+\}/g), key);
+});
+
+test('only send changed filters, preserving explicit empty groups and canonical order', () => {
+  const groups = {features: ['Approved', 'HDR'], genres: ['Nature', 'Anime'], ratings: ['Everyone', 'Mature']};
+  const defaults = {...groups, features: [], ratings: ['Everyone']};
+  assert.deepEqual(changedFilters(groups, defaults, defaults), {});
+  const changes = {features: ['HDR', 'Approved'], genres: [], ratings: ['Mature']};
+  assert.deepEqual(changedFilters(groups, defaults, changes), {...changes, features: ['Approved', 'HDR']});
+  assert.deepEqual(changedFilters(groups, defaults, {...defaults, genres: ['Anime', 'Nature']}), {});
+});
+
+test('localize Workshop tags without changing the query values', () => {
+  const t = key => workshopStrings['zh-CN'][key];
+  assert.equal(workshopTag('Approved', t), '精选');
+  assert.equal(workshopTag('Audio responsive', t), '音频响应');
+  assert.equal(workshopTag('Dual 3840 x 1080', t), '双屏 3840 × 1080');
+  assert.equal(workshopTag('Portrait Standard Definition', t), '竖屏 标清');
+  assert.equal(workshopTag('HDR', t), 'HDR');
+});
+
+test('show bounded page numbers and keep both ends reachable', () => {
+  assert.deepEqual(workshopPages(1, 0), []);
+  assert.deepEqual(workshopPages(2, 3), [1, 2, 3]);
+  assert.deepEqual(workshopPages(1, 1000), [1, 2, 3, 4, 5, null, 1000]);
+  assert.deepEqual(workshopPages(20, 1000), [1, null, 18, 19, 20, 21, 22, null, 1000]);
+  assert.deepEqual(workshopPages(1000, 1000), [1, null, 996, 997, 998, 999, 1000]);
 });

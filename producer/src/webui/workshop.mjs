@@ -1,17 +1,46 @@
+import {createWorkshopFilters, workshopTag, workshopTagStrings} from './workshop-filters.mjs';
+
 export const workshopStrings = {
   en: {
+    ...workshopTagStrings('en'),
     'workshop.title': 'Workshop',
     'workshop.placeholder': 'Search by keyword, Workshop link or ID',
     'workshop.search': 'Search Workshop',
-    'workshop.all': 'All types',
-    'workshop.trend': 'Trending',
+    'workshop.filters': 'Filters',
+    'workshop.reset': 'Reset',
+    'workshop.done': 'View results',
+    'workshop.all': 'All',
+    'workshop.none': 'None',
+    'workshop.only': 'Only',
+    'workshop.onlyTag': 'Only {tag}',
+    'workshop.selectAll': 'Select all in {group}',
+    'workshop.clearGroup': 'Clear selections in {group}',
+    'workshop.except': 'Except {tag}',
+    'workshop.remove': 'Reset {filter}',
+    'workshop.properties': 'Features',
+    'workshop.features': 'More features',
+    'workshop.types': 'Type',
+    'workshop.ratings': 'Age rating',
+    'workshop.resolutions': 'Resolution',
+    'workshop.genres': 'Genre',
+    'workshop.pick': 'Select at least one option in {group}.',
+    'workshop.relevance': 'Best match',
+    'workshop.rated': 'Top rated',
+    'workshop.year': 'Popular · 1 year',
+    'workshop.halfYear': 'Popular · 6 months',
+    'workshop.quarter': 'Popular · 3 months',
+    'workshop.month': 'Popular · 30 days',
+    'workshop.trend': 'Popular · 7 days',
+    'workshop.day': 'Popular · 1 day',
     'workshop.latest': 'Newest',
+    'workshop.updated': 'Last updated',
     'workshop.popular': 'Most subscribed',
     'workshop.loading': 'Loading wallpapers…',
     'workshop.empty': 'No supported wallpapers found on this page.',
     'workshop.prev': 'Previous',
     'workshop.next': 'Next',
     'workshop.page': 'Page {page}',
+    'workshop.pages': 'Workshop pages',
     'workshop.subscribe': 'Subscribe in Steam',
     'workshop.view': 'View in Steam',
     'workshop.browser': 'Open in browser',
@@ -28,18 +57,45 @@ export const workshopStrings = {
     'workshop.error.invalidResponse': 'Steam returned an unreadable result. Please try again later.',
   },
   'zh-CN': {
+    ...workshopTagStrings('zh-CN'),
     'workshop.title': '创意工坊',
     'workshop.placeholder': '搜索关键词、工坊链接或作品 ID',
     'workshop.search': '搜索创意工坊',
-    'workshop.all': '全部类型',
-    'workshop.trend': '本周热门',
+    'workshop.filters': '筛选条件',
+    'workshop.reset': '重置筛选',
+    'workshop.done': '查看结果',
+    'workshop.all': '全部',
+    'workshop.none': '无',
+    'workshop.only': '仅此',
+    'workshop.onlyTag': '只选“{tag}”',
+    'workshop.selectAll': '全选“{group}”',
+    'workshop.clearGroup': '清空“{group}”',
+    'workshop.except': '排除{tag}',
+    'workshop.remove': '重置“{filter}”',
+    'workshop.properties': '特性',
+    'workshop.features': '更多特性',
+    'workshop.types': '类型',
+    'workshop.ratings': '年龄分级',
+    'workshop.resolutions': '分辨率',
+    'workshop.genres': '题材',
+    'workshop.pick': '请在“{group}”中至少选择一项。',
+    'workshop.relevance': '最相关',
+    'workshop.rated': '评分最高',
+    'workshop.year': '最热门（近一年）',
+    'workshop.halfYear': '最热门（近半年）',
+    'workshop.quarter': '最热门（近三个月）',
+    'workshop.month': '最热门（近一个月）',
+    'workshop.trend': '最热门（近一周）',
+    'workshop.day': '最热门（近一天）',
     'workshop.latest': '最新发布',
+    'workshop.updated': '最近更新',
     'workshop.popular': '订阅最多',
     'workshop.loading': '正在加载壁纸…',
     'workshop.empty': '这一页没有找到支持的壁纸。',
     'workshop.prev': '上一页',
     'workshop.next': '下一页',
     'workshop.page': '第 {page} 页',
+    'workshop.pages': '工坊翻页',
     'workshop.subscribe': '在 Steam 中订阅',
     'workshop.view': '在 Steam 中查看',
     'workshop.browser': '在浏览器中打开',
@@ -97,6 +153,22 @@ function node(tag, className, text = '') {
   return element;
 }
 
+export function workshopPages(page, pages) {
+  const start = Math.max(1, Math.min(page - 2, pages - 4));
+  const numbers = [];
+  if (start > 1)
+    numbers.push(1);
+  if (start > 2)
+    numbers.push(null);
+  for (let index = start; index <= Math.min(pages, start + 4); index++)
+    numbers.push(index);
+  if (start + 5 < pages)
+    numbers.push(null);
+  if (start + 4 < pages)
+    numbers.push(pages);
+  return numbers;
+}
+
 export function createWorkshop({t, requestJson, projects, sources, refreshProjects, selectProject,
                                 updateInspector, syncSelect, openLibrary}) {
   const byId = name => document.getElementById(`workshop${name}`);
@@ -105,7 +177,6 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
   const libraryTab = document.getElementById('libraryTab');
   const search = byId('Search');
   const sort = byId('Sort');
-  const kind = byId('Kind');
   const grid = byId('Grid');
   const dialog = byId('Detail');
   const api = (action, data = {}) => requestJson(`/api/workshop/${action}`, {
@@ -120,7 +191,11 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
   let notice = '';
   let error = '';
   let page = 1;
-  let more = false;
+  let pages = 0;
+  let filters;
+  let filterTimer = 0;
+  let emptyGroup = '';
+  let explicitSort = false;
   let sequence = 0;
   let scrollTop = 0;
   let query = '';
@@ -129,7 +204,8 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
   const local = id => workshopProject(projects(), id);
 
   function metadata(item, detail = false) {
-    return [item.type && t(`type.${item.type}`), detail && item.resolution, formatSize(item.size)]
+    return [item.type && t(`type.${item.type}`), detail && workshopTag(item.resolution || '', t),
+            formatSize(item.size)]
       .filter(Boolean).join(' · ') || `#${item.id}`;
   }
 
@@ -159,6 +235,10 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
       const badge = node('span', 'workshop-badge');
       badge.dataset.id = item.id;
       thumb.append(preview(item), badge);
+      if (item.approved) {
+        const approved = node('span', 'workshop-approved', tr('tag.Approved'));
+        thumb.append(approved);
+      }
       const meta = node('div', 'project-meta');
       meta.append(node('div', 'project-title', item.title), node('div', 'project-subtitle', metadata(item)));
       button.append(thumb, meta);
@@ -171,7 +251,26 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
       card.append(button);
       return card;
     }));
+    renderPager();
     renderStatus();
+  }
+
+  function renderPager() {
+    byId('Pager').hidden = pages <= 1;
+    byId('Prev').disabled = page <= 1;
+    byId('Next').disabled = page >= pages;
+    byId('Pages').replaceChildren(...workshopPages(page, pages).map(number => {
+      if (!number)
+        return node('span', '', '…');
+      const button = node('button', 'secondary-button', number);
+      button.type = 'button';
+      button.setAttribute('aria-label', tr('page', {page: number}));
+      if (number === page)
+        button.setAttribute('aria-current', 'page');
+      else
+        button.addEventListener('click', () => load(number));
+      return button;
+    }));
   }
 
   function renderDetail(item) {
@@ -188,11 +287,8 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
     const hasError = Boolean(error && !selected);
     message.classList.toggle('is-error', hasError);
     message.hidden = !hasError && !notice;
-    message.textContent = hasError ? tr(`error.${error}`) : notice ? tr(notice) : '';
-    byId('Page').textContent = tr('page', {page});
-    byId('Pager').hidden = notice === 'loading' || (!more && page === 1);
-    byId('Prev').disabled = page === 1;
-    byId('Next').disabled = !more;
+    message.textContent = hasError ? tr(`error.${error}`)
+      : notice === 'pick' ? tr('pick', {group: tr(emptyGroup)}) : notice ? tr(notice) : '';
     for (const badge of grid.querySelectorAll('.workshop-badge')) {
       badge.hidden = !local(badge.dataset.id);
       badge.textContent = badge.hidden ? '' : tr('installed');
@@ -269,21 +365,47 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
     }
   }
 
+  function scheduleSearch() {
+    // Invalidate the old query immediately, then combine quick checkbox
+    // changes into a single request to the public catalog.
+    ++sequence;
+    page = 1;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => load(), 300);
+  }
+
   async function load(nextPage = 1, refresh = false) {
+    clearTimeout(filterTimer);
     const current = ++sequence;
     error = '';
     page = nextPage;
-    more = false;
+    pages = 0;
     items = [];
-    column.scrollTop = 0;
+    grid.scrollTop = 0;
+    if (window.scrollY > 0)
+      window.scrollTo(0, 0);
     notice = 'loading';
     renderGrid();
     try {
-      const result = await api('search', {text: query, kind: kind.value, sort: sort.value, page, refresh});
+      if (!filters) {
+        const config = await api('filters');
+        if (current !== sequence)
+          return;
+        filters = createWorkshopFilters(config, {t, node, byId, onChange: scheduleSearch});
+        byId('FilterToggle').disabled = false;
+      }
+      const criteria = shell.classList.contains('is-workshop-item') ? {} : filters.query;
+      emptyGroup = Object.keys(criteria).find(key => key !== 'features' && !criteria[key].length);
+      if (emptyGroup) {
+        notice = 'pick';
+        renderStatus();
+        return;
+      }
+      const result = await api('search', {text: query, filters: criteria, sort: sort.value, page, refresh});
       if (current !== sequence)
         return;
       items = result.items;
-      more = result.more;
+      pages = result.pages ?? 1;
       notice = items.length ? '' : 'empty';
       renderGrid();
     } catch (reason) {
@@ -309,21 +431,42 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
       load(page);
     } else {
       ++sequence;
+      clearTimeout(filterTimer);
       items = [];
       grid.replaceChildren();
       column.scrollTop = scrollTop;
     }
   }
 
+  function updateQuery() {
+    query = search.value.trim();
+    // An exact file lookup is independent of the current browsing filters.
+    // Keep them intact so clearing the search restores the same catalog.
+    const direct = /^\d+$/.test(query) || query.includes('://');
+    shell.classList.toggle('is-workshop-item', direct);
+    sort.querySelector('[value="relevance"]').hidden = !query || direct;
+    if (!explicitSort || sort.value === 'relevance')
+      sort.value = query && !direct ? 'relevance' : 'trend';
+    syncSelect(sort);
+  }
+
   libraryTab.addEventListener('click', () => show(false));
   byId('Tab').addEventListener('click', () => show(true));
+  search.addEventListener('input', () => {
+    if (query && !search.value) {
+      updateQuery();
+      scheduleSearch();
+    }
+  });
   byId('SearchForm').addEventListener('submit', event => {
     event.preventDefault();
-    query = search.value.trim();
+    updateQuery();
     load();
   });
-  kind.addEventListener('change', () => load());
-  sort.addEventListener('change', () => load());
+  sort.addEventListener('change', () => {
+    explicitSort = sort.value !== 'relevance';
+    load();
+  });
   byId('Steam').addEventListener('click', watchItem);
   byId('Link').addEventListener('click', watchItem);
   byId('Library').addEventListener('click', () => {
@@ -353,7 +496,7 @@ export function createWorkshop({t, requestJson, projects, sources, refreshProjec
     refresh: () => load(page, true),
     localize() {
       syncSelect(sort);
-      syncSelect(kind);
+      filters?.localize();
       if (active)
         renderGrid();
     },

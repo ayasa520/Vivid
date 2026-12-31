@@ -17,7 +17,9 @@ import urllib.request
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from vivid_workshop import WORKSHOP_APP_ID, WorkshopCatalog, WorkshopError, valid_id
+from vivid_workshop import (
+    DEFAULT_FILTERS, FILTER_GROUPS, WORKSHOP_APP_ID, WorkshopCatalog, WorkshopError, valid_id,
+)
 from vivid_protocol_codec import pack_control_header
 from vivid_protocol_config_keys import (
     CHANGE_WALLPAPER_DIRECTORY_PATH, CONTENT_FIT, MUTE, PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE,
@@ -1247,7 +1249,9 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             request = self._read_json_body()
             if not isinstance(request, dict):
                 raise ValueError
-            if action == "search":
+            if action == "filters":
+                result = {"groups": FILTER_GROUPS, "defaults": DEFAULT_FILTERS}
+            elif action == "search":
                 result = self.server.workshop.search(request)
             elif action == "installed":
                 ids = request.get("ids")

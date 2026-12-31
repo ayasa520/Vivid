@@ -67,15 +67,21 @@
           <option value="updated-time" data-i18n="sort.updated">Updated</option>
           <option value="type" data-i18n="sort.type">Type</option>
         </select>
-        <select id="workshopKind" data-i18n-aria-label="filter.type">
-          <option value="" data-i18n="workshop.all">All types</option>
-          <option value="scene" data-i18n="type.scene">Scene</option>
-          <option value="video" data-i18n="type.video">Video</option>
-          <option value="web" data-i18n="type.web">Web</option>
-        </select>
+        <button id="workshopFilterToggle" class="secondary-button workshop-only" type="button" aria-expanded="false" aria-controls="workshopFilters" data-i18n-aria-label="label.filter" disabled>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/></svg>
+          <span data-i18n="label.filter">Filter</span>
+        </button>
         <select id="workshopSort" data-i18n-aria-label="label.sort">
-          <option value="trend" data-i18n="workshop.trend">Trending</option>
+          <option value="relevance" data-i18n="workshop.relevance" hidden>Best match</option>
+          <option value="rated" data-i18n="workshop.rated">Top rated</option>
+          <option value="year" data-i18n="workshop.year">Popular this year</option>
+          <option value="halfYear" data-i18n="workshop.halfYear">Popular in 6 months</option>
+          <option value="quarter" data-i18n="workshop.quarter">Popular in 3 months</option>
+          <option value="month" data-i18n="workshop.month">Popular this month</option>
+          <option value="trend" data-i18n="workshop.trend" selected>Popular this week</option>
+          <option value="day" data-i18n="workshop.day">Popular today</option>
           <option value="latest" data-i18n="workshop.latest">Newest</option>
+          <option value="updated" data-i18n="workshop.updated">Last updated</option>
           <option value="popular" data-i18n="workshop.popular">Most subscribed</option>
         </select>
         <button id="settingsButton" class="icon-button secondary-button" type="button" data-i18n-title="tab.settings" title="Settings">
@@ -118,16 +124,30 @@
               <button id="workshopTab" class="tab" type="button" aria-pressed="false" aria-controls="workshopPane" data-i18n="workshop.title">Workshop</button>
             </div>
             <span id="projectCount" class="count-label" data-i18n="count.wallpapers">0</span>
+            <div id="workshopSummary" class="workshop-only"></div>
           </div>
           <section id="projectGrid" class="project-grid" aria-label="Wallpaper grid" data-i18n-aria-label="aria.wallpaperGrid"></section>
           <p id="projectEmpty" class="empty-state" data-i18n="empty.setLibrary">Add a Steam library, local folder or video file in Settings.</p>
           <section id="workshopPane" class="workshop-only" data-i18n-aria-label="workshop.title">
-            <p id="workshopNotice" role="status" hidden></p>
-            <div id="workshopGrid" class="project-grid"></div>
-            <div id="workshopPager" hidden>
-              <button id="workshopPrev" class="secondary-button" type="button" data-i18n="workshop.prev">Previous</button>
-              <span id="workshopPage"></span>
-              <button id="workshopNext" class="secondary-button" type="button" data-i18n="workshop.next">Next</button>
+            <aside id="workshopFilters" data-i18n-aria-label="aria.wallpaperFilters" hidden>
+              <div class="workshop-filter-header">
+                <h2 data-i18n="workshop.filters">Filters</h2>
+                <button id="workshopReset" type="button" class="secondary-button" data-i18n="workshop.reset">Reset</button>
+              </div>
+              <div id="workshopGroups"></div>
+            </aside>
+            <div id="workshopResults">
+              <p id="workshopNotice" role="status" hidden></p>
+              <div id="workshopGrid" class="project-grid"></div>
+              <nav id="workshopPager" data-i18n-aria-label="workshop.pages" hidden>
+                <button id="workshopPrev" class="secondary-button icon-button" type="button" data-i18n-aria-label="workshop.prev">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <div id="workshopPages"></div>
+                <button id="workshopNext" class="secondary-button icon-button" type="button" data-i18n-aria-label="workshop.next">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </button>
+              </nav>
             </div>
           </section>
         </section>
@@ -307,6 +327,10 @@
       </div>
     </section>
   </main>
+
+  <dialog id="workshopFilterSheet" class="report-dialog" data-i18n-aria-label="aria.wallpaperFilters">
+    <button id="workshopDone" type="button" class="primary-button" data-i18n="workshop.done">View results</button>
+  </dialog>
 
   <dialog id="workshopDetail" class="report-dialog" aria-labelledby="workshopTitle">
     <header class="report-header">

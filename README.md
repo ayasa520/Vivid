@@ -164,8 +164,15 @@ library and keeps the files and wallpaper settings.
 ## Steam Workshop
 
 Choose **Workshop** next to **Wallpaper Library**. Enter a keyword, item ID or
-Steam Workshop link and press Enter. Public listings show scene, video and
-web wallpapers rated Everyone. Select a card to preview it and check its size.
+Steam Workshop link and press Enter. By default, public listings show scene,
+video and web wallpapers rated Everyone. Select a card to preview it and check its size.
+
+Use **Filter** to narrow results by type, age rating, resolution and genre.
+Select **Only** beside a choice to isolate it, then check other choices to
+include them. Wallpapers must match every selected feature, such as Approved
+and Audio responsive. Choose a popularity period or sort by rating, publication
+date, last update or subscriptions. The filters apply across pages. An item ID
+or link opens an exact search without changing your filters.
 
 1. Add the Steam library containing Wallpaper Engine in **Settings → Wallpaper Library**.
 2. Choose **Subscribe in Steam**, allow the browser to open Steam, then click
