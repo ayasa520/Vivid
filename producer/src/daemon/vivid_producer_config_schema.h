@@ -27,6 +27,7 @@ static const VividConfigSchemaEntry vivid_set_state_schema[] = {
     {"volume", NULL, VIVID_CONFIG_SCHEMA_INT},
     {"change-wallpaper", "changeWallpaper", VIVID_CONFIG_SCHEMA_BOOL},
     {"change-wallpaper-directory-path", "changeWallpaperDirectoryPath", VIVID_CONFIG_SCHEMA_STRING},
+    {"wallpaper-sources", "wallpaperSources", VIVID_CONFIG_SCHEMA_ARRAY},
     {"change-wallpaper-interval", "changeWallpaperInterval", VIVID_CONFIG_SCHEMA_INT},
     {"change-wallpaper-mode", "changeWallpaperMode", VIVID_CONFIG_SCHEMA_INT},
     {"playback-on-focus", "playbackOnFocus", VIVID_CONFIG_SCHEMA_INT},

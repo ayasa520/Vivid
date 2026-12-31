@@ -5,10 +5,30 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from capture_vivid_scene import build_parser, parse_capture_inputs
+from capture_vivid_scene import build_parser, load_producer_capture_settings, parse_capture_inputs
 
 
 class CaptureSettingsTest(unittest.TestCase):
+    def test_capture_uses_only_steam_sources_in_order(self):
+        global_config = {
+            "per-output-projects": {"DP-1": {"project-path": "/current"}},
+            "change-wallpaper-directory-path": "/legacy",
+        }
+        mixed = [
+            {"type": "folder", "path": "/collection"},
+            {"type": "steam", "path": "/games"},
+            {"type": "video", "path": "/clip.mp4"},
+            {"type": "steam", "path": "/other"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            for sources, expected in ((None, ["/legacy"]), ([], []), (mixed, ["/games", "/other"])):
+                if sources is not None:
+                    global_config["wallpaper-sources"] = sources
+                config.write_text(json.dumps({"global": global_config}))
+                settings, _ = load_producer_capture_settings(config, "DP-1", None)
+                self.assertEqual(settings["steam_libraries"], expected)
+
     def test_project_precedence(self):
         display = {
             "project-path": "/current",

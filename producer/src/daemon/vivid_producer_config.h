@@ -74,7 +74,11 @@ struct _VividProducerConfig
     gboolean mute;
     gint volume;
     gboolean change_wallpaper;
-    gchar* change_wallpaper_directory_path;
+    /* NULL preserves an unclassified single path from an older config.
+     * Renderers retain the ordered search paths, so replace the array on
+     * edits and resets instead of modifying it in place. */
+    JsonArray* wallpaper_sources;
+    GPtrArray* scene_library_paths;
     gint change_wallpaper_interval;
     gint change_wallpaper_mode;
     VividPlaybackAction playback_on_focus;

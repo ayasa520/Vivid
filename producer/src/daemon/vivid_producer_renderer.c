@@ -1660,7 +1660,7 @@ vivid_producer_renderer_apply_config(VividProducerRenderer*     renderer,
     const gboolean user_properties_changed =
         g_strcmp0(renderer->user_properties_json, next_user_properties) != 0;
     g_autofree gchar* directory = vivid_scene_resolve_assets_directory(
-        config->scene_assets_directory, config->change_wallpaper_directory_path, next_project_path);
+        config->scene_assets_directory, config->scene_library_paths, next_project_path);
     const gboolean scene_config_changed =
         renderer->use_library_shaders != config->use_library_shaders ||
         g_strcmp0(renderer->resolved_assets_directory, directory) != 0 ||

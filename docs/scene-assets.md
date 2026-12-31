@@ -15,10 +15,16 @@ all scene wallpapers. Video and web renderers do not use the scene library.
 Neither choice silently falls back to the other. Changing shader source or
 the resolved directory reloads the affected scene workers.
 
-The **Wallpaper Library** field determines which wallpapers the browser
-lists. When **Resource directory** is blank, Vivid looks for
-`steamapps/common/wallpaper_engine/assets` in the selected Steam library
-and then in the Steam library containing the current project. A project
+The **Wallpaper Library** groups Steam libraries, local folders and video
+files. The `wallpaper-sources` array stores a `type` (`steam`, `folder` or
+`video`) and a `path` for each entry. An empty array clears all sources.
+Older configurations keep their single `change-wallpaper-directory-path`
+until the first source edit.
+
+When **Resource directory** is blank, Vivid looks for
+`steamapps/common/wallpaper_engine/assets` in the configured Steam libraries
+in order and then in the Steam library containing the current project.
+It uses the first readable directory. A project
 with all its required files can run without a shared directory.
 
 To supply your own files, click **Choose directory** in the local WebUI

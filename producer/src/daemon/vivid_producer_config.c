@@ -621,6 +621,22 @@ json_node_matches_schema_type(JsonNode* node, VividConfigSchemaType type)
 }
 
 static gboolean
+valid_wallpaper_source(JsonNode* node)
+{
+    if (!node || !JSON_NODE_HOLDS_OBJECT(node))
+        return FALSE;
+    JsonObject* source = json_node_get_object(node);
+    JsonNode* type = json_object_get_member(source, "type");
+    JsonNode* path = json_object_get_member(source, "path");
+    if (!json_node_matches_schema_type(type, VIVID_CONFIG_SCHEMA_STRING) ||
+        !json_node_matches_schema_type(path, VIVID_CONFIG_SCHEMA_STRING))
+        return FALSE;
+    const gchar* kind = json_node_get_string(type);
+    return *json_node_get_string(path) &&
+        (g_str_equal(kind, "steam") || g_str_equal(kind, "folder") || g_str_equal(kind, "video"));
+}
+
+static gboolean
 validate_set_state_payload(JsonObject* payload, GError** error)
 {
     if (!payload)
@@ -674,6 +690,16 @@ validate_set_state_payload(JsonObject* payload, GError** error)
     }
     g_list_free(members);
 
+    if (json_object_has_member(payload, "wallpaper-sources")) {
+        JsonArray* sources = json_object_get_array_member(payload, "wallpaper-sources");
+        for (guint i = 0; i < json_array_get_length(sources); ++i) {
+            if (!valid_wallpaper_source(json_array_get_element(sources, i))) {
+                g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "wallpaper-sources[%u] requires a steam, folder or video type and a nonempty path", i);
+                return FALSE;
+            }
+        }
+    }
     if (json_object_has_member(payload, "scene-shader-source") &&
         !vivid_scene_valid_shader_source(json_object_get_string_member(payload, "scene-shader-source"))) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
@@ -745,7 +771,10 @@ vivid_producer_config_reset_defaults(VividProducerConfig* config)
     config->mute = FALSE;
     config->volume = 50;
     config->change_wallpaper = FALSE;
-    replace_string(&config->change_wallpaper_directory_path, "");
+    g_clear_pointer(&config->wallpaper_sources, json_array_unref);
+    config->wallpaper_sources = json_array_new();
+    g_clear_pointer(&config->scene_library_paths, g_ptr_array_unref);
+    config->scene_library_paths = g_ptr_array_new_with_free_func(g_free);
     config->change_wallpaper_interval = 15;
     config->change_wallpaper_mode = 1;
     config->playback_on_focus = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
@@ -786,6 +815,40 @@ load_string_member(JsonObject* object, const gchar* member, gchar** target)
         return;
 
     replace_string(target, json_object_get_string_member(object, member));
+}
+
+static void
+load_wallpaper_sources(VividProducerConfig* config, JsonObject* object)
+{
+    JsonNode* node = json_object_get_member(object, "wallpaper-sources");
+    const gchar* legacy = vivid_json_get_string(object, "change-wallpaper-directory-path", NULL);
+    if (!node && !legacy)
+        return;
+
+    /* The browser classifies a legacy path using the same layout detection
+     * as a scan. Keep it intact until the first list edit, including when
+     * the drive is offline. An explicit empty list always clears the library. */
+    g_autoptr(JsonArray) sources = json_array_new();
+    g_autoptr(GPtrArray) libraries = g_ptr_array_new_with_free_func(g_free);
+    if (node && JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray* array = json_node_get_array(node);
+        for (guint i = 0; i < json_array_get_length(array); ++i) {
+            JsonNode* item = json_array_get_element(array, i);
+            if (!valid_wallpaper_source(item))
+                continue;
+            JsonObject* source = json_node_get_object(item);
+            json_array_add_element(sources, json_node_copy(item));
+            if (g_str_equal(json_object_get_string_member(source, "type"), "steam"))
+                g_ptr_array_add(libraries, g_strdup(json_object_get_string_member(source, "path")));
+        }
+    } else if (legacy && *legacy) {
+        g_clear_pointer(&sources, json_array_unref);
+        g_ptr_array_add(libraries, g_strdup(legacy));
+    }
+    g_clear_pointer(&config->wallpaper_sources, json_array_unref);
+    config->wallpaper_sources = g_steal_pointer(&sources);
+    g_clear_pointer(&config->scene_library_paths, g_ptr_array_unref);
+    config->scene_library_paths = g_steal_pointer(&libraries);
 }
 
 static void
@@ -920,7 +983,8 @@ vivid_producer_config_clear(VividProducerConfig* config)
         g_source_remove(config->save_source_id);
 
     g_free(config->config_path);
-    g_free(config->change_wallpaper_directory_path);
+    g_clear_pointer(&config->wallpaper_sources, json_array_unref);
+    g_clear_pointer(&config->scene_library_paths, g_ptr_array_unref);
     g_free(config->scene_assets_directory);
     g_free(config->render_device);
     g_free(config->project_browser_filter_state);
@@ -965,7 +1029,7 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->mute = vivid_json_get_boolean(global, "mute", config->mute);
     config->volume = json_get_int_clamped(global, "volume", config->volume, 0, 100);
     config->change_wallpaper = vivid_json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
-    load_string_member(global, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
+    load_wallpaper_sources(config, global);
     config->change_wallpaper_interval =
         json_get_int_clamped(global, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
     config->change_wallpaper_mode =
@@ -1105,7 +1169,19 @@ builder_add_config_global(JsonBuilder* builder, const VividProducerConfig* confi
     ADD_BOOL("mute", config->mute);
     ADD_INT("volume", config->volume);
     ADD_BOOL("change-wallpaper", config->change_wallpaper);
-    ADD_STRING("change-wallpaper-directory-path", config->change_wallpaper_directory_path);
+    /* Older controllers can display one path. Prefer a Steam library so
+     * they can still find shared assets in a mixed collection. */
+    const gchar* legacy = config->scene_library_paths->len
+        ? g_ptr_array_index(config->scene_library_paths, 0) : "";
+    if (config->wallpaper_sources) {
+        json_builder_set_member_name(builder, "wallpaper-sources");
+        json_builder_add_value(builder, json_node_init_array(json_node_alloc(), config->wallpaper_sources));
+        if (!*legacy && json_array_get_length(config->wallpaper_sources)) {
+            JsonObject* first = json_array_get_object_element(config->wallpaper_sources, 0);
+            legacy = json_object_get_string_member(first, "path");
+        }
+    }
+    ADD_STRING("change-wallpaper-directory-path", legacy);
     ADD_INT("change-wallpaper-interval", config->change_wallpaper_interval);
     ADD_INT("change-wallpaper-mode", config->change_wallpaper_mode);
     ADD_INT("playback-on-focus", (gint)config->playback_on_focus);
@@ -1227,7 +1303,7 @@ apply_set_state_payload(VividProducerConfig* config,
     config->mute = vivid_json_get_boolean(payload, "mute", config->mute);
     config->volume = json_get_int_clamped(payload, "volume", config->volume, 0, 100);
     config->change_wallpaper = vivid_json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
-    load_string_member(payload, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
+    load_wallpaper_sources(config, payload);
     config->change_wallpaper_interval =
         json_get_int_clamped(payload, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
     config->change_wallpaper_mode =

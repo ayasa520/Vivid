@@ -518,6 +518,7 @@ Variable-length binary body.
 | `volume` |  | int |
 | `change-wallpaper` | `changeWallpaper` | bool |
 | `change-wallpaper-directory-path` | `changeWallpaperDirectoryPath` | string |
+| `wallpaper-sources` | `wallpaperSources` | array |
 | `change-wallpaper-interval` | `changeWallpaperInterval` | int |
 | `change-wallpaper-mode` | `changeWallpaperMode` | int |
 | `playback-on-focus` | `playbackOnFocus` | int |

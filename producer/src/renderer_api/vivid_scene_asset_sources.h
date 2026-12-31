@@ -63,8 +63,7 @@ vivid_scene_custom_assets_path(const gchar* input)
     return vivid_scene_is_assets_directory(path) ? g_steal_pointer(&path) : NULL;
 }
 
-/* Both a Steam library root and a folder inside it are accepted. Limit
- * automatic discovery to the selected library and the current project. */
+/* Both a Steam library root and a folder inside it are accepted. */
 static inline gchar*
 vivid_scene_steam_assets_path(const gchar* input)
 {
@@ -90,7 +89,7 @@ vivid_scene_steam_assets_path(const gchar* input)
 
 static inline gchar*
 vivid_scene_resolve_assets_directory(const gchar* custom,
-                                     const gchar* library,
+                                     const GPtrArray* libraries,
                                      const gchar* project)
 {
     if (g_strcmp0(g_getenv("VIVID_SCENE_SHARED_ASSETS"), "0") == 0)
@@ -102,9 +101,13 @@ vivid_scene_resolve_assets_directory(const gchar* custom,
     const gchar* override_dir = g_getenv("VIVID_SCENE_ASSETS_DIR");
     if (vivid_scene_assets_readable(override_dir))
         return g_strdup(override_dir);
-    gchar* directory = vivid_scene_steam_assets_path(library);
-    if (!directory && g_strcmp0(project, library) != 0)
-        directory = vivid_scene_steam_assets_path(project);
+    for (guint i = 0; libraries && i < libraries->len; ++i) {
+        const gchar* library = (const gchar*)g_ptr_array_index(libraries, i);
+        gchar* directory = vivid_scene_steam_assets_path(library);
+        if (directory)
+            return directory;
+    }
+    gchar* directory = vivid_scene_steam_assets_path(project);
     return directory ? directory : g_strdup("");
 }
 

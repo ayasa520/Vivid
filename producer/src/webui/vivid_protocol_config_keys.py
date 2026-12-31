@@ -13,6 +13,9 @@ CHANGE_WALLPAPER_CAMEL = "changeWallpaper"
 CHANGE_WALLPAPER_DIRECTORY_PATH = "change-wallpaper-directory-path"
 CHANGE_WALLPAPER_DIRECTORY_PATH_CAMEL = "changeWallpaperDirectoryPath"
 
+WALLPAPER_SOURCES = "wallpaper-sources"
+WALLPAPER_SOURCES_CAMEL = "wallpaperSources"
+
 CHANGE_WALLPAPER_INTERVAL = "change-wallpaper-interval"
 CHANGE_WALLPAPER_INTERVAL_CAMEL = "changeWallpaperInterval"
 

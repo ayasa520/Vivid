@@ -126,6 +126,67 @@ test_upscale_preferences(void)
 }
 
 static void
+test_wallpaper_sources(void)
+{
+    g_autofree gchar* root = g_dir_make_tmp("vivid-library-XXXXXX", NULL);
+    g_autofree gchar* path = g_build_filename(root, "config.json", NULL);
+    VividProducerConfig config;
+    VividConfigChanges changes;
+    vivid_producer_config_init(&config, path);
+    g_assert_true(g_file_set_contents(path, "{\"change-wallpaper-directory-path\":\"/old\"}", -1, NULL));
+    g_assert_true(vivid_producer_config_load(&config));
+    g_autoptr(JsonNode) old = vivid_producer_config_snapshot(&config);
+    JsonObject* legacy = json_object_get_object_member(json_node_get_object(old), "global");
+    g_assert_false(json_object_has_member(legacy, "wallpaper-sources"));
+    g_assert_cmpstr(json_object_get_string_member(legacy, "change-wallpaper-directory-path"), ==, "/old");
+
+    g_autoptr(JsonNode) patch = json_from_string(
+        "{\"wallpaperSources\":[{\"type\":\"folder\",\"path\":\"/local\"},"
+        "{\"type\":\"steam\",\"path\":\"/external\"},"
+        "{\"type\":\"video\",\"path\":\"/海 风.mp4\"},"
+        "{\"type\":\"steam\",\"path\":\"/games\"}]}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+    g_assert_false(changes.rebind_outputs);
+    g_assert_true(vivid_producer_config_save(&config));
+    vivid_producer_config_reset_defaults(&config);
+    g_assert_cmpuint(config.scene_library_paths->len, ==, 0);
+    g_assert_true(vivid_producer_config_load(&config));
+    g_assert_cmpuint(config.scene_library_paths->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(config.scene_library_paths, 0), ==, "/external");
+    g_assert_cmpstr(g_ptr_array_index(config.scene_library_paths, 1), ==, "/games");
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
+    JsonObject* global = json_object_get_object_member(json_node_get_object(snapshot), "global");
+    g_assert_true(json_array_equal(json_object_get_array_member(global, "wallpaper-sources"),
+                                  json_object_get_array_member(json_node_get_object(patch), "wallpaper-sources")));
+    g_assert_cmpstr(json_object_get_string_member(global, "change-wallpaper-directory-path"), ==, "/external");
+
+    const gchar* invalid[] = {
+        "{}", "[1]", "[{}]", "[{\"type\":\"video\",\"path\":42}]",
+        "[{\"type\":\"web\",\"path\":\"/test\"}]", "[{\"type\":\"steam\",\"path\":\"\"}]",
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(invalid); ++i) {
+        g_autofree gchar* text = g_strdup_printf("{\"mute\":true,\"wallpaper-sources\":%s}", invalid[i]);
+        g_autoptr(JsonNode) bad = json_from_string(text, NULL);
+        g_autoptr(GError) error = NULL;
+        g_assert_false(vivid_producer_config_apply_control(
+            &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(bad), &changes, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        g_assert_false(config.mute);
+        g_assert_cmpuint(json_array_get_length(config.wallpaper_sources), ==, 4);
+    }
+    g_autoptr(JsonNode) clear = json_from_string(
+        "{\"wallpaper-sources\":[],\"change-wallpaper-directory-path\":\"/old\"}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(clear), &changes, NULL));
+    g_assert_cmpuint(config.scene_library_paths->len, ==, 0);
+    g_assert_cmpuint(json_array_get_length(config.wallpaper_sources), ==, 0);
+    vivid_producer_config_clear(&config);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+}
+
+static void
 test_scene_asset_sources(void)
 {
     g_autofree gchar* root = g_dir_make_tmp("vivid-scene-assets-XXXXXX", NULL);
@@ -197,8 +258,15 @@ test_scene_asset_sources(void)
     g_assert_cmpstr(selected, ==, assets);
     g_assert_cmpstr(nested, ==, assets);
     if (g_strcmp0(g_getenv("VIVID_SCENE_SHARED_ASSETS"), "0") != 0) {
-        g_autofree gchar* custom = vivid_scene_resolve_assets_directory(pack, root, project);
+        g_autoptr(GPtrArray) libraries = g_ptr_array_new();
+        g_ptr_array_add(libraries, "/");
+        g_ptr_array_add(libraries, root);
+        g_autofree gchar* custom = vivid_scene_resolve_assets_directory(pack, libraries, project);
         g_assert_cmpstr(custom, ==, pack);
+        if (!g_getenv("VIVID_SCENE_ASSETS_DIR")) {
+            g_autofree gchar* automatic = vivid_scene_resolve_assets_directory("", libraries, NULL);
+            g_assert_cmpstr(automatic, ==, assets);
+        }
     }
 
     g_assert_cmpint(g_remove(config_path), ==, 0);
@@ -248,6 +316,7 @@ main(int argc, char** argv)
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
     g_test_add_func("/config/display-project", test_display_project);
     g_test_add_func("/config/upscale-preferences", test_upscale_preferences);
+    g_test_add_func("/config/wallpaper-sources", test_wallpaper_sources);
     g_test_add_func("/config/scene-asset-sources", test_scene_asset_sources);
     g_test_add_func("/config/output-changes", test_output_changes);
     return g_test_run();

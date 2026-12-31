@@ -403,7 +403,11 @@ def load_producer_capture_settings(config_path, display_key, project):
         if key in global_config
     }
     settings["project"] = project
-    settings["steam_library"] = global_config.get("change-wallpaper-directory-path", "")
+    sources = global_config.get("wallpaper-sources")
+    settings["steam_libraries"] = (
+        [source["path"] for source in sources if source["type"] == "steam"]
+        if isinstance(sources, list) else [global_config.get("change-wallpaper-directory-path", "")]
+    )
     for argument, key in (("content_fit", "content-fit"), ("mute", "mute")):
         if key in display:
             settings[argument] = display[key]
@@ -835,7 +839,10 @@ def main():
             parser.error(f"assets directory is unavailable: {directory}")
         assets_directory = str(directory)
     elif not os.environ.get("VIVID_SCENE_ASSETS_DIR"):
-        assets_directory = steam_assets_path(getattr(args, "steam_library", ""))
+        for library in getattr(args, "steam_libraries", ()):
+            assets_directory = steam_assets_path(library)
+            if assets_directory:
+                break
     if args.no_shared_assets:
         assets_directory = ""
     if not args.lockstep and (args.prefer_shared_assets or args.no_shared_assets or

@@ -494,6 +494,11 @@ camel = "changeWallpaperDirectoryPath"
 type = "string"
 
 [[config-keys.members]]
+kebab = "wallpaper-sources"
+camel = "wallpaperSources"
+type = "array"
+
+[[config-keys.members]]
 kebab = "change-wallpaper-interval"
 camel = "changeWallpaperInterval"
 type = "int"

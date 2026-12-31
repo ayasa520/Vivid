@@ -92,6 +92,36 @@ class ResourceDirectoryTest(unittest.TestCase):
         self.handler.do_POST()
         self.handler._send_json.assert_called_with(200, {"ok": True, "path": None})
 
+    @mock.patch.object(webui.subprocess, "run")
+    def test_wallpaper_chooser_modes_multiselect_and_cancel(self, run):
+        self.handler.path = "/api/wallpaper/choose-sources"
+        run.return_value.returncode = 0
+        for kind, title, flag in (("steam", "选择 Steam 库", "--directories"),
+                                  ("folder", "选择本地文件夹", "--directories"),
+                                  ("video", "选择本地视频文件", "--videos")):
+            self.handler._read_json_body.return_value = {"type": kind, "locale": "zh-CN"}
+            paths = ["/run/user/1000/doc/1234/海 风", "/tmp/line\nbreak "]
+            for selected in (paths, []):
+                run.return_value.stdout = "\0".join(selected).encode("utf-8")
+                self.handler.do_POST()
+                self.assertEqual(run.call_args.args[0][1:], [title, flag])
+                self.handler._send_json.assert_called_with(200, {"ok": True, "paths": selected})
+
+    @mock.patch.object(webui.subprocess, "run")
+    def test_wallpaper_chooser_shares_access_checks_and_lock(self, run):
+        self.handler.path = "/api/wallpaper/choose-sources"
+        self.handler._read_json_body.return_value = {"type": "unknown"}
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(400, mock.ANY)
+        self.handler._read_json_body.return_value = {"type": "folder"}
+        with self.handler._chooser_lock:
+            self.handler.do_POST()
+            self.handler._send_json.assert_called_with(409, mock.ANY)
+        self.handler.headers.replace_header("Origin", "http://localhost:1234")
+        self.handler.do_POST()
+        self.handler._send_json.assert_called_with(403, mock.ANY)
+        run.assert_not_called()
+
 
 class WallpaperSettingsTest(unittest.TestCase):
     def test_snapshot_allows_next_edit_before_first_frame_error(self):
@@ -314,6 +344,107 @@ class ProjectLibraryTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = pathlib.Path(folder.name).resolve()
+
+    def test_legacy_source_and_explicit_clear(self):
+        steam = self.root / "steamapps" / "workshop" / "content" / "431960"
+        project = steam / "123"
+        project.mkdir(parents=True)
+        (project / "project.json").write_text('{"type":"video","file":"clip.mp4"}')
+        video = project / "clip.mp4"
+        video.touch()
+        for path, kind, expected in ((self.root, "steam", self.root), (steam, "steam", self.root),
+                                     (project, "folder", project), (video, "video", video)):
+            config = {webui.CHANGE_WALLPAPER_DIRECTORY_PATH: str(path)}
+            self.assertEqual(webui.wallpaper_sources(config), [{"type": kind, "path": str(expected)}])
+            self.assertEqual(webui.wallpaper_sources({**config, webui.WALLPAPER_SOURCES: []}), [])
+
+    def test_combined_scan_preserves_typed_roots_and_skips_duplicates(self):
+        steam = self.root / "Steam"
+        workshop = steam / "SteamApps" / "Workshop" / "Content" / "431960"
+        nested = workshop / "999"
+        nested.mkdir(parents=True)
+        (nested / "project.json").write_text('{"type":"scene"}')
+        (nested / "scene.pkg").touch()
+        (nested / "embedded.mp4").touch()
+        local = self.root / "local"
+        local.mkdir()
+        video = local / "海 风.MP4"
+        video.touch()
+        alias = self.root / "alias.mp4"
+        alias.symlink_to(video)
+        other = self.root / "city.webm"
+        other.touch()
+        extra = steam / "loose.mkv"
+        extra.touch()
+        self.assertEqual(webui.source_roots("folder", str(steam)), [str(steam)])
+        self.assertEqual(webui.source_roots("steam", str(steam)), [str(workshop)])
+        sources = [
+            {"type": "steam", "path": str(steam)},
+            {"type": "folder", "path": str(nested)},
+            {"type": "folder", "path": str(local)},
+            {"type": "video", "path": str(video)},
+            {"type": "video", "path": str(alias)},
+            {"type": "video", "path": str(other)},
+            {"type": "folder", "path": str(self.root / "offline")},
+        ]
+        handler = webui.VividWebUIHandler.__new__(webui.VividWebUIHandler)
+        handler.path = "/api/projects?includeState=0"
+        handler._producer_state = mock.Mock(return_value=({}, {"global": {webui.WALLPAPER_SOURCES: sources}}))
+        handler._send_json = mock.Mock()
+        handler.do_GET()
+        status, response = handler._send_json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertNotIn("state", response)
+        self.assertEqual(response["sources"], sources)
+        self.assertEqual(response["unavailable"], [6])
+        self.assertCountEqual([item["path"] for item in response["projects"]], map(str, (nested, video, other)))
+
+    def test_edit_without_display_preserves_offline_paths_and_saved_wallpapers(self):
+        key = webui.WALLPAPER_SOURCES
+        old = str(self.root / "offline")
+        config = {webui.CHANGE_WALLPAPER_DIRECTORY_PATH: old,
+                  webui.PER_OUTPUT_PROJECTS: {"DP-1": {"project-path": old}}}
+        video = self.root / "clip.MOV"
+        video.touch()
+        request = {"operation": "add", "type": "video", "paths": [str(video)] * 2}
+        patch = webui.wallpaper_update_patch("sources", request, {"global": config})
+        self.assertEqual(patch, {key: [{"type": "folder", "path": old},
+                                       {"type": "video", "path": str(video)}]})
+        self.assertEqual(webui.wallpaper_sources_patch(patch, request), {})
+        remove = {"operation": "remove", "type": "folder", "paths": [old]}
+        edited = webui.wallpaper_sources_patch(patch, remove)
+        self.assertEqual(edited, {key: [{"type": "video", "path": str(video)}]})
+        self.assertEqual(webui.wallpaper_sources_patch(edited, {**request, "operation": "remove"}), {key: []})
+        self.assertTrue(video.is_file())
+        self.assertEqual(config[webui.PER_OUTPUT_PROJECTS]["DP-1"]["project-path"], old)
+
+    def test_invalid_source_does_not_partially_add_a_batch(self):
+        video = self.root / "clip.mp4"
+        video.touch()
+        unsupported = self.root / "clip.avi"
+        unsupported.touch()
+        for kind, paths in (("steam", [self.root]), ("folder", [video]), ("video", [self.root]),
+                            ("video", [video, unsupported]), ("video", [self.root / "gone.mp4"]),
+                            ("folder", ["relative"]), ("other", [self.root])):
+            request = {"operation": "add", "type": kind, "paths": list(map(str, paths))}
+            with self.assertRaises(ValueError):
+                webui.wallpaper_sources_patch({}, request)
+
+    def test_steam_layout_selections_are_one_source(self):
+        apps = self.root / "steamapps"
+        workshop = apps / "workshop" / "content" / "431960"
+        workshop.mkdir(parents=True)
+        paths = list(map(str, (self.root, apps, workshop)))
+        patch = webui.wallpaper_sources_patch({}, {"operation": "add", "type": "steam", "paths": paths})
+        self.assertEqual(patch, {webui.WALLPAPER_SOURCES: [{"type": "steam", "path": str(self.root)}]})
+
+    def test_oversized_list_cannot_make_the_producer_snapshot_unreadable(self):
+        state = {"global": {"volume": 50}, "outputs": [{"displayKey": "DP-1"}]}
+        request = {"operation": "add", "type": "folder", "paths": [str(self.root)]}
+        with mock.patch.object(webui, "MAX_BODY_BYTES", 128):
+            with self.assertRaises(OverflowError):
+                webui.wallpaper_update_patch("sources", request, state)
+        self.assertEqual(state["global"], {"volume": 50})
 
     def test_local_folder_and_single_file(self):
         video = self.root / "海 风.MP4"

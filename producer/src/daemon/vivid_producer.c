@@ -910,7 +910,7 @@ build_control_state_json(Producer* producer, gboolean status_only)
     if (!*project)
         project = vivid_producer_renderer_project_path(producer->renderer);
     g_autofree gchar* directory = vivid_scene_resolve_assets_directory(
-        config->scene_assets_directory, config->change_wallpaper_directory_path, project);
+        config->scene_assets_directory, config->scene_library_paths, project);
     json_object_set_string_member(object, "resolved-scene-assets-directory", directory);
     if (*config->scene_assets_directory && !vivid_scene_is_assets_directory(directory)) {
         g_autofree gchar* error = g_strdup_printf("Scene assets directory is unavailable: %s",

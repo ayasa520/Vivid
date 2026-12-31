@@ -136,6 +136,23 @@ Start the producer first, then run `vivid-layer-shell-consumer`. See the
 [layer-shell consumer guide](consumer/layer-shell/README.md) for compositor
 autostart configuration.
 
+## Wallpaper library
+
+Open **Settings → Wallpaper Library**. Each group accepts multiple sources.
+
+- **Add library** opens a folder picker for Steam libraries. Choose the folder
+  containing `steamapps`. Vivid finds Workshop, default and custom Wallpaper
+  Engine projects there.
+- **Add folder** lists a local wallpaper project or the projects and videos
+  directly inside a folder.
+- **Add video** selects individual MP4, M4V, MOV, MKV or WebM files.
+
+Select several items at once or use the pencil button to enter an absolute
+path or a path starting with `~/`. Use the system picker to grant Flatpak
+access. Changes are saved immediately. Browse combines the sources and
+lists each project path once. The × next to a path removes it from the
+library and keeps the files and wallpaper settings.
+
 ## Scene resources
 
 In **Settings → Scene resources**, choose **Built-in** (the default) or
@@ -144,8 +161,8 @@ priority. Textures, fonts, materials, effects, models and particles come
 from the wallpaper or one external directory.
 
 Leave **Resource directory** blank to discover Wallpaper Engine's assets
-from the Steam library selected under **Wallpaper Library** or the
-wallpaper's own Steam location. Click **Choose directory** to select a
+in the Steam libraries listed under **Wallpaper Library**, in order, then
+in the wallpaper's own Steam location. Click **Choose directory** to select a
 folder containing subfolders like `materials/`, `fonts/` or `shaders/`. The
 selection takes effect immediately. In Flatpak the system picker can grant
 access to a folder outside the sandbox. You can also enter a readable
@@ -170,8 +187,8 @@ no email client configured, use **Copy report** to copy the body.
 
 ## Use local video wallpapers
 
-In **Settings → Wallpaper Library**, enter a video file path or a folder containing
-MP4, M4V or MOV files. Return to Browse and select a video. Vivid plays the file
+After adding a video or folder to the [wallpaper library](#wallpaper-library),
+return to Browse and select a video. Vivid plays the file
 in place, so you can keep it on a Linux drive without mounting a Steam library.
 Only files directly inside the selected folder are listed. A matching image such
 as `lake.jpg` supplies the cover for `lake.mp4`.

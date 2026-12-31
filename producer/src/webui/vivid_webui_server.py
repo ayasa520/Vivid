@@ -19,7 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from vivid_protocol_codec import pack_control_header
 from vivid_protocol_config_keys import (
-    PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE, SCENE_VIDEO_UPSCALE, VIDEO_UPSCALE,
+    CHANGE_WALLPAPER_DIRECTORY_PATH, PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE,
+    SCENE_VIDEO_UPSCALE, VIDEO_UPSCALE, WALLPAPER_SOURCES,
 )
 from vivid_protocol_json_fields import J
 from vivid_protocol_meta import error_name
@@ -55,6 +56,12 @@ CONTROL_ACTIONS = {
 }
 
 WALLPAPER_ENGINE_WORKSHOP_APP_ID = "431960"
+STEAM_APPS_NAMES = ("steamapps", "SteamApps", "Steamapps")
+SOURCE_CHOOSER_TITLES = {
+    "steam": ("Choose Steam libraries", "选择 Steam 库"),
+    "folder": ("Choose local folders", "选择本地文件夹"),
+    "video": ("Choose video files", "选择本地视频文件"),
+}
 PROJECT_TYPES = {"video", "web", "scene"}
 PROJECT_CONTENT_RATINGS = ("Everyone", "Questionable", "Mature")
 SCENE_PROPERTY_EDITABLE_STRINGS = {
@@ -137,7 +144,7 @@ def encode_json_frame(opcode, payload):
 
 
 def encode_control_frame(control_opcode, payload):
-    body_json = json.dumps(payload or {}, separators=(",", ":")).encode("utf-8")
+    body_json = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     control_header = pack_control_header(control_opcode, 0, len(body_json))
     return encode_frame(REQ_CONTROL, control_header + body_json)
 
@@ -422,6 +429,20 @@ def wallpaper_select_patch(state, display_key, project_path, project_type, prope
 
 
 def wallpaper_update_patch(action, request, state):
+    if action == "sources":
+        config = global_config_from_state(state)
+        patch = wallpaper_sources_patch(config, request)
+        if patch and request["operation"] == "add":
+            # A list can fit SET_STATE while making the larger GET_STATE
+            # reply impossible to read. Keep the controller able to remove
+            # paths even after a large batch of individual videos.
+            sources = patch[WALLPAPER_SOURCES]
+            primary = next((s for s in sources if s["type"] == "steam"), sources[0])
+            prospective = {**config, **patch, CHANGE_WALLPAPER_DIRECTORY_PATH: primary["path"]}
+            snapshot = json.dumps({**state, "global": prospective}, ensure_ascii=False, separators=(",", ":"))
+            if len(snapshot.encode("utf-8")) + CONTROL_HEADER_BYTES > MAX_BODY_BYTES:
+                raise OverflowError("The wallpaper list exceeds the producer state limit")
+        return patch
     display_key = per_output_target_key(request, state)
     if action == "remove":
         return per_output_projects_remove_patch(state, display_key)
@@ -487,77 +508,140 @@ def is_local_video(path):
 def has_wallpaper_engine_install(steam_library_path):
     if not steam_library_path:
         return False
-    return (pathlib.Path(steam_library_path) /
-            "steamapps" / "common" / "wallpaper_engine").is_dir()
+    return any((pathlib.Path(steam_library_path) / name / "common" / "wallpaper_engine").is_dir()
+               for name in STEAM_APPS_NAMES)
+
+
+def steam_apps_directory(root):
+    for name in STEAM_APPS_NAMES:
+        apps = root / name
+        if apps.is_dir():
+            return apps
+    # Also accept steamapps itself and selections inside the two relevant
+    # Steam trees. A separate collection may live on the same drive.
+    for apps in (root, *root.parents):
+        if apps.name not in STEAM_APPS_NAMES or not apps.is_dir():
+            continue
+        parts = tuple(part.lower() for part in root.relative_to(apps).parts)
+        for layout in (("common", "wallpaper_engine"),
+                       ("workshop", "content", WALLPAPER_ENGINE_WORKSHOP_APP_ID)):
+            depth = min(len(parts), len(layout))
+            if parts[:depth] == layout[:depth]:
+                return apps
+    return None
+
+
+def steam_project_roots(apps):
+    candidates = [
+        apps / workshop / content / WALLPAPER_ENGINE_WORKSHOP_APP_ID
+        for workshop in ("workshop", "Workshop") for content in ("content", "Content")
+    ]
+    projects = apps / "common" / "wallpaper_engine" / "projects"
+    candidates.extend((projects / "defaultprojects", projects / "myprojects"))
+    return [str(path.resolve()) for path in candidates if path.is_dir()]
+
+
+def legacy_source(path):
+    # Only the old, untyped setting needs layout inference. A folder added
+    # explicitly must stay a folder even when it lives below steamapps.
+    current = pathlib.Path(path)
+    try:
+        current = current.expanduser().resolve()
+        if not current.is_dir() and current.suffix.lower() in LOCAL_VIDEO_EXTENSIONS:
+            return {"type": "video", "path": str(current)}
+        if not (current / "project.json").is_file():
+            apps = steam_apps_directory(current)
+            if apps and (has_wallpaper_engine_install(apps.parent) or steam_project_roots(apps)):
+                return {"type": "steam", "path": str(apps.parent)}
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return {"type": "folder", "path": str(current)}
 
 
 def normalize_library_root_path(path):
-    if not path:
-        return ""
+    return legacy_source(path)["path"] if path else ""
 
-    current = pathlib.Path(path).expanduser()
+
+def wallpaper_sources(global_config):
+    sources = global_config.get(WALLPAPER_SOURCES)
+    if isinstance(sources, list):
+        return sources
+    path = global_config.get(CHANGE_WALLPAPER_DIRECTORY_PATH)
+    return [legacy_source(path)] if path else []
+
+
+def source_roots(kind, path):
+    """Return None for unavailable sources, including temporarily unmounted drives."""
     try:
-        current = current.resolve(strict=False)
-    except OSError:
-        current = current.absolute()
+        root = pathlib.Path(path).expanduser()
+        if not root.is_absolute() or not os.access(root, os.R_OK):
+            return None
+        if kind == "video":
+            return [str(root)] if is_local_video(root) else None
+        if not root.is_dir() or not os.access(root, os.X_OK):
+            return None
+        if kind == "folder":
+            return [str(root)]
+        if kind == "steam":
+            apps = steam_apps_directory(root)
+            if apps and os.access(apps, os.R_OK | os.X_OK):
+                return steam_project_roots(apps)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
-    if is_local_video(current) or (current / "project.json").is_file():
-        return str(current)
 
-    probe = current
-    while True:
-        if has_wallpaper_engine_install(str(probe)):
-            # Only a selection inside Steam's layout identifies its library.
-            # A separate project collection can live on the same drive.
-            parts = tuple(part.lower() for part in current.relative_to(probe).parts)
-            for layout in (("steamapps", "common", "wallpaper_engine"),
-                           ("steamapps", "workshop", "content", WALLPAPER_ENGINE_WORKSHOP_APP_ID)):
-                depth = min(len(parts), len(layout))
-                if parts[:depth] == layout[:depth]:
-                    return str(probe)
-            return str(current)
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-
-    return str(current)
+def library_roots(sources):
+    roots = []
+    unavailable = []
+    for index, source in enumerate(sources):
+        paths = source_roots(source["type"], source["path"])
+        if paths is None:
+            unavailable.append(index)
+        else:
+            roots.extend(paths)
+    return list(dict.fromkeys(roots)), unavailable
 
 
 def wallpaper_engine_project_roots(library_path):
-    normalized = normalize_library_root_path(library_path)
-    if not normalized:
-        return []
+    return library_roots([legacy_source(library_path)])[0] if library_path else []
 
-    root = pathlib.Path(normalized)
-    if is_local_video(root) or (root / "project.json").is_file():
-        return [normalized]
-    if not root.is_dir():
-        return []
 
-    candidates = [
-        root / "steamapps" / "workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
-        root / "Steamapps" / "Workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
-        root / "Steamapps" / "Workshop" / "Content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
-        root / "steamapps" / "Workshop" / "Content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
-        root / "steamapps" / "common" / "wallpaper_engine" / "projects" / "defaultprojects",
-        root / "steamapps" / "common" / "wallpaper_engine" / "projects" / "myprojects",
-    ]
-    seen = set()
-    roots = []
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve(strict=False)
-        except OSError:
-            resolved = candidate.absolute()
-        key = str(resolved)
-        if key not in seen and resolved.is_dir():
-            roots.append(key)
-            seen.add(key)
-    # Workshop content can live in a separate Steam library from the renderer.
-    # Preserve direct directories when no Steam project layout is present.
-    if not roots and not has_wallpaper_engine_install(normalized):
-        return [normalized]
-    return roots
+def source_key(kind, path):
+    # A Steam library and its steamapps folder name the same source. Keep
+    # the original path for storage, including any portal document grant.
+    root = pathlib.Path(os.path.expanduser(path))
+    if kind == "steam":
+        root = steam_apps_directory(root) or root
+    return os.path.realpath(root)
+
+
+def wallpaper_sources_patch(global_config, request):
+    kind = request.get("type")
+    paths = request.get("paths")
+    if (kind not in ("steam", "folder", "video") or not isinstance(paths, list) or not paths
+            or not all(isinstance(path, str) and path for path in paths)):
+        raise ValueError("Invalid wallpaper source")
+    sources = wallpaper_sources(global_config)
+    operation = request.get("operation")
+    if operation == "remove":
+        updated = [source for source in sources
+                   if source["type"] != kind or source["path"] not in paths]
+    elif operation == "add":
+        # Validate only additions. Losing access to an older source must not
+        # prevent editing another one or removing the unavailable path.
+        updated = sources.copy()
+        seen = {source_key(kind, source["path"]) for source in sources if source["type"] == kind}
+        for path in paths:
+            if source_roots(kind, path) is None:
+                raise ValueError(f"Invalid {kind} source: {path}")
+            key = source_key(kind, path)
+            if key not in seen:
+                updated.append({"type": kind, "path": path})
+                seen.add(key)
+    else:
+        raise ValueError("Invalid wallpaper source operation")
+    return {WALLPAPER_SOURCES: updated} if updated != sources else {}
 
 
 def read_project_json(project_dir):
@@ -598,7 +682,7 @@ def resolve_entry_file(manifest, project_type):
 
 
 def resolve_regular_file(project_dir, relative_path):
-    if not relative_path:
+    if not isinstance(relative_path, str) or not relative_path:
         return None
     path = pathlib.Path(project_dir) / relative_path
     try:
@@ -807,7 +891,10 @@ def load_project(path):
 
 
 def list_projects(library_path):
-    roots = wallpaper_engine_project_roots(library_path)
+    return projects_from_roots(wallpaper_engine_project_roots(library_path))
+
+
+def projects_from_roots(roots):
     projects = []
     seen = set()
     for root in roots:
@@ -820,11 +907,16 @@ def list_projects(library_path):
         except OSError:
             continue
         for child in children:
-            project = load_project(child)
-            if not project or project["path"] in seen:
+            # A video can also be listed by its parent folder, and a Steam
+            # project by a collection. Keep the first accessible project path
+            # as its settings key, resolving aliases only for comparison.
+            key = os.path.realpath(child)
+            if key in seen:
                 continue
-            seen.add(project["path"])
-            projects.append(project)
+            project = load_project(child)
+            if project:
+                seen.add(key)
+                projects.append(project)
     return sorted(projects, key=lambda item: item["path"])
 
 
@@ -883,17 +975,25 @@ def validate_remote_image_url(url):
     return parsed
 
 
-def choose_scene_directory(locale):
-    title = "选择场景资源目录" if locale == "zh-CN" else "Choose scene resource directory"
+def run_chooser(title, *options):
     chooser = os.environ.get("VIVID_DIRECTORY_CHOOSER", "vivid-choose-directory")
     result = subprocess.run(
-        [chooser, title], capture_output=True, timeout=200,
+        [chooser, title, *options], capture_output=True, timeout=200,
     )
     if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "Directory chooser failed")
-    # The helper emits the exact path without a trailing newline. An empty
-    # response means the user cancelled. It must never reset the library.
-    return result.stdout.decode("utf-8") or None
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "File chooser failed")
+    return result.stdout.decode("utf-8")
+
+
+def choose_scene_directory(locale):
+    title = "选择场景资源目录" if locale == "zh-CN" else "Choose scene resource directory"
+    return run_chooser(title) or None
+
+
+def choose_wallpaper_sources(kind, locale):
+    title = SOURCE_CHOOSER_TITLES[kind][1 if locale == "zh-CN" else 0]
+    paths = run_chooser(title, "--videos" if kind == "video" else "--directories")
+    return paths.split("\0") if paths else []
 
 
 class VividWebUIHandler(BaseHTTPRequestHandler):
@@ -1051,15 +1151,17 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                     control, state = self._producer_state()
                 else:
                     control, state = None, {}
-                global_config = state.get("global", {}) if isinstance(state, dict) else {}
-                library_path = requested_library_path or global_config.get("change-wallpaper-directory-path", "")
-                normalized_library_path = normalize_library_root_path(library_path)
-                projects = list_projects(normalized_library_path) if normalized_library_path else []
+                global_config = global_config_from_state(state)
+                sources = ([legacy_source(requested_library_path)] if requested_library_path
+                           else wallpaper_sources(global_config))
+                roots, unavailable = library_roots(sources)
                 payload = {
                     "ok": True,
-                    "libraryPath": normalized_library_path,
-                    "roots": wallpaper_engine_project_roots(normalized_library_path),
-                    "projects": projects,
+                    "libraryPath": sources[0]["path"] if sources else "",
+                    "sources": sources,
+                    "unavailable": unavailable,
+                    "roots": roots,
+                    "projects": projects_from_roots(roots),
                     "timestamp": int(time.time()),
                 }
                 if include_state:
@@ -1083,7 +1185,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
         self._serve_static(request_path)
 
-    def _choose_scene_directory(self):
+    def _choose_paths(self, *, wallpaper):
         # Opening a native dialog is only available to the local WebUI.
         host = self.headers.get("Host", "")
         if (self.client_address[0] != "127.0.0.1"
@@ -1098,22 +1200,29 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             if not isinstance(request, dict):
                 self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
                 return
+            kind = request.get("type")
+            if wallpaper and (not isinstance(kind, str) or kind not in SOURCE_CHOOSER_TITLES):
+                self._send_json(400, {"ok": False, "error": "Unknown wallpaper source type"})
+                return
             if not self._chooser_lock.acquire(blocking=False):
-                self._send_json(409, {"ok": False, "error": "A directory chooser is already open"})
+                self._send_json(409, {"ok": False, "error": "A file chooser is already open"})
                 return
             try:
-                path = choose_scene_directory(request.get("locale"))
+                if wallpaper:
+                    result = {"paths": choose_wallpaper_sources(kind, request.get("locale"))}
+                else:
+                    result = {"path": choose_scene_directory(request.get("locale"))}
             finally:
                 self._chooser_lock.release()
-            self._send_json(200, {"ok": True, "path": path})
+            self._send_json(200, {"ok": True, **result})
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             self._send_json(502, {"ok": False, "error": str(error)})
 
     def do_POST(self):
         request_path, _query = parse_query(self.path)
 
-        if request_path == "/api/scene-assets/choose-directory":
-            self._choose_scene_directory()
+        if request_path in ("/api/scene-assets/choose-directory", "/api/wallpaper/choose-sources"):
+            self._choose_paths(wallpaper=request_path == "/api/wallpaper/choose-sources")
             return
 
         if request_path == "/api/config":
@@ -1125,21 +1234,31 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
 
-        if request_path in ("/api/wallpaper/select", "/api/wallpaper/properties",
+        if request_path in ("/api/wallpaper/sources", "/api/wallpaper/select", "/api/wallpaper/properties",
                             "/api/wallpaper/remove", "/api/wallpaper/mute", "/api/wallpaper/upscale"):
             try:
                 request = self._read_json_body()
                 action = request_path.rsplit("/", 1)[1]
-                # Each patch replaces the complete per-output table. Protect the
-                # snapshot and its write together, without holding the lock for a
-                # slow HTTP client or waiting for an unrelated first frame.
+                if not isinstance(request, dict):
+                    raise ValueError("Expected a JSON object")
+                # Each patch replaces the complete source list or per-output
+                # table. Protect the snapshot and its write together without
+                # waiting for a slow HTTP client or an unrelated first frame.
                 with ExitStack() as update:
                     update.enter_context(self._wallpaper_lock)
                     _control, state = self._producer_state()
                     patch = wallpaper_update_patch(action, request, state)
-                    control = producer_control(self.server.socket_path, CONTROL_SET_STATE, patch,
-                                               on_applied=update.close)
-                self._send_json(200, {"ok": True, "control": control})
+                    if patch:
+                        control = producer_control(self.server.socket_path, CONTROL_SET_STATE, patch,
+                                                   on_applied=update.close)
+                        result = {"control": control}
+                    else:
+                        result = {"unchanged": True}
+                self._send_json(200, {"ok": True, **result})
+            except OverflowError as error:
+                self._send_json(413, {"ok": False, "error": str(error)})
+            except ValueError as error:
+                self._send_json(400, {"ok": False, "error": str(error)})
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
             return

@@ -59,7 +59,7 @@ struct _VividProducerRenderer
     gint scene_image_upscale;
     gboolean use_library_shaders;
     gchar* scene_assets_directory;
-    gchar* scene_library_path;
+    GPtrArray* scene_library_paths;
     gchar* resolved_assets_directory;
     gboolean playback_paused;
     gboolean playback_stopped;
@@ -975,7 +975,7 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer->user_properties_json);
     g_free(renderer->resource_path);
     g_free(renderer->scene_assets_directory);
-    g_free(renderer->scene_library_path);
+    g_clear_pointer(&renderer->scene_library_paths, g_ptr_array_unref);
     g_free(renderer->resolved_assets_directory);
     g_free(renderer->project_path);
     g_free(renderer->route_id);
@@ -988,6 +988,20 @@ update_setting(gint* setting, gint value)
     const gboolean changed = *setting != value;
     *setting = value;
     return changed;
+}
+
+static gboolean
+same_scene_libraries(const GPtrArray* previous, const GPtrArray* current)
+{
+    if (previous == current)
+        return TRUE;
+    if (!previous || previous->len != current->len)
+        return FALSE;
+    for (guint i = 0; i < current->len; ++i) {
+        if (!g_str_equal(g_ptr_array_index(previous, i), g_ptr_array_index(current, i)))
+            return FALSE;
+    }
+    return TRUE;
 }
 
 void
@@ -1011,7 +1025,7 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
     const gboolean project_changed = g_strcmp0(renderer->project_path, next_project) != 0;
     const gboolean library_changed =
         g_strcmp0(renderer->scene_assets_directory, config->scene_assets_directory) != 0 ||
-        g_strcmp0(renderer->scene_library_path, config->change_wallpaper_directory_path) != 0;
+        !same_scene_libraries(renderer->scene_library_paths, config->scene_library_paths);
     const gboolean identity_input_changed =
         project_changed || g_strcmp0(renderer->render_device, next_render_device) != 0 ||
         (renderer->project_kind == VIVID_PROJECT_SCENE &&
@@ -1019,9 +1033,9 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
     renderer->use_library_shaders = config->use_library_shaders;
     if (library_changed) {
         g_free(renderer->scene_assets_directory);
-        g_free(renderer->scene_library_path);
+        g_clear_pointer(&renderer->scene_library_paths, g_ptr_array_unref);
         renderer->scene_assets_directory = g_strdup(config->scene_assets_directory);
-        renderer->scene_library_path = g_strdup(config->change_wallpaper_directory_path);
+        renderer->scene_library_paths = g_ptr_array_ref(config->scene_library_paths);
     }
 
     gboolean playback_changed = update_setting(&renderer->muted, config->mute);
@@ -1097,7 +1111,7 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
     if (renderer->project_kind == VIVID_PROJECT_SCENE) {
         g_free(renderer->resolved_assets_directory);
         renderer->resolved_assets_directory = vivid_scene_resolve_assets_directory(
-            renderer->scene_assets_directory, renderer->scene_library_path, next_project);
+            renderer->scene_assets_directory, renderer->scene_library_paths, next_project);
     }
     renderer_reconcile(renderer,
                        identity_input_changed ? "identity-config" : "runtime-config");
