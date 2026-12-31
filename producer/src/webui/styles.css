@@ -829,7 +829,131 @@ h2 {
 .project-column-header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 14px;
+}
+
+.browse-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--fill-1);
+  border-radius: var(--radius);
+}
+
+.browse-tabs .tab {
+  min-height: 29px;
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.browse-tabs .tab:hover {
+  background: var(--fill-2);
+}
+
+.browse-tabs .tab[aria-pressed="true"] {
+  background: var(--content-solid);
+  box-shadow: var(--shadow-1);
+  color: var(--text-1);
+}
+
+/* Keep both sets of controls mounted so a visit to the Workshop preserves
+   the local query, sort order, filters and selection. */
+.app-shell:not(.is-workshop) .workshop-only,
+.app-shell:not(.is-workshop) .custom-select:has(#workshopSort, #workshopKind),
+.app-shell.is-workshop :is(.library-only, .topbar-filter, .custom-select:has(#projectSort),
+                           #projectGrid, #projectCount, #projectEmpty),
+.topbar.is-settings .custom-select:has(#workshopSort, #workshopKind),
+#workshopPane [hidden] {
+  display: none;
+}
+
+#workshopSearchForm input {
+  padding: 0 42px 0 15px;
+}
+
+#workshopSearchForm button {
+  position: absolute;
+  right: 0;
+  color: var(--accent);
+  border-radius: var(--radius-pill);
+  background: transparent;
+}
+
+#workshopSearchForm button:hover {
+  background: var(--accent-10);
+}
+
+#workshopNotice {
+  margin: 16px auto;
+  color: var(--text-2);
+  text-align: center;
+  font-size: 14px;
+}
+
+#workshopGrid .project-meta {
+  padding-right: 8px;
+}
+
+.workshop-badge {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  border-radius: var(--radius-sm);
+  background: rgb(0 0 0 / 72%);
+  padding: 4px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: white;
+}
+
+#workshopPager {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  color: var(--text-2);
+  font-size: 13px;
+  margin-top: 18px;
+}
+
+#workshopTitle {
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+#workshopPreview:not(:empty) {
+  height: min(360px, 42dvh);
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--fill-1);
+}
+
+#workshopPreview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+#workshopPreview:empty,
+#workshopDescription:empty {
+  display: none;
+}
+
+#workshopDescription {
+  white-space: pre-wrap;
+  max-height: 8em;
+  overflow: auto;
+  line-height: 1.55;
+}
+
+#workshopNotice.is-error {
+  color: var(--danger);
 }
 
 .project-column-header .count-label {
@@ -2459,6 +2583,29 @@ pre {
 }
 
 /* ----- Responsive: Extra small (< 460px) ----- */
+@media (max-width: 580px) {
+  .app-shell.is-workshop .topbar-right {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .app-shell.is-workshop .topbar-right .custom-select:has(#workshopSort, #workshopKind) {
+    flex: 1 0 calc(50% - 4px);
+  }
+
+  .app-shell.is-workshop .language-field {
+    flex: 1;
+  }
+
+  .project-column-header {
+    gap: 6px;
+  }
+
+  .browse-tabs .tab {
+    padding-inline: 8px;
+  }
+}
+
 @media (max-width: 460px) {
   .report-dialog[open] {
     padding: 14px;

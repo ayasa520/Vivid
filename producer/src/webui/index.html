@@ -33,10 +33,16 @@
         <span id="statusText" class="status-dot" data-state="neutral" data-i18n="status.disconnected" title="Disconnected"></span>
       </div>
       <div class="topbar-center">
-        <div class="topbar-search">
+        <div class="topbar-search library-only">
           <svg class="icon search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="projectSearch" type="search" autocomplete="off" data-i18n-placeholder="placeholder.search" placeholder="Search...">
         </div>
+        <form id="workshopSearchForm" class="topbar-search workshop-only">
+          <input id="workshopSearch" type="search" maxlength="512" autocomplete="off" data-i18n-placeholder="workshop.placeholder" data-i18n-aria-label="workshop.placeholder">
+          <button class="icon-button" type="submit" data-i18n-aria-label="workshop.search" data-i18n-title="workshop.search">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          </button>
+        </form>
       </div>
       <div class="topbar-right">
         <div class="topbar-filter">
@@ -60,6 +66,17 @@
           <option value="name" data-i18n="sort.name">Name</option>
           <option value="updated-time" data-i18n="sort.updated">Updated</option>
           <option value="type" data-i18n="sort.type">Type</option>
+        </select>
+        <select id="workshopKind" data-i18n-aria-label="filter.type">
+          <option value="" data-i18n="workshop.all">All types</option>
+          <option value="scene" data-i18n="type.scene">Scene</option>
+          <option value="video" data-i18n="type.video">Video</option>
+          <option value="web" data-i18n="type.web">Web</option>
+        </select>
+        <select id="workshopSort" data-i18n-aria-label="label.sort">
+          <option value="trend" data-i18n="workshop.trend">Trending</option>
+          <option value="latest" data-i18n="workshop.latest">Newest</option>
+          <option value="popular" data-i18n="workshop.popular">Most subscribed</option>
         </select>
         <button id="settingsButton" class="icon-button secondary-button" type="button" data-i18n-title="tab.settings" title="Settings">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06A2 2 0 1 1 7.04 4.3l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.22.62.8 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.7 0-1.29.38-1.51 1Z"/></svg>
@@ -96,10 +113,23 @@
       <section class="browse-layout">
         <section class="project-column">
           <div class="project-column-header">
+            <div class="browse-tabs" role="group" data-i18n-aria-label="aria.browseWallpapers">
+              <button id="libraryTab" class="tab" type="button" aria-pressed="true" aria-controls="projectGrid" data-i18n="library.title">Wallpaper Library</button>
+              <button id="workshopTab" class="tab" type="button" aria-pressed="false" aria-controls="workshopPane" data-i18n="workshop.title">Workshop</button>
+            </div>
             <span id="projectCount" class="count-label" data-i18n="count.wallpapers">0</span>
           </div>
           <section id="projectGrid" class="project-grid" aria-label="Wallpaper grid" data-i18n-aria-label="aria.wallpaperGrid"></section>
           <p id="projectEmpty" class="empty-state" data-i18n="empty.setLibrary">Add a Steam library, local folder or video file in Settings.</p>
+          <section id="workshopPane" class="workshop-only" data-i18n-aria-label="workshop.title">
+            <p id="workshopNotice" role="status" hidden></p>
+            <div id="workshopGrid" class="project-grid"></div>
+            <div id="workshopPager" hidden>
+              <button id="workshopPrev" class="secondary-button" type="button" data-i18n="workshop.prev">Previous</button>
+              <span id="workshopPage"></span>
+              <button id="workshopNext" class="secondary-button" type="button" data-i18n="workshop.next">Next</button>
+            </div>
+          </section>
         </section>
 
         <aside class="inspector" aria-label="Wallpaper properties" data-i18n-aria-label="aria.wallpaperProperties">
@@ -277,6 +307,27 @@
       </div>
     </section>
   </main>
+
+  <dialog id="workshopDetail" class="report-dialog" aria-labelledby="workshopTitle">
+    <header class="report-header">
+      <div>
+        <h2 id="workshopTitle"></h2>
+        <p id="workshopMeta"></p>
+      </div>
+      <button id="workshopClose" type="button" class="icon-button secondary-button" data-i18n-aria-label="action.close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div id="workshopPreview"></div>
+    <p id="workshopDescription"></p>
+    <p id="workshopStatus" role="status"></p>
+    <div class="report-actions">
+      <button id="workshopLibrary" class="secondary-button" type="button" data-i18n="workshop.configure" hidden>Library settings</button>
+      <a id="workshopLink" class="secondary-button" target="_blank" rel="noopener noreferrer" data-i18n="workshop.browser">Open in browser</a>
+      <a id="workshopSteam" class="primary-button" rel="noreferrer" data-i18n="workshop.subscribe">Subscribe in Steam</a>
+      <button id="workshopApply" class="primary-button" type="button" data-i18n="workshop.apply" hidden>Apply</button>
+    </div>
+  </dialog>
 
   <dialog id="errorDialog" class="error-dialog" aria-labelledby="errorTitle" aria-describedby="errorHint errorDetails">
     <h2 id="errorTitle" data-i18n="error.title">Something went wrong</h2>

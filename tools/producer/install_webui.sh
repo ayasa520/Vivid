@@ -11,6 +11,8 @@ install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/styles.css" "${VIVID_INSTALL_WEBUI_DIR
 install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/main.js" "${VIVID_INSTALL_WEBUI_DIR}/main.js"
 install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/wallpaper-library.mjs" "${VIVID_INSTALL_WEBUI_DIR}/wallpaper-library.mjs"
 install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/wallpaper-report.mjs" "${VIVID_INSTALL_WEBUI_DIR}/wallpaper-report.mjs"
+install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/workshop.mjs" "${VIVID_INSTALL_WEBUI_DIR}/workshop.mjs"
+install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/vivid_workshop.py" "${VIVID_INSTALL_WEBUI_DIR}/vivid_workshop.py"
 printf '%s\n' "${VIVID_FLATPAK_APP_VERSION}" > "${VIVID_INSTALL_WEBUI_DIR}/version.txt"
 install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/vivid_protocol_codec.py" "${VIVID_INSTALL_WEBUI_DIR}/vivid_protocol_codec.py"
 install -Dm644 "${VIVID_WEBUI_SOURCE_DIR}/vivid_protocol_config_keys.py" "${VIVID_INSTALL_WEBUI_DIR}/vivid_protocol_config_keys.py"

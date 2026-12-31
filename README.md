@@ -161,6 +161,25 @@ access. Changes are saved immediately. Browse combines the sources and
 lists each project path once. The × next to a path removes it from the
 library and keeps the files and wallpaper settings.
 
+## Steam Workshop
+
+Choose **Workshop** next to **Wallpaper Library**. Enter a keyword, item ID or
+Steam Workshop link and press Enter. Public listings show scene, video and
+web wallpapers rated Everyone. Select a card to preview it and check its size.
+
+1. Add the Steam library containing Wallpaper Engine in **Settings → Wallpaper Library**.
+2. Choose **Subscribe in Steam**, allow the browser to open Steam, then click
+   **Subscribe** on the item page in the client. If you're already signed in to Steam,
+   you can usually skip browser sign-in. Use **Open in browser** if your system
+   has no handler for `steam://` links.
+3. Steam handles the download. Once you open an item link in Vivid, Vivid checks
+   your configured libraries and refreshes the list when the wallpaper appears.
+   Choose **Apply** to use it. For long downloads, use the toolbar's refresh
+   button to rescan manually.
+
+Vivid reads public Workshop data and local wallpaper files. Manage subscriptions
+and check download progress in Steam.
+
 ## Scene resources
 
 In **Settings → Scene resources**, choose **Built-in** (the default) or

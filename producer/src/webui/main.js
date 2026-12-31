@@ -1,5 +1,6 @@
 import {wallpaperSources} from './wallpaper-library.mjs';
 import {reportDraft, reportEmail, wallpaperDiagnostics, workshopId} from './wallpaper-report.mjs';
+import {createWorkshop, workshopStrings} from './workshop.mjs';
 
 const dom = {
   statusText: document.querySelector('#statusText'),
@@ -124,6 +125,7 @@ const slowWorkLogThresholdMs = 50;
  */
 const TRANSLATIONS = {
   en: {
+    ...workshopStrings.en,
     'action.backToBrowse': 'Back to browse',
     'action.changeWallpaper': 'Change Wallpaper',
     'action.removeWallpaper': 'Remove Wallpaper',
@@ -395,6 +397,7 @@ const TRANSLATIONS = {
     'property.unsupported': 'Unsupported',
   },
   'zh-CN': {
+    ...workshopStrings['zh-CN'],
     'action.backToBrowse': '返回浏览',
     'action.changeWallpaper': '更换壁纸',
     'action.removeWallpaper': '移除壁纸',
@@ -3680,7 +3683,7 @@ function updateInspectorPanelState() {
   if (!canOpen)
     app.inspectorOpen = false;
 
-  const isOpen = canOpen && app.inspectorOpen;
+  const isOpen = canOpen && app.inspectorOpen && !workshop.active;
   dom.browseLayout.classList.toggle('is-inspector-open', isOpen);
   dom.inspector.setAttribute('aria-hidden', String(!isOpen));
 
@@ -4481,6 +4484,7 @@ async function refreshProjects({syncSources = false} = {}) {
       return;
     syncLibrary(response);
     app.projects = prepareProjects(response.projects ?? []);
+    workshop.libraryChanged();
     if (dom.errorDialog.open)
       renderErrorReports();
     syncSelectedProjectFromState();
@@ -4494,6 +4498,7 @@ async function refreshProjects({syncSources = false} = {}) {
       return;
     setStatus(error.message, 'error');
     app.projects = prepareProjects([]);
+    workshop.libraryChanged();
     syncSelectedProjectFromState();
     renderProjects();
   }
@@ -4512,6 +4517,7 @@ function showView(viewId) {
 
 function refreshLocalizedUi() {
   localizeStaticDocument();
+  workshop.localize();
   renderLibrary();
   showAssetDirectory(app.state);
   renderGpuWarning();
@@ -4585,7 +4591,11 @@ function installEventHandlers() {
     if (event.target === dom.displayModal)
       closeDisplayModal();
   });
-  dom.refreshButton.addEventListener('click', () => refreshState({projects: true}));
+  dom.refreshButton.addEventListener('click', () => {
+    if (workshop.active && document.querySelector('#browseView').classList.contains('is-active'))
+      workshop.refresh();
+    refreshState({projects: true});
+  });
   dom.inspectorBackButton.addEventListener('click', closeInspectorAndRestoreProject);
   dom.projectGrid.addEventListener('click', handleProjectGridClick);
   for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout'])
@@ -4813,6 +4823,19 @@ function enhanceSelect(nativeSelect) {
 function enhanceAllSelects(root = document) {
   root.querySelectorAll('select').forEach(enhanceSelect);
 }
+
+const workshop = createWorkshop({
+  t, requestJson, refreshProjects, selectProject,
+  projects: () => app.projects,
+  sources: () => app.sources,
+  openLibrary() {
+    showView('settingsView');
+    dom.library.querySelector('[data-source="steam"] .library-choose').focus();
+    dom.library.scrollIntoView({block: 'start'});
+  },
+  updateInspector: updateInspectorPanelState,
+  syncSelect: select => selectViews.get(select)?.(),
+});
 
 app.locale = detectInitialLocale();
 app.themeMode = detectInitialThemeMode();

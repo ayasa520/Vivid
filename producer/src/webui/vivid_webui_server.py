@@ -17,6 +17,7 @@ import urllib.request
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from vivid_workshop import WORKSHOP_APP_ID, WorkshopCatalog, WorkshopError, valid_id
 from vivid_protocol_codec import pack_control_header
 from vivid_protocol_config_keys import (
     CHANGE_WALLPAPER_DIRECTORY_PATH, CONTENT_FIT, MUTE, PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE,
@@ -55,7 +56,7 @@ CONTROL_ACTIONS = {
     "patchState": CONTROL_SET_STATE,
 }
 
-WALLPAPER_ENGINE_WORKSHOP_APP_ID = "431960"
+WALLPAPER_ENGINE_WORKSHOP_APP_ID = str(WORKSHOP_APP_ID)
 STEAM_APPS_NAMES = ("steamapps", "SteamApps", "Steamapps")
 SOURCE_CHOOSER_TITLES = {
     "steam": ("Choose Steam libraries", "选择 Steam 库"),
@@ -916,6 +917,26 @@ def list_projects(library_path):
     return projects_from_roots(wallpaper_engine_project_roots(library_path))
 
 
+def installed_workshop_items(sources, ids):
+    # Steam may create the Workshop root only after the first subscription.
+    # Look up just the requested directories and use the same manifest and
+    # entry file checks as a library scan. An open link proves no subscription.
+    found = set()
+    for source in sources:
+        if source["type"] not in ("steam", "folder"):
+            continue
+        for path in source_roots(source["type"], source["path"]) or []:
+            root = pathlib.Path(path)
+            if (root.name != WALLPAPER_ENGINE_WORKSHOP_APP_ID
+                    or root.parent.name.lower() != "content"
+                    or root.parent.parent.name.lower() != "workshop"):
+                continue
+            for item in ids:
+                if item not in found and load_project(root / item):
+                    found.add(item)
+    return [item for item in ids if item in found]
+
+
 def projects_from_roots(roots):
     projects = []
     seen = set()
@@ -1208,13 +1229,48 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
         self._serve_static(request_path)
 
+    def _local_json_request(self):
+        host = self.headers.get("Host", "")
+        return (self.client_address[0] == "127.0.0.1"
+                and host.split(":")[0] in ("127.0.0.1", "localhost")
+                and self.headers.get("Origin") == f"http://{host}"
+                and self.headers.get_content_type() == "application/json")
+
+    def _workshop(self, action):
+        if not self._local_json_request():
+            self.close_connection = True
+            self._send_json(403, {"ok": False, "error": "localOnly"})
+            return
+        try:
+            if not 0 < int(self.headers.get("Content-Length", "0")) <= 8192:
+                raise ValueError
+            request = self._read_json_body()
+            if not isinstance(request, dict):
+                raise ValueError
+            if action == "search":
+                result = self.server.workshop.search(request)
+            elif action == "installed":
+                ids = request.get("ids")
+                if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or not all(map(valid_id, ids)):
+                    raise ValueError
+                _, state = self._producer_state()
+                sources = wallpaper_sources(global_config_from_state(state))
+                result = {"ids": installed_workshop_items(sources, ids)}
+            else:
+                self._send_json(404, {"ok": False, "error": "invalid"})
+                return
+            self._send_json(200, {"ok": True, **result})
+        except (ValueError, RecursionError):
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "error": "invalid"})
+        except WorkshopError as error:
+            self._send_json(400 if str(error) == "invalid" else 502, {"ok": False, "error": str(error)})
+        except (OSError, RuntimeError):
+            self._send_json(502, {"ok": False, "error": "unavailable"})
+
     def _choose_paths(self, *, wallpaper):
         # Opening a native dialog is only available to the local WebUI.
-        host = self.headers.get("Host", "")
-        if (self.client_address[0] != "127.0.0.1"
-                or host.split(":")[0] not in ("127.0.0.1", "localhost")
-                or self.headers.get("Origin") != f"http://{host}"
-                or self.headers.get_content_type() != "application/json"):
+        if not self._local_json_request():
             self.close_connection = True
             self._send_json(403, {"ok": False, "error": "Open the chooser from the local WebUI"})
             return
@@ -1243,6 +1299,10 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request_path, _query = parse_query(self.path)
+
+        if request_path.startswith("/api/workshop/"):
+            self._workshop(request_path[len("/api/workshop/"):])
+            return
 
         if request_path in ("/api/scene-assets/choose-directory", "/api/wallpaper/choose-sources"):
             self._choose_paths(wallpaper=request_path == "/api/wallpaper/choose-sources")
@@ -1323,6 +1383,7 @@ def main():
     httpd.socket_path = args.socket
     httpd.web_root = args.web_root
     httpd.report_environment = report_environment()
+    httpd.workshop = WorkshopCatalog()
     print(f"VividWebUI: http://{args.host}:{args.port}", flush=True)
     httpd.serve_forever()
 
