@@ -23,16 +23,21 @@ test('all renderer presets are reachable and each editor field round-trips its I
   assert.equal(new Set(Array.from(visited, upscaleLabel)).size, visited.size);
 });
 
-test('legacy IDs resolve to official Anime4K modes and preserve the other selector', () => {
-  assert.deepEqual([1, 2, 3, 4].map(upscaleLabel), [
-    'Anime4K Mode C (Fast)', 'Anime4K Mode C (HQ)',
-    'Anime4K Mode B (Fast)', 'Anime4K Mode A (Fast)',
-  ]);
-  const [mode, quality] = upscaleFields(11);
-  assert.equal(mode.choices.get('Mode C+A'), 12);
-  assert.equal(quality.choices.get('Fast'), 8);
-  assert.equal(mode.choices.size, 6);
-  assert.equal(quality.choices.size, 2);
+test('Anime4K modes use Fast/HQ pairs and preserve the other selector', () => {
+  const names = ['Mode A', 'Mode B', 'Mode C', 'Mode A+A', 'Mode B+B', 'Mode C+A'];
+  assert.equal(upscaleLabel(upscaleSchemes.get('Anime4K')), 'Anime4K Mode A (Fast)');
+  for (const [quality, ids] of [['Fast', [1, 3, 5, 7, 9, 11]], ['HQ', [2, 4, 6, 8, 10, 12]]]) {
+    for (const [index, id] of ids.entries()) {
+      const [mode, tier] = upscaleFields(id);
+      assert.equal(mode.value, names[index]);
+      assert.equal(tier.value, quality);
+      assert.deepEqual([...mode.choices.keys()], names);
+      assert.deepEqual([...mode.choices.values()], ids);
+      assert.deepEqual([...tier.choices.keys()], ['Fast', 'HQ']);
+      for (const next of tier.choices.values())
+        assert.equal(upscalePreset(next).fields.mode, mode.value);
+    }
+  }
 });
 
 test('only RCAS has stops and disabled processing has no fields', () => {

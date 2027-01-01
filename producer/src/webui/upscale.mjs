@@ -1,19 +1,11 @@
-// An entire preset is one persisted integer per material. Keep option order
-// independent of the IDs so existing wallpapers can retain their settings.
-const anime = [
-  ['Mode A', 4, 6],
-  ['Mode B', 3, 5],
-  ['Mode C', 1, 2],
-  ['Mode A+A', 7, 10],
-  ['Mode B+B', 8, 11],
-  ['Mode C+A', 9, 12],
-];
+// Each mode uses consecutive Fast/HQ IDs matching Upscale::Mode in the renderer.
+const anime = ['Mode A', 'Mode B', 'Mode C', 'Mode A+A', 'Mode B+B', 'Mode C+A'];
 
 const presets = [
   [0, 'Off', {}],
-  ...anime.flatMap(([mode, fast, hq]) => [
-    [fast, 'Anime4K', {mode, quality: 'Fast'}],
-    [hq, 'Anime4K', {mode, quality: 'HQ'}],
+  ...anime.flatMap((mode, index) => [
+    [2 * index + 1, 'Anime4K', {mode, quality: 'Fast'}],
+    [2 * index + 2, 'Anime4K', {mode, quality: 'HQ'}],
   ]),
   [13, 'ArtCNN', {model: 'C4F16'}],
   [14, 'ArtCNN', {model: 'C4F16 DS'}],
