@@ -3803,8 +3803,8 @@ function renderPlaybackControls() {
   for (const setting of [...PLAYBACK_SETTINGS, ...upscale]) {
     const {key} = setting;
     if (setting === upscale[0]) {
-      const heading = document.createElement('div');
-      heading.className = 'property-group-title';
+      const heading = document.createElement('h3');
+      heading.className = 'upscale-title';
       heading.textContent = t('upscale.title');
       group.append(heading);
     }

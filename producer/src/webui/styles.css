@@ -1720,8 +1720,10 @@ h2 {
   padding: 2px 0 10px;
 }
 
-.playback-controls .property-row:is([data-override="content-fit"], [data-override="mute"]) {
+.playback-controls .property-row:is([data-override="content-fit"], [data-override="mute"]),
+.playback-controls .upscale-field {
   grid-template-columns: minmax(0, 1fr) minmax(0, 59%);
+  gap: 8px;
 }
 
 .playback-controls .property-note {
@@ -1757,23 +1759,47 @@ h2 {
   font-size: 13px;
 }
 
-.setting-list[data-section="playback"],
-.playback-controls {
-  --upscale-caption-width: 80px;
-  --upscale-field-gap: 6px;
-  container-type: inline-size;
+.upscale-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-1);
+  font-size: 14px;
+  font-weight: 750;
 }
 
-.setting-list[data-section="playback"]:lang(zh),
-.playback-controls:lang(zh) {
-  --upscale-caption-width: 61px;
+.upscale-title::before {
+  content: "";
+  width: 3px;
+  height: 1em;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.playback-controls .upscale-title {
+  margin-top: 6px;
+}
+
+.setting-list[data-section="playback"],
+.playback-controls {
+  container-type: inline-size;
 }
 
 @media (min-width: 761px) {
   .setting-row.upscale-setting {
+    --upscale-caption-width: 80px;
+    --upscale-field-gap: 6px;
     grid-template-columns: minmax(0, 1fr)
       calc(var(--upscale-caption-width) + var(--upscale-field-gap) + var(--setting-control-width));
     align-items: start;
+  }
+
+  .upscale-setting:lang(zh) {
+    --upscale-caption-width: 61px;
+  }
+
+  .upscale-setting .upscale-field {
+    grid-template-columns: var(--upscale-caption-width) minmax(0, 1fr);
   }
 
   .upscale-setting .setting-label {
@@ -1810,19 +1836,14 @@ h2 {
 
 .upscale-field {
   display: grid;
-  grid-template-columns: var(--upscale-caption-width) minmax(0, 1fr);
   align-items: center;
-  gap: var(--upscale-field-gap);
+  gap: var(--upscale-field-gap, 6px);
   font-size: 14px;
 }
 
 .upscale-field > span {
   color: var(--text-2);
   font-size: 13px;
-}
-
-.playback-controls .upscale-field .custom-select-trigger {
-  min-height: 38px;
 }
 
 .upscale-field .custom-select-trigger:focus-visible {
@@ -1866,18 +1887,9 @@ h2 {
   color: inherit;
 }
 
-@container (max-width: 510px) {
-  .playback-controls .upscale-field:lang(zh) {
-    --upscale-caption-width: 54px;
-  }
-}
-
 @container (max-width: 310px) {
-  .playback-controls .upscale-field:lang(zh) {
-    --upscale-caption-width: 47px;
-  }
-
-  .upscale-field .custom-select-trigger {
+  .playback-controls .custom-select-trigger,
+  .setting-list[data-section="playback"] .custom-select-trigger {
     font-size: 13px;
     padding-inline: 8px;
   }
