@@ -1757,40 +1757,141 @@ h2 {
   font-size: 13px;
 }
 
+.setting-list[data-section="playback"],
+.playback-controls {
+  container-type: inline-size;
+}
+
 .setting-row.upscale-setting {
+  grid-template-columns: minmax(132px, 1fr) minmax(285px, 59%);
   align-items: start;
+  gap: 15px;
+  padding: 10px 0 16px;
 }
 
 .upscale-setting .setting-label {
-  padding-top: 7px;
+  padding-top: 8px;
+}
+
+.upscale-setting .setting-name,
+.playback-controls .property-label:has(.upscale-badge, .upscale-status) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.upscale-badge {
+  background: var(--fill-1);
+  color: var(--text-2);
+  padding: 2px 5px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 5px;
 }
 
 .upscale-controls,
 .upscale-details:not([hidden]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: 9px;
   width: 100%;
 }
 
-.upscale-details label {
+.upscale-field {
   display: grid;
-  grid-template-columns: minmax(42px, max-content) minmax(0, 1fr);
+  grid-template-columns: 80px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.upscale-field:lang(zh) {
+  grid-template-columns: 61px minmax(0, 1fr);
+}
+
+.upscale-field > span {
+  color: var(--text-2);
   font-size: 13px;
 }
 
-.upscale-details label > span {
+.upscale-field .custom-select-trigger {
+  min-height: 38px;
+}
+
+.upscale-field .custom-select-trigger:focus-visible {
+  outline: 2px solid var(--accent-80);
+  outline-offset: 2px;
+}
+
+.upscale-controls > .upscale-field .custom-select-trigger-text {
+  font-weight: 560;
+}
+
+.upscale-quality {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.upscale-quality button {
+  display: grid;
+  gap: 0;
+  padding: 5px 3px;
+  min-width: 0;
+  background: var(--content-solid);
+  box-shadow: none;
+}
+
+.upscale-quality small {
   color: var(--text-2);
   font-size: 12px;
+  font-weight: 450;
   overflow-wrap: anywhere;
+}
+
+.upscale-quality [aria-pressed="true"] {
+  background: var(--accent-10);
+  border-color: var(--accent);
+  color: color-mix(in oklab, var(--accent), var(--text-1) 36%);
+}
+
+.upscale-quality [aria-pressed="true"] small {
+  color: inherit;
+}
+
+@container (max-width: 510px) {
+  .setting-row.upscale-setting {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 6px 0 12px;
+  }
+
+  .upscale-setting .setting-label {
+    padding-top: 0;
+  }
+
+  .upscale-field:lang(zh) {
+    grid-template-columns: 54px minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 310px) {
+  .upscale-field:lang(zh) {
+    grid-template-columns: 47px minmax(0, 1fr);
+  }
+
+  .upscale-field .custom-select-trigger {
+    font-size: 13px;
+    padding-inline: 8px;
+  }
 }
 
 .upscale-setting .custom-select-trigger-text,
 .playback-controls .custom-select-trigger-text {
   white-space: normal;
   text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .upscale-status {
@@ -1802,6 +1903,12 @@ h2 {
 
 .upscale-status:empty {
   display: none;
+}
+
+.property-label .upscale-status {
+  margin-left: auto;
+  font-weight: 500;
+  color: var(--text-3);
 }
 
 .upscale-status.has-error {
