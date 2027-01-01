@@ -160,17 +160,19 @@ autostart configuration.
 
 ## Wallpaper library
 
-Open **Settings → Wallpaper Library**. Each group accepts multiple sources.
+Open **Settings → Wallpaper Library** and choose **Add source**. The list
+shows sources in the order you added them.
 
-- **Add library** opens a folder picker for Steam libraries. Choose the folder
+- **Steam library** opens a folder picker for Steam libraries. Choose the folder
   containing `steamapps`. Vivid finds Workshop, default and custom Wallpaper
   Engine projects there.
-- **Add folder** lists a local wallpaper project or the projects and videos
+- **Local folder** lists a local wallpaper project or the projects and videos
   directly inside a folder.
-- **Add video** selects individual MP4, M4V, MOV, MKV or WebM files.
+- **Local video file** selects individual MP4, M4V, MOV, MKV or WebM files.
 
-Select several items at once or use the pencil button to enter an absolute
-path or a path starting with `~/`. Use the system picker to grant Flatpak
+Select several items at once in the system picker, or choose **Enter path
+manually** from the **Add source** menu. Select a source type and enter an
+absolute path or a path starting with `~/`. Use the system picker to grant Flatpak
 access. Changes are saved immediately. Browse combines the sources and
 lists each project path once. The × next to a path removes it from the
 library and keeps the files and wallpaper settings.

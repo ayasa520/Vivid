@@ -200,46 +200,64 @@
           <header class="library-heading">
             <h2 id="libraryTitle" data-i18n="library.title">Wallpaper Library</h2>
             <span class="setting-note" data-i18n="library.help"></span>
-          </header>
-          <div class="library-groups">
-            <section class="library-group" data-source="steam" aria-labelledby="librarySteam">
-              <h3 id="librarySteam">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13 6 5h12l3 8"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>
-                <span data-i18n="library.steam">Steam libraries</span>
-              </h3>
-              <p class="setting-note" data-i18n="library.steamHint"></p>
-            </section>
-            <section class="library-group" data-source="folder" aria-labelledby="libraryFolder">
-              <h3 id="libraryFolder">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></svg>
-                <span data-i18n="library.folder">Local folders</span>
-              </h3>
-              <p class="setting-note" data-i18n="library.folderHint"></p>
-            </section>
-            <section class="library-group" data-source="video" aria-labelledby="libraryVideo">
-              <h3 id="libraryVideo">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>
-                <span data-i18n="library.video">Local video files</span>
-              </h3>
-              <p class="setting-note" data-i18n="library.videoHint"></p>
-            </section>
-          </div>
-          <template id="libraryControls">
-            <div class="library-actions">
-              <button type="button" class="secondary-button library-choose">
+            <div class="library-add">
+              <button id="libraryAdd" type="button" class="secondary-button" aria-expanded="false" aria-controls="libraryMenu">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
-                <span></span>
+                <span data-i18n="library.addSource">Add source</span>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </button>
-              <button type="button" class="secondary-button icon-button library-manual" aria-expanded="false">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4m-1.5-6.5a2.83 2.83 0 0 1 4 4L8 20l-5 1 1-5Z"/></svg>
+              <div id="libraryMenu" role="group" aria-labelledby="libraryAdd" hidden>
+                <button type="button" class="secondary-button" data-source="steam">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13 6 5h12l3 8"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>
+                  <span>
+                    <span data-i18n="library.steam">Steam library</span>
+                    <span class="setting-note" data-i18n="library.steamHint"></span>
+                  </span>
+                </button>
+                <button type="button" class="secondary-button" data-source="folder">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></svg>
+                  <span>
+                    <span data-i18n="library.folder">Local folder</span>
+                    <span class="setting-note" data-i18n="library.folderHint"></span>
+                  </span>
+                </button>
+                <button type="button" class="secondary-button" data-source="video">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>
+                  <span>
+                    <span data-i18n="library.video">Local video file</span>
+                    <span class="setting-note" data-i18n="library.videoHint"></span>
+                  </span>
+                </button>
+                <hr>
+                <button type="button" class="secondary-button" aria-haspopup="dialog" aria-controls="libraryDialog">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4m-1.5-6.5a2.83 2.83 0 0 1 4 4L8 20l-5 1 1-5Z"/></svg>
+                  <span><span data-i18n="library.manual">Enter path manually</span>…</span>
+                </button>
+              </div>
+            </div>
+          </header>
+          <span class="library-feedback setting-note" role="status"></span>
+          <ul class="library-paths"></ul>
+          <div class="library-empty">
+            <span class="library-icon">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L6 20"/></svg>
+            </span>
+            <div>
+              <strong data-i18n="library.empty"></strong>
+              <span class="setting-note" data-i18n="library.emptyHint"></span>
+            </div>
+          </div>
+          <template id="librarySource">
+            <li>
+              <span class="library-icon"></span>
+              <div class="library-label">
+                <strong dir="auto"></strong>
+                <bdi dir="ltr"></bdi>
+              </div>
+              <button class="icon-button" type="button">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
               </button>
-            </div>
-            <div class="library-entry" hidden>
-              <input type="text" autocomplete="off" spellcheck="false">
-              <button type="button" class="primary-button" data-i18n="library.add">Add</button>
-            </div>
-            <span class="library-feedback setting-note" role="status"></span>
-            <ul class="library-paths"></ul>
+            </li>
           </template>
         </fieldset>
         <section class="settings-section">
@@ -250,7 +268,7 @@
           <h2 data-i18n="section.web">Web Settings</h2>
           <div class="setting-list" data-section="web"></div>
         </section>
-        <section class="settings-section">
+        <section class="settings-section scene-section">
           <h2 data-i18n="section.scene">Scene Settings</h2>
           <div class="setting-list" data-section="scene"></div>
           <div class="assets-directory">
@@ -326,6 +344,35 @@
       </div>
     </section>
   </main>
+
+  <dialog id="libraryDialog" class="report-dialog" aria-labelledby="libraryDialogTitle" closedby="any">
+    <form autocomplete="off">
+      <header class="report-header">
+        <h2 id="libraryDialogTitle" data-i18n="library.manual">Enter path manually</h2>
+        <button type="button" class="icon-button" data-i18n-aria-label="action.close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <label>
+        <span data-i18n="library.sourceType">Source type</span>
+        <select name="sourceType" data-native>
+          <option value="steam" data-i18n="library.steam">Steam library</option>
+          <option value="folder" data-i18n="library.folder">Local folder</option>
+          <option value="video" data-i18n="library.video">Local video file</option>
+        </select>
+      </label>
+      <label>
+        <span data-i18n="library.pathLabel">Path</span>
+        <input type="text" name="path" spellcheck="false" data-i18n-placeholder="library.path"
+               aria-describedby="libraryPathFeedback" required autofocus>
+      </label>
+      <span id="libraryPathFeedback" class="library-feedback setting-note" role="status"></span>
+      <footer class="report-actions">
+        <button type="button" class="secondary-button" data-i18n="action.cancel">Cancel</button>
+        <button type="submit" class="primary-button" data-i18n="library.add" disabled>Add</button>
+      </footer>
+    </form>
+  </dialog>
 
   <dialog id="workshopFilterSheet" class="report-dialog" data-i18n-aria-label="aria.wallpaperFilters">
     <button id="workshopDone" type="button" class="primary-button" data-i18n="workshop.done">View results</button>

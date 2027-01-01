@@ -1,5 +1,5 @@
 import {createUpscaleEditor, upscaleOptionLabel, upscaleStatusText, upscaleStrings} from './upscale.mjs';
-import {wallpaperSources} from './wallpaper-library.mjs';
+import {createWallpaperLibrary} from './wallpaper-library.mjs';
 import {reportDraft, reportEmail, wallpaperDiagnostics, workshopId} from './wallpaper-report.mjs';
 import {createWorkshop, workshopStrings} from './workshop.mjs';
 
@@ -43,7 +43,6 @@ const dom = {
   playbackControls: document.querySelector('#playbackControls'),
   wallpaperControls: document.querySelector('#wallpaperControls'),
   library: document.querySelector('#wallpaperLibrary'),
-  libraryGroups: [...document.querySelectorAll('.library-group')],
   sceneAssetsDirectory: document.querySelector('#sceneAssetsDirectory'),
   sceneAssetsResolved: document.querySelector('#sceneAssetsResolved'),
   sceneAssetsChoose: document.querySelector('#sceneAssetsChoose'),
@@ -76,8 +75,6 @@ const app = {
   state: {},
   environment: {},
   global: {},
-  sources: [],
-  unavailableSources: new Set(),
   projectRequest: 0,
   projects: [],
   projectByPath: new Map(),
@@ -133,6 +130,7 @@ const TRANSLATIONS = {
     'action.removeWallpaper': 'Remove Wallpaper',
     'action.chooseDisplay': 'Choose display',
     'action.close': 'Close',
+    'action.cancel': 'Cancel',
     'action.hideProperties': 'Hide properties',
     'action.openWallpaperSettings': 'Configure wallpaper',
     'action.refresh': 'Refresh',
@@ -235,19 +233,20 @@ const TRANSLATIONS = {
     'error.asset': 'Check the wallpaper files and the selected resource directory for the file below.',
     'section.web': 'Web Settings',
     'library.title': 'Wallpaper Library',
-    'library.help': 'Select one or more paths. Removing a source leaves your files in place.',
-    'library.steam': 'Steam libraries',
+    'library.help': 'Removing a source keeps your files.',
+    'library.addSource': 'Add source',
+    'library.empty': 'No wallpaper sources yet',
+    'library.emptyHint': 'Add a Steam library, local folder or video file.',
+    'library.steam': 'Steam library',
     'library.steamHint': 'Workshop, default and custom wallpapers',
-    'library.folder': 'Local folders',
-    'library.folderHint': 'One project or a folder of projects and videos',
-    'library.video': 'Local video files',
+    'library.folder': 'Local folder',
+    'library.folderHint': 'One project or the projects and videos directly inside a folder',
+    'library.video': 'Local video file',
     'library.videoHint': 'MP4, M4V, MOV, MKV and WebM',
-    'library.choose.steam': 'Add library',
-    'library.choose.folder': 'Add folder',
-    'library.choose.video': 'Add video',
-    'library.manual.steam': 'Enter a Steam library path',
-    'library.manual.folder': 'Enter a local folder path',
-    'library.manual.video': 'Enter a video file path',
+    'library.videoFolder': 'Local video · {folder}',
+    'library.manual': 'Enter path manually',
+    'library.sourceType': 'Source type',
+    'library.pathLabel': 'Path',
     'library.invalid.steam': 'Choose a readable Steam library containing the steamapps folder.',
     'library.invalid.folder': 'Choose a readable local folder.',
     'library.invalid.video': 'Choose readable MP4, M4V, MOV, MKV or WebM files.',
@@ -387,6 +386,7 @@ const TRANSLATIONS = {
     'action.removeWallpaper': '移除壁纸',
     'action.chooseDisplay': '选择显示器',
     'action.close': '关闭',
+    'action.cancel': '取消',
     'action.hideProperties': '隐藏属性',
     'action.openWallpaperSettings': '配置壁纸',
     'action.refresh': '刷新',
@@ -489,19 +489,20 @@ const TRANSLATIONS = {
     'error.asset': '请检查壁纸文件和当前资源目录，确认下方文件存在且可读取。',
     'section.web': '网页设置',
     'library.title': '壁纸库',
-    'library.help': '支持多选。移除来源不会删除原文件。',
+    'library.help': '移除来源不会删除原文件',
+    'library.addSource': '添加来源',
+    'library.empty': '还没有添加壁纸来源',
+    'library.emptyHint': '可以添加 Steam 库、本地文件夹或视频文件。',
     'library.steam': 'Steam 库',
     'library.steamHint': '读取创意工坊、默认壁纸和自制壁纸',
     'library.folder': '本地文件夹',
-    'library.folderHint': '读取单个项目或文件夹第一层的项目和视频',
+    'library.folderHint': '读取单个项目，或文件夹第一层的项目和视频',
     'library.video': '本地视频文件',
     'library.videoHint': '支持 MP4、M4V、MOV、MKV 和 WebM',
-    'library.choose.steam': '添加库',
-    'library.choose.folder': '添加文件夹',
-    'library.choose.video': '添加视频',
-    'library.manual.steam': '手动输入 Steam 库路径',
-    'library.manual.folder': '手动输入本地文件夹路径',
-    'library.manual.video': '手动输入视频文件路径',
+    'library.videoFolder': '本地视频 · {folder}',
+    'library.manual': '手动输入路径',
+    'library.sourceType': '来源类型',
+    'library.pathLabel': '路径',
     'library.invalid.steam': '请选择包含 steamapps 文件夹且可读取的 Steam 库。',
     'library.invalid.folder': '请选择可读取的本地文件夹。',
     'library.invalid.video': '请选择可读取的 MP4、M4V、MOV、MKV 或 WebM 视频文件。',
@@ -2121,157 +2122,6 @@ function applySettingControlValue(definition, value) {
     output.textContent = `${control.value || 0}`;
 }
 
-function syncLibrary(response, state = app.state) {
-  const sources = wallpaperSources(response, state, app.sources);
-  // Only a completed scan reports availability. Preserve its indicators
-  // across settings refreshes and avoid replacing a focused remove button.
-  const sameSources = sources.length === app.sources.length &&
-    sources.every(({type, path}, i) => type === app.sources[i].type && path === app.sources[i].path);
-  const {unavailable} = response;
-  const sameAvailability = !unavailable || (unavailable.length === app.unavailableSources.size &&
-    unavailable.every(i => app.unavailableSources.has(i)));
-  if (sameSources && sameAvailability)
-    return;
-  app.sources = sources;
-  app.unavailableSources = new Set(unavailable);
-  renderLibrary();
-}
-
-function renderLibrary() {
-  for (const group of dom.libraryGroups) {
-    const list = group.querySelector('.library-paths');
-    list.replaceChildren();
-    app.sources.forEach(({type, path}, index) => {
-      if (type !== group.dataset.source)
-        return;
-      const item = document.createElement('li');
-      const label = document.createElement('span');
-      label.textContent = path;
-      if (app.unavailableSources.has(index)) {
-        const note = document.createElement('span');
-        note.className = 'setting-note unavailable';
-        note.textContent = t('library.unavailable');
-        label.append(note);
-      }
-      const remove = document.createElement('button');
-      remove.className = 'icon-button';
-      remove.type = 'button';
-      remove.title = t('library.remove', {path});
-      remove.setAttribute('aria-label', remove.title);
-      remove.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-      remove.addEventListener('click', () => updateLibrary(group, 'remove', [path]));
-      item.append(label, remove);
-      list.append(item);
-    });
-  }
-}
-
-function libraryFeedback(group, key, error = false) {
-  const feedback = group.querySelector('.library-feedback');
-  feedback.dataset.error = String(error);
-  feedback.dataset.i18n = key;
-  feedback.textContent = key ? t(key) : '';
-  group.querySelector('input').setAttribute('aria-invalid', String(error));
-}
-
-function toggleLibraryEntry(group, open) {
-  group.querySelector('.library-manual').setAttribute('aria-expanded', String(open));
-  group.querySelector('.library-entry').hidden = !open;
-  libraryFeedback(group, '');
-  if (open)
-    group.querySelector('input').focus();
-}
-
-async function updateLibrary(group, operation, paths) {
-  if (dom.library.disabled)
-    return;
-  const type = group.dataset.source;
-  const choose = group.querySelector('.library-choose span');
-  const input = group.querySelector('input');
-  const manual = operation === 'add' && paths !== undefined;
-  dom.library.disabled = true;
-  libraryFeedback(group, '');
-  try {
-    if (!paths) {
-      choose.textContent = t('sceneAssets.choosing');
-      const selection = await requestJson('/api/wallpaper/choose-sources', {
-        method: 'POST',
-        body: JSON.stringify({type, locale: app.locale}),
-      });
-      paths = selection.paths;
-      if (!paths.length)
-        return;
-    }
-    setLocalizedStatus('status.saving', 'working');
-    const result = await requestJson('/api/wallpaper/sources', {
-      method: 'POST',
-      body: JSON.stringify({type, operation, paths}),
-    });
-    if (result.unchanged && operation === 'add') {
-      libraryFeedback(group, 'library.duplicate');
-    } else if (manual) {
-      input.value = '';
-      toggleLibraryEntry(group, false);
-    }
-  } catch (error) {
-    if (!paths) {
-      setStatus(t('library.chooseError', {error: error.message}), 'error');
-      return;
-    }
-    if (error.status === 400 || error.status === 413) {
-      libraryFeedback(group, error.status === 413 ? 'library.tooLarge' : `library.invalid.${type}`, true);
-      setLocalizedStatus('status.connected', 'ok');
-      return;
-    }
-    setStatus(error.message, 'error', error.target);
-  } finally {
-    choose.textContent = t(`library.choose.${type}`);
-    dom.library.disabled = false;
-    if (manual && input.offsetParent && document.activeElement === document.body)
-      input.focus();
-  }
-  // The producer may have saved the list even if a scene failed to restart.
-  await refreshProjects({syncSources: true});
-}
-
-function buildLibrary() {
-  const template = document.querySelector('#libraryControls');
-  for (const group of dom.libraryGroups) {
-    const type = group.dataset.source;
-    group.append(template.content.cloneNode(true));
-    const choose = group.querySelector('.library-choose');
-    choose.querySelector('span').dataset.i18n = `library.choose.${type}`;
-    choose.addEventListener('click', () => updateLibrary(group, 'add'));
-    const manual = group.querySelector('.library-manual');
-    const entry = group.querySelector('.library-entry');
-    const input = entry.querySelector('input');
-    entry.id = `library-entry-${type}`;
-    const feedback = group.querySelector('.library-feedback');
-    feedback.id = `library-feedback-${type}`;
-    manual.setAttribute('aria-controls', entry.id);
-    manual.dataset.i18nTitle = `library.manual.${type}`;
-    manual.dataset.i18nAriaLabel = `library.manual.${type}`;
-    manual.addEventListener('click', () => toggleLibraryEntry(group, entry.hidden));
-    input.setAttribute('aria-describedby', feedback.id);
-    input.dataset.i18nPlaceholder = 'library.path';
-    input.dataset.i18nAriaLabel = `library.manual.${type}`;
-    const add = () => updateLibrary(group, 'add', [input.value]);
-    entry.querySelector('button').addEventListener('click', add);
-    input.addEventListener('input', () => libraryFeedback(group, ''));
-    input.addEventListener('keydown', event => {
-      if (event.isComposing)
-        return;
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        add();
-      } else if (event.key === 'Escape') {
-        toggleLibraryEntry(group, false);
-        manual.focus();
-      }
-    });
-  }
-}
-
 function showAssetDirectory(state) {
   const path = state?.['resolved-scene-assets-directory'];
   const custom = state?.global?.['scene-assets-directory'];
@@ -2618,7 +2468,6 @@ function createSettingRow(definition) {
 }
 
 function buildSettings() {
-  buildLibrary();
   for (const definition of SETTINGS) {
     if (displaySettingsHiddenFromSettingsPage.has(definition.key))
       continue;
@@ -4461,7 +4310,7 @@ function renderProjects() {
   dom.projectEmpty.classList.toggle('is-visible', projects.length === 0);
   if (projects.length === 0) {
     dom.projectEmpty.textContent = app.projects.length ? t('empty.noMatches')
-      : t(app.sources.length ? 'empty.noProjects' : 'empty.setLibrary');
+      : t(library.sources.length ? 'empty.noProjects' : 'empty.setLibrary');
     return;
   }
 
@@ -4502,7 +4351,7 @@ async function refreshState({projects = false} = {}) {
     app.global = app.state.global ?? {};
     ++app.assetRequest;
     if (libraryRequest === app.projectRequest)
-      syncLibrary(response);
+      library.sync(response);
     updateStateOutput();
     populateSettings();
     syncSceneAssets(app.state, selection, true);
@@ -4536,7 +4385,7 @@ async function refreshProjects({syncSources = false} = {}) {
       const state = controlPayload(snapshot);
       app.global['wallpaper-sources'] = state.global['wallpaper-sources'];
       app.global['change-wallpaper-directory-path'] = state.global['change-wallpaper-directory-path'];
-      syncLibrary(snapshot, state);
+      library.sync(snapshot);
       if (assets === app.assetRequest)
         syncSceneAssets(state, selection, false);
       updateStateOutput();
@@ -4545,7 +4394,7 @@ async function refreshProjects({syncSources = false} = {}) {
     // A scan of a large library may finish after a later add or removal.
     if (request !== app.projectRequest)
       return;
-    syncLibrary(response);
+    library.sync(response);
     app.projects = prepareProjects(response.projects ?? []);
     workshop.libraryChanged();
     if (dom.errorDialog.open)
@@ -4581,7 +4430,7 @@ function showView(viewId) {
 function refreshLocalizedUi() {
   localizeStaticDocument();
   workshop.localize();
-  renderLibrary();
+  library.render();
   showAssetDirectory(app.state);
   renderGpuWarning();
   selectViews.get(dom.projectSort)?.();
@@ -4884,17 +4733,21 @@ function enhanceSelect(nativeSelect) {
 }
 
 function enhanceAllSelects(root = document) {
-  root.querySelectorAll('select').forEach(enhanceSelect);
+  root.querySelectorAll('select:not([data-native])').forEach(enhanceSelect);
 }
+
+const library = createWallpaperLibrary(dom.library, {
+  t, requestJson, setStatus, setLocalizedStatus, refreshProjects,
+});
 
 const workshop = createWorkshop({
   t, requestJson, refreshProjects, selectProject,
   projects: () => app.projects,
-  sources: () => app.sources,
+  sources: () => library.sources,
   openLibrary() {
     showView('settingsView');
-    dom.library.querySelector('[data-source="steam"] .library-choose').focus();
     dom.library.scrollIntoView({block: 'start'});
+    library.openMenu();
   },
   updateInspector: updateInspectorPanelState,
   syncSelect: select => selectViews.get(select)?.(),

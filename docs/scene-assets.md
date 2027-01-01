@@ -15,9 +15,10 @@ all scene wallpapers. Video and web renderers do not use the scene library.
 Neither choice silently falls back to the other. Changing shader source or
 the resolved directory reloads the affected scene workers.
 
-The **Wallpaper Library** groups Steam libraries, local folders and video
-files. The `wallpaper-sources` array stores a `type` (`steam`, `folder` or
-`video`) and a `path` for each entry. An empty array clears all sources.
+The **Wallpaper Library** lists Steam libraries, local folders and video
+files in the order they were added. The `wallpaper-sources` array stores
+a `type` (`steam`, `folder` or `video`) and a `path` for each entry.
+An empty array clears all sources.
 Older configurations keep their single `change-wallpaper-directory-path`
 until the first source edit.
 
