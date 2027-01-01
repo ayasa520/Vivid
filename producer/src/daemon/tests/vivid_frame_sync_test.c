@@ -335,6 +335,48 @@ test_delivery(gconstpointer data)
 }
 
 static void
+test_published_frame(void)
+{
+    VividProducerRenderer renderer = {0};
+    VividFrameQueue* queue = vivid_frame_queue_new(-1);
+    const VividFrameSync sync = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE};
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    const int acquire = eventfd(1, EFD_CLOEXEC);
+    g_assert_cmpint(acquire, >=, 0);
+    VividProducerRendererFrame frame = {
+        .renderer_instance_id = 42, .release_point = 7, .buffer_index = 2, .sequence = 9,
+        .acquire_sync_fd = acquire,
+    };
+    VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, &renderer, &frame, 1);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+    VividFrameDelivery* published = vivid_frame_delivery_ref(delivery);
+    vivid_frame_delivery_finish(delivery);
+    int token = take_token(pair[1], 10, FALSE, TRUE);
+    g_assert_cmpint(vivid_display_send_release(token, -1), ==, 0);
+    close(token);
+
+    /* A paused shadow-copy display may have released the slot long before
+     * a download starts. The download may then outlive the display and GPU. */
+    vivid_frame_queue_free(queue, FALSE);
+    VividFrameDelivery* download = vivid_frame_delivery_ref(published);
+    vivid_frame_delivery_unref(published);
+    g_assert_cmpint(renderer.completions, ==, 0);
+    g_assert_cmpuint(vivid_frame_delivery_frame(download)->buffer_index, ==, 2);
+    g_assert_cmpint(vivid_frame_delivery_frame(download)->acquire_sync_fd, ==, acquire);
+    g_assert_cmpint(fcntl(acquire, F_GETFD), >=, 0);
+    vivid_frame_delivery_unref(download);
+    g_assert_cmpint(fcntl(acquire, F_GETFD), ==, -1);
+    g_assert_cmpint(errno, ==, EBADF);
+    g_assert_cmpint(renderer.completions, ==, 1);
+    g_assert_cmpint(renderer.failures, ==, 0);
+    g_assert_cmpint(renderer.refs, ==, 0);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void
 test_invalid_release(void)
 {
     VividProducerRenderer renderer = {0};
@@ -356,10 +398,15 @@ test_invalid_release(void)
     g_assert_cmpint(vivid_display_send_release(token, invalid), ==, 0);
     close(invalid);
     close(token);
+    VividFrameDelivery* published = vivid_frame_delivery_ref(delivery);
     g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*release wait*sync-file*failed*");
     vivid_frame_delivery_finish(delivery);
     vivid_frame_queue_free(queue, FALSE);
     g_test_assert_expected_messages();
+    /* Report a failed release immediately, even with a reader still active.
+     * Dropping the last hold must never make this failed slot writable. */
+    g_assert_cmpint(renderer.failures, ==, 1);
+    vivid_frame_delivery_unref(published);
     g_assert_cmpint(renderer.completions, ==, 0);
     g_assert_cmpint(renderer.failures, ==, 1);
     g_assert_cmpint(renderer.refs, ==, 0);
@@ -467,6 +514,7 @@ test_transition_slot(void)
                                                  VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
         g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 11, 5, sync,
                                                  VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+        VividFrameDelivery* download = vivid_frame_delivery_ref(delivery);
         vivid_frame_delivery_finish(delivery);
         int direct = take_token(pair[1], 10, TRUE, TRUE);
         int copy = take_token(pair[1], 11, TRUE, TRUE);
@@ -484,6 +532,8 @@ test_transition_slot(void)
         g_assert_cmpint(vivid_display_send_release(copy, -1), ==, 0);
         close(copy);
         vivid_frame_queue_free(queue, FALSE);
+        g_assert_false(vivid_frame_slot_available(slot));
+        vivid_frame_delivery_unref(download);
         g_assert_cmpint(vivid_frame_slot_available(slot), ==, pass == 0);
     }
     vivid_frame_slot_retire(slot);
@@ -537,7 +587,7 @@ test_display_pause(void)
         };
         g_assert_cmpint(tail[i].acquire_sync_fd, >=, 0);
         g_queue_push_tail(&renderer.frames, &tail[i]);
-        vivid_frame_queue_discard_paused(queue, &renderer);
+        vivid_frame_queue_trim(&renderer, 1);
         g_assert_cmpuint(renderer.frames.length, ==, 1);
         g_assert_cmpuint(renderer.last_forwarded_point, ==, 1);
     }
@@ -652,6 +702,7 @@ main(int argc, char** argv)
     g_test_add_func("/sync/reply/excess-fds", test_excess_reply_fds);
     g_test_add_data_func("/sync/reply/ready", GINT_TO_POINTER(TRUE), test_delivery);
     g_test_add_data_func("/sync/reply/acquire", GINT_TO_POINTER(FALSE), test_delivery);
+    g_test_add_func("/sync/display/published-frame", test_published_frame);
     g_test_add_func("/sync/reply/invalid", test_invalid_release);
     g_test_add_func("/sync/display/reply", test_display_reply);
     g_test_add_func("/sync/display/transition-slot", test_transition_slot);

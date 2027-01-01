@@ -262,35 +262,35 @@ vivid_frame_queue_trim(VividProducerRenderer* renderer, guint keep)
         vivid_frame_discard(renderer, &frame);
 }
 
-void
-vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer)
+VividFrameDelivery*
+vivid_frame_delivery_ref(VividFrameDelivery* delivery)
 {
-    /* A direct recipient may hold the oldest release point until it gets a
-     * replacement. Discarding every later frame cannot free a full ring in
-     * that case. Leave the newest frame (including its acquire fence) in the
-     * worker FIFO so resume can publish it without waiting for another write.
-     * Pool retirement already drains that FIFO if the route changes first. */
-    guint keep = 0;
-    for (GList* it = queue->displayed; it; it = it->next) {
-        const DisplayedFrame* displayed = it->data;
-        if (displayed->delivery->renderer == renderer &&
-            g_source_get_ready_time(displayed->source) < 0) {
-            keep = 1;
-            break;
-        }
-    }
-    vivid_frame_queue_trim(renderer, keep);
+    g_atomic_int_inc(&delivery->pending);
+    return delivery;
+}
+
+const VividProducerRendererFrame*
+vivid_frame_delivery_frame(const VividFrameDelivery* delivery)
+{
+    return &delivery->frame;
 }
 
 static void
 complete_delivery(VividFrameDelivery* delivery, gboolean released)
 {
-    /* Each directly displayed recipient owns a reference, as does the batch
-     * of ordinary copies. The last completion advances the shared slot once. */
-    if (!released)
-        g_atomic_int_set(&delivery->failed, TRUE);
+    /* Report a failed display while its queue is still alive. A retained
+     * frame can outlive a GPU switch, and waiting for the next publication
+     * before reporting a failure could stall an already full ring. */
+    if (!released && g_atomic_int_compare_and_exchange(&delivery->failed, FALSE, TRUE) &&
+        delivery->renderer && !g_atomic_int_get(&delivery->retired) &&
+        !g_atomic_int_get(&delivery->queue->stopping))
+        vivid_producer_renderer_fail_frame_release(delivery->renderer,
+                                                    delivery->frame.renderer_instance_id,
+                                                    delivery->frame.release_point);
     if (!g_atomic_int_dec_and_test(&delivery->pending))
         return;
+    if (delivery->frame.acquire_sync_fd >= 0)
+        close(delivery->frame.acquire_sync_fd);
     if (delivery->slot) {
         /* The animation can finish while a display still owns a frame.
          * Only this small token crosses threads, never the Vulkan device. */
@@ -304,14 +304,15 @@ complete_delivery(VividFrameDelivery* delivery, gboolean released)
          * retires this pool. Never let a failed consumer race a new writer. */
         if (!g_atomic_int_get(&delivery->failed))
             complete_worker_frame(delivery->renderer, &delivery->frame);
-        else if (!g_atomic_int_get(&delivery->retired) &&
-                 !g_atomic_int_get(&delivery->queue->stopping))
-            vivid_producer_renderer_fail_frame_release(delivery->renderer,
-                                                        delivery->frame.renderer_instance_id,
-                                                        delivery->frame.release_point);
         vivid_producer_renderer_free(delivery->renderer);
     }
     g_free(delivery);
+}
+
+void
+vivid_frame_delivery_unref(VividFrameDelivery* delivery)
+{
+    complete_delivery(delivery, TRUE);
 }
 
 static gpointer
@@ -685,8 +686,6 @@ vivid_frame_delivery_finish(VividFrameDelivery* delivery)
      * count here, before the delivery passes to the release thread. */
     if (delivery->renderer && delivery->count)
         vivid_producer_renderer_frame_forwarded(delivery->renderer, delivery->frame.release_point);
-    if (delivery->frame.acquire_sync_fd >= 0)
-        close(delivery->frame.acquire_sync_fd);
     if (delivery->copies == 0)
         complete_delivery(delivery, TRUE);
     else

@@ -2688,11 +2688,11 @@ pre {
 
 .display-dialog {
   display: grid;
-  grid-template-rows: auto auto minmax(260px, 1fr) auto;
+  grid-template-rows: auto auto minmax(300px, 1fr) auto;
   gap: 14px;
   width: min(1060px, 100%);
   max-height: min(760px, calc(100dvh - 48px));
-  overflow: hidden;
+  overflow: auto;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--elevated-solid);
@@ -2737,6 +2737,7 @@ pre {
 .display-canvas {
   position: relative;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   min-height: 300px;
   overflow: auto;
@@ -2758,7 +2759,7 @@ pre {
   position: relative;
   width: min(100%, 920px);
   min-width: 520px;
-  max-height: 420px;
+  max-height: min(100%, 420px);
 }
 
 .display-monitor {
@@ -2911,18 +2912,33 @@ pre {
 }
 
 .display-dialog-actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 320px));
   justify-content: center;
   gap: 10px;
   padding-top: 2px;
 }
 
-.display-dialog-actions .primary-button,
-.display-dialog-actions .danger-button {
-  width: min(320px, 100%);
+.display-dialog-actions button {
   min-height: 40px;
   border-radius: var(--radius-sm);
+}
+
+#displayScreenshotButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+#displayScreenshotStatus {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--danger);
+}
+
+#displayScreenshotStatus:empty {
+  display: none;
 }
 
 /* ----- Responsive: Medium (< 1080px) ----- */
@@ -3151,8 +3167,21 @@ pre {
   }
 }
 
-/* ----- Responsive: Extra small (< 460px) ----- */
+/* ----- Responsive: Extra small ----- */
 @media (max-width: 580px) {
+  .display-layout {
+    min-width: 284px;
+  }
+
+  .display-monitor {
+    min-width: 94px;
+    min-height: 76px;
+  }
+
+  .display-dialog-actions {
+    grid-template-columns: minmax(0, 320px);
+  }
+
   #libraryAdd {
     padding-inline: 8px;
   }
@@ -3241,15 +3270,6 @@ pre {
 
   .display-canvas {
     padding: 18px;
-  }
-
-  .display-layout {
-    min-width: 340px;
-  }
-
-  .display-monitor {
-    min-width: 118px;
-    min-height: 76px;
   }
 
   .display-monitor-badge {

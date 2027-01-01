@@ -27,6 +27,9 @@ inline constexpr std::string_view error_name(int code) noexcept
     case VIVID_DISPLAY_ERR_CONTROL_INVALID: return "CONTROL_INVALID";
     case VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED: return "CONTROL_RENDERER_START_FAILED";
     case VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED: return "CONTROL_SUPERSEDED";
+    case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "CONTROL_NO_FRAME";
+    case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "CONTROL_SCREENSHOT_BUSY";
+    case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "CONTROL_SCREENSHOT_FAILED";
     default: return "UNKNOWN";
     }
 }
@@ -61,6 +64,9 @@ inline constexpr std::string_view error_domain(int code) noexcept
     case VIVID_DISPLAY_ERR_CONTROL_INVALID: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED: return "control";
+    case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "control";
+    case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "control";
+    case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "control";
     default: return "unknown";
     }
 }

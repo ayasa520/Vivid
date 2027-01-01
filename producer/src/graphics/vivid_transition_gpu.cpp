@@ -2,9 +2,6 @@
 #include "vivid_transition_gpu.h"
 #include "vivid_vulkan_route.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <array>
 #include <memory>
 
@@ -24,12 +21,6 @@ struct Parameters
     VkBool32 swap_rb, old_premultiplied, new_premultiplied;
 };
 
-struct PixelBuffer
-{
-    VkBuffer buffer {};
-    VkDeviceMemory memory {};
-};
-
 bool succeeded(VkResult result, const char* operation)
 {
     if (result != VK_SUCCESS)
@@ -37,39 +28,6 @@ bool succeeded(VkResult result, const char* operation)
     return result == VK_SUCCESS;
 }
 
-bool import_image(TransferRoute& route, const VividProducerBufferSet& pool,
-                  const VividProducerBuffer& buffer, TransferImage& image)
-{
-    const auto format = fourcc_to_vk_format(pool.fourcc);
-    VkExtent3D limit {};
-    if (!buffer.n_planes || buffer.n_planes > VIVID_PRODUCER_MAX_PLANES ||
-        format == VK_FORMAT_UNDEFINED ||
-        !vivid_vulkan_dmabuf_import_limits(route.transfer.gpu, format, pool.modifier, &limit) ||
-        pool.width > limit.width || pool.height > limit.height)
-        return false;
-
-    // Vivid exports dedicated images. Auxiliary planes describe the same
-    // allocation and are addressed by their offsets in the first plane's FD.
-    VkSubresourceLayout layouts[VIVID_PRODUCER_MAX_PLANES] {};
-    for (uint32_t i = 0; i < buffer.n_planes; ++i) {
-        layouts[i].offset = buffer.planes[i].offset;
-        layouts[i].rowPitch = buffer.planes[i].stride;
-    }
-    const VividVulkanDmaBuf source {
-        .format = format,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        .width = pool.width,
-        .height = pool.height,
-        .modifier = pool.modifier,
-        .fd = fcntl(buffer.planes[0].fd, F_DUPFD_CLOEXEC, 3),
-        .size = buffer.size,
-        .layouts = layouts,
-        .plane_count = buffer.n_planes,
-    };
-    image.device = route.device;
-    return succeeded(vivid_vulkan_import_dmabuf_take_fd(
-        route.device, &route.importer, &source, &image.image, &image.memory), "import DMA-BUF");
-}
 } // namespace
 
 struct _VividTransitionGpu
@@ -78,7 +36,7 @@ struct _VividTransitionGpu
     TransferImage previous;
     std::array<TransferImage, VIVID_PRODUCER_MAX_BUFFERS> inputs;
     std::array<TransferImage, VIVID_PRODUCER_MAX_BUFFERS> outputs;
-    std::array<PixelBuffer, 3> pixels {};
+    std::array<TransferBuffer, 3> pixels {};
     VkDescriptorSetLayout set_layout {};
     VkDescriptorPool pool {};
     VkDescriptorSet set {};
@@ -103,15 +61,10 @@ struct _VividTransitionGpu
         vkDestroyPipelineLayout(device, layout, nullptr);
         vkDestroyDescriptorPool(device, pool, nullptr);
         vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
-        for (auto& pixel : pixels) {
-            vkDestroyBuffer(device, pixel.buffer, nullptr);
-            vkFreeMemory(device, pixel.memory, nullptr);
-        }
     }
 
     bool create_buffers();
     bool create_pipeline();
-    void copy_source(VkImage image, VkBuffer destination, const VkBufferImageCopy& region);
 };
 
 bool _VividTransitionGpu::create_buffers()
@@ -127,27 +80,10 @@ bool _VividTransitionGpu::create_buffers()
     VkDescriptorBufferInfo buffers[3] {};
     for (uint32_t i = 0; i < pixels.size(); ++i) {
         auto& pixel = pixels[i];
-        const VkBufferCreateInfo info {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = size,
-            .usage = VkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
-                (i == 2 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT),
-        };
-        if (!succeeded(vkCreateBuffer(device, &info, nullptr, &pixel.buffer), "create pixel buffer"))
-            return false;
-        VkMemoryRequirements requirements;
-        vkGetBufferMemoryRequirements(device, pixel.buffer, &requirements);
-        const auto type = route.transfer.memory_type(requirements.memoryTypeBits,
-                                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!type)
-            return false;
-        const VkMemoryAllocateInfo allocation {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = requirements.size,
-            .memoryTypeIndex = *type,
-        };
-        if (!succeeded(vkAllocateMemory(device, &allocation, nullptr, &pixel.memory), "allocate pixels") ||
-            !succeeded(vkBindBufferMemory(device, pixel.buffer, pixel.memory, 0), "bind pixels"))
+        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            (i == 2 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (!succeeded(route.create_buffer(pixel, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                       "create pixel buffer"))
             return false;
         bindings[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT };
         buffers[i] = { pixel.buffer, 0, size };
@@ -258,13 +194,13 @@ VividTransitionGpu* vivid_transition_gpu_new(const VividGpuDevice* device,
     gpu->params.swap_rb = current->fourcc != previous->fourcc;
     gpu->params.old_premultiplied = previous->premultiplied;
     gpu->params.new_premultiplied = current->premultiplied;
-    if (!import_image(route, *previous, previous->buffers[0], gpu->previous) ||
+    if (!succeeded(route.import_image(*previous, previous->buffers[0], gpu->previous), "import previous") ||
         !gpu->create_buffers() || !gpu->create_pipeline())
         return nullptr;
     for (uint32_t i = 0; i < current->n_buffers; ++i) {
         const auto& input = current->buffers[i];
         if (input.index >= gpu->inputs.size() || gpu->inputs[input.index] ||
-            !import_image(route, *current, input, gpu->inputs[input.index]))
+            !succeeded(route.import_image(*current, input, gpu->inputs[input.index]), "import incoming"))
             return nullptr;
     }
 
@@ -290,30 +226,6 @@ void vivid_transition_gpu_free(VividTransitionGpu* gpu)
     delete gpu;
 }
 
-void _VividTransitionGpu::copy_source(VkImage image, VkBuffer destination, const VkBufferImageCopy& region)
-{
-    // The worker has released the image in GENERAL. Keep that layout while
-    // reading it, including when the previous frame is still on the desktop.
-    const auto cmd = route.command_buffer;
-    VkImageMemoryBarrier barrier {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-        .dstQueueFamilyIndex = route.transfer.queue_family,
-        .image = image,
-        .subresourceRange = kColorRange,
-    };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &barrier);
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, destination, 1, &region);
-    std::swap(barrier.srcQueueFamilyIndex, barrier.dstQueueFamilyIndex);
-    std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &barrier);
-}
-
 gboolean vivid_transition_gpu_submit(VividTransitionGpu* gpu, gint input, guint output,
                                      gint effect, gfloat progress)
 {
@@ -333,9 +245,9 @@ gboolean vivid_transition_gpu_submit(VividTransitionGpu* gpu, gint input, guint 
     if (!succeeded(begin_transfer(cmd), "begin composition"))
         return FALSE;
     if (!gpu->initialized)
-        gpu->copy_source(gpu->previous.image, gpu->pixels[0].buffer, region);
+        route.copy_source(gpu->previous.image, gpu->pixels[0].buffer, region);
     if (input >= 0)
-        gpu->copy_source(gpu->inputs[input].image, gpu->pixels[1].buffer, region);
+        route.copy_source(gpu->inputs[input].image, gpu->pixels[1].buffer, region);
 
     VkMemoryBarrier barrier {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

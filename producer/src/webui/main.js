@@ -17,6 +17,8 @@ const dom = {
   displayCanvas: document.querySelector('#displayCanvas'),
   displayEmpty: document.querySelector('#displayEmpty'),
   displayChangeWallpaperButton: document.querySelector('#displayChangeWallpaperButton'),
+  displayScreenshotButton: document.querySelector('#displayScreenshotButton'),
+  displayScreenshotStatus: document.querySelector('#displayScreenshotStatus'),
   displayRemoveWallpaperButton: document.querySelector('#displayRemoveWallpaperButton'),
   views: [...document.querySelectorAll('.view')],
   settingsButton: document.querySelector('#settingsButton'),
@@ -97,6 +99,7 @@ const app = {
   inspectorTarget: null,
   playbackEdits: new Map(),
   displayModalOpen: false,
+  screenshotPending: false,
   assetRequest: 0,
   rendererErrors: new Map(),
   errorReports: [],
@@ -127,6 +130,7 @@ const TRANSLATIONS = {
     ...workshopStrings.en,
     'action.backToBrowse': 'Back to browse',
     'action.changeWallpaper': 'Change Wallpaper',
+    'action.downloadScreenshot': 'Download Screenshot',
     'action.removeWallpaper': 'Remove Wallpaper',
     'action.chooseDisplay': 'Choose display',
     'action.close': 'Close',
@@ -154,6 +158,10 @@ const TRANSLATIONS = {
     'display.mode': 'Display mode',
     'display.muted': 'Muted',
     'display.primary': 'Primary',
+    'display.capturing': 'Capturing…',
+    'display.frameUnavailable': 'No wallpaper frame is ready on this display. Try again once it appears.',
+    'display.captureBusy': 'Another screenshot is in progress. Try again in a moment.',
+    'display.captureFailed': 'Could not download the wallpaper screenshot. Check the connection to Vivid and try again.',
     'display.setPrimary': 'Set as primary display',
     'display.subtitle': 'Wallpaper changes apply to the highlighted display.',
     'display.title': 'Choose Display',
@@ -396,6 +404,7 @@ const TRANSLATIONS = {
     ...workshopStrings['zh-CN'],
     'action.backToBrowse': '返回浏览',
     'action.changeWallpaper': '更换壁纸',
+    'action.downloadScreenshot': '下载壁纸截图',
     'action.removeWallpaper': '移除壁纸',
     'action.chooseDisplay': '选择显示器',
     'action.close': '关闭',
@@ -423,6 +432,10 @@ const TRANSLATIONS = {
     'display.mode': '显示器模式',
     'display.muted': '已静音',
     'display.primary': '主显示器',
+    'display.capturing': '正在截图…',
+    'display.frameUnavailable': '这台显示器还没有可用画面，请等壁纸显示后重试。',
+    'display.captureBusy': '另一张截图正在处理中，请稍后重试。',
+    'display.captureFailed': '无法下载壁纸截图，请检查与 Vivid 的连接后重试。',
     'display.setPrimary': '设为主显示器',
     'display.subtitle': '更换壁纸会应用到高亮的显示器。',
     'display.title': '选择显示器',
@@ -2991,6 +3004,43 @@ async function sendWallpaperChange(request, path, payload) {
   }
 }
 
+function updateScreenshotButton() {
+  const button = dom.displayScreenshotButton;
+  button.disabled = app.screenshotPending || !activeProjectPath();
+  button.setAttribute('aria-busy', String(app.screenshotPending));
+  button.querySelector('span').textContent = t(app.screenshotPending ? 'display.capturing' : 'action.downloadScreenshot');
+}
+
+async function downloadWallpaperScreenshot() {
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  if (!displayKey || app.screenshotPending)
+    return;
+
+  app.screenshotPending = true;
+  dom.displayScreenshotStatus.textContent = '';
+  updateScreenshotButton();
+  try {
+    const query = new URLSearchParams({displayKey});
+    const response = await fetch(`/api/wallpaper/screenshot?${query}`, {cache: 'no-store'});
+    if (!response.ok || response.headers.get('Content-Type') !== 'image/png') {
+      const reason = {404: 'display.frameUnavailable', 409: 'display.frameUnavailable', 429: 'display.captureBusy'};
+      throw new Error(reason[response.status] ?? 'display.captureFailed');
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'vivid-wallpaper.png';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    if (displayKey === wallpaperTargetDisplayKey())
+      dom.displayScreenshotStatus.textContent = tFallback(error.message, t('display.captureFailed'));
+  } finally {
+    app.screenshotPending = false;
+    updateScreenshotButton();
+  }
+}
+
 async function removeWallpaperForCurrentDisplay() {
   const displayKey = outputDisplayKey(wallpaperTargetOutput());
   if (!displayKey)
@@ -3219,6 +3269,8 @@ function renderDisplayModal() {
     setSelectValue(dom.displayModeSelect, multiDisplayMode());
   if (dom.displayRemoveWallpaperButton)
     dom.displayRemoveWallpaperButton.disabled = !activeProjectPath();
+  updateScreenshotButton();
+  dom.displayScreenshotStatus.textContent = '';
   dom.displayCanvas.classList.toggle('is-empty', outputs.length === 0);
   dom.displayEmpty?.classList.toggle('is-visible', outputs.length === 0);
   dom.displayCanvas.replaceChildren();
@@ -4628,6 +4680,7 @@ function installEventHandlers() {
     dom.projectGrid?.focus?.();
   });
   dom.displayRemoveWallpaperButton?.addEventListener('click', removeWallpaperForCurrentDisplay);
+  dom.displayScreenshotButton.addEventListener('click', downloadWallpaperScreenshot);
   dom.displayModal?.addEventListener('click', event => {
     if (event.target === dom.displayModal)
       closeDisplayModal();

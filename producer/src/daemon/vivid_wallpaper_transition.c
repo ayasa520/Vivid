@@ -151,7 +151,7 @@ copy_buffers(VividProducerBufferSet* set, const Output* output, gboolean last_on
                 };
             }
         }
-        if (last_only && dst->index != output->last_buffer_index)
+        if (last_only && dst->index != vivid_frame_delivery_frame(output->published_frame)->buffer_index)
             continue;
         dst->planes[0].fd = fcntl(dst->planes[0].fd, F_DUPFD_CLOEXEC, 3);
         if (dst->planes[0].fd < 0)
@@ -161,6 +161,13 @@ copy_buffers(VividProducerBufferSet* set, const Output* output, gboolean last_on
             break;
     }
     return set->n_buffers > 0;
+}
+
+gboolean
+vivid_output_dup_published_buffer(const Output* output, VividProducerBufferSet* set)
+{
+    return output->published_frame && output->memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF &&
+        copy_buffers(set, output, TRUE);
 }
 
 void
@@ -186,10 +193,7 @@ vivid_transition_unbind(RenderRoute* route, const VividProducerConfig* config)
     VividProducerBufferSet snapshot = {0};
     for (guint i = 0; i < route->outputs->len; ++i) {
         const Output* output = g_ptr_array_index(route->outputs, i);
-        if (!output->has_frame || !output->n_buffers ||
-            output->memory_kind != OUTPUT_MEMORY_RENDERER_DMABUF)
-            continue;
-        if (copy_buffers(&snapshot, output, TRUE))
+        if (vivid_output_dup_published_buffer(output, &snapshot))
             break;
     }
 

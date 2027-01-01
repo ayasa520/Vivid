@@ -30,7 +30,6 @@ void vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending);
 /* Return an unpublished frame directly to the worker's ordered timeline. */
 void vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame* frame);
 void vivid_frame_queue_trim(VividProducerRenderer* renderer, guint keep);
-void vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer);
 
 /* Begin takes ownership of the acquire fence. Finish once after attempting
  * every send, including when no output could accept the frame. */
@@ -45,5 +44,12 @@ gboolean vivid_frame_delivery_send(VividFrameDelivery* delivery,
                                    VividFrameSync      sync,
                                    VividDmaBufRelayMode relay_mode);
 void vivid_frame_delivery_finish(VividFrameDelivery* delivery);
+
+/* The last published image must remain readable even after a shadow-copy
+ * consumer returns its token. Each reference holds both the acquire fence
+ * and the slot until its reader finishes. Only retain multi-buffer pools. */
+VividFrameDelivery* vivid_frame_delivery_ref(VividFrameDelivery* delivery);
+void vivid_frame_delivery_unref(VividFrameDelivery* delivery);
+const VividProducerRendererFrame* vivid_frame_delivery_frame(const VividFrameDelivery* delivery);
 
 #endif

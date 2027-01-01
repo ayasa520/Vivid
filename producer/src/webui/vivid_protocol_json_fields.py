@@ -144,6 +144,11 @@ J = {
         "x": "x",
         "y": "y",
     },
+    "SCREENSHOT": {
+        "displayKey": "displayKey",
+        "height": "height",
+        "width": "width",
+    },
     "SET_CONFIG": {
         "active": "active",
         "clearColor": "clearColor",

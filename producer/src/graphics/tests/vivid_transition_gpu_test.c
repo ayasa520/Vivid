@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "vivid_transition_effect.h"
 #include "vivid_transition_gpu.h"
+#include "vivid_screenshot.h"
 
 #include <drm_fourcc.h>
 #include <fcntl.h>
@@ -156,6 +157,23 @@ main(void)
             if (!check_output(&output.buffers[step], effect, step)) {
                 vivid_transition_gpu_free(compositor);
                 return 77;
+            }
+            if (effect == VIVID_TRANSITION_DIAGONAL && step == 1) {
+                /* The screenshot must remove row padding from the exact
+                 * transition slot currently published on this odd-size output. */
+                VividProducerBufferSet frame = output;
+                frame.n_buffers = 1;
+                frame.buffers[0] = output.buffers[step];
+                g_autoptr(GError) error = NULL;
+                VividScreenshotReader* reader = vivid_screenshot_reader_new();
+                g_assert_true(vivid_screenshot_reader_prepare(reader, &gpu, frame.modifier, &error));
+                g_autofree guint8* pixels = vivid_screenshot_read_pixels(reader, &frame, -1, &error);
+                g_assert_no_error(error);
+                g_assert_nonnull(pixels);
+                for (guint y = 0; y < HEIGHT; ++y)
+                    for (guint x = 0; x < WIDTH; ++x)
+                        check_pixel(((guint32*)pixels)[y * WIDTH + x], effect, step, x, y);
+                vivid_screenshot_reader_free(reader);
             }
         }
     }

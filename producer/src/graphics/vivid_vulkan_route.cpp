@@ -121,6 +121,14 @@ TransferImage::reset()
     initialized = false;
 }
 
+TransferBuffer::~TransferBuffer()
+{
+    if (device) {
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkFreeMemory(device, memory, nullptr);
+    }
+}
+
 TransferRoute::~TransferRoute()
 {
     reset();
@@ -179,8 +187,16 @@ TransferRoute::ensure(const VividGpuDevice& gpu_device,
                   request.fourcc, static_cast<guint64>(modifier), request.plane_count);
         return false;
     }
+    return ensure_device(gpu_device);
+}
+
+bool
+TransferRoute::ensure_device(const VividGpuDevice& gpu_device)
+{
     if (device)
         return true;
+    if (!transfer.gpu && !probe(gpu_device))
+        return false;
 
     const float queue_priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info {
@@ -262,6 +278,94 @@ TransferRoute::ensure(const VividGpuDevice& gpu_device,
     g_message("VividVulkan: Vulkan blit/export route ready on gpu=%s node=%s",
               transfer.name.c_str(), gpu_device.render_node);
     return true;
+}
+
+VkResult
+TransferRoute::create_buffer(TransferBuffer& target, VkDeviceSize size, VkBufferUsageFlags usage,
+                             VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const
+{
+    target.device = device;
+    const VkBufferCreateInfo info {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage,
+    };
+    VkResult rc = vkCreateBuffer(device, &info, nullptr, &target.buffer);
+    if (rc != VK_SUCCESS)
+        return rc;
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device, target.buffer, &requirements);
+    auto type = transfer.memory_type(requirements.memoryTypeBits, required | preferred);
+    if (!type && preferred)
+        type = transfer.memory_type(requirements.memoryTypeBits, required);
+    if (!type)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkMemoryAllocateInfo allocation {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = *type,
+    };
+    rc = vkAllocateMemory(device, &allocation, nullptr, &target.memory);
+    return rc == VK_SUCCESS ? vkBindBufferMemory(device, target.buffer, target.memory, 0) : rc;
+}
+
+VkResult
+TransferRoute::import_image(const VividProducerBufferSet& pool,
+                            const VividProducerBuffer& buffer, TransferImage& image)
+{
+    const auto format = fourcc_to_vk_format(pool.fourcc);
+    VkExtent3D limit {};
+    if (!buffer.n_planes || buffer.n_planes > VIVID_PRODUCER_MAX_PLANES ||
+        format == VK_FORMAT_UNDEFINED ||
+        !vivid_vulkan_dmabuf_import_limits(transfer.gpu, format, pool.modifier, &limit) ||
+        pool.width > limit.width || pool.height > limit.height)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    // Vivid exports dedicated images. Auxiliary planes describe the same
+    // allocation and are addressed by their offsets in the first plane's FD.
+    VkSubresourceLayout layouts[VIVID_PRODUCER_MAX_PLANES] {};
+    for (uint32_t i = 0; i < buffer.n_planes; ++i) {
+        layouts[i].offset = buffer.planes[i].offset;
+        layouts[i].rowPitch = buffer.planes[i].stride;
+    }
+    const VividVulkanDmaBuf source {
+        .format = format,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .width = pool.width,
+        .height = pool.height,
+        .modifier = pool.modifier,
+        .fd = fcntl(buffer.planes[0].fd, F_DUPFD_CLOEXEC, 3),
+        .size = buffer.size,
+        .layouts = layouts,
+        .plane_count = buffer.n_planes,
+    };
+    image.device = device;
+    return vivid_vulkan_import_dmabuf_take_fd(device, &importer, &source, &image.image, &image.memory);
+}
+
+void
+TransferRoute::copy_source(VkImage image, VkBuffer destination, const VkBufferImageCopy& region) const
+{
+    // The worker has released the image in GENERAL. Keep that layout while
+    // reading it, including when the previous frame is still on the desktop.
+    const auto cmd = command_buffer;
+    VkImageMemoryBarrier barrier {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+        .dstQueueFamilyIndex = transfer.queue_family,
+        .image = image,
+        .subresourceRange = kColorRange,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, destination, 1, &region);
+    std::swap(barrier.srcQueueFamilyIndex, barrier.dstQueueFamilyIndex);
+    std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 std::optional<TransferImage>

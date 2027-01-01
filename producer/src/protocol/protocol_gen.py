@@ -1126,10 +1126,12 @@ REQUEST_FD_COUNTS: dict[str, str] = {}
 EVENT_FD_COUNTS: dict[str, str] = {
     "BIND_BUFFERS": "1..64",
     "FRAME_READY": "2 (1 when FRAME_ACQUIRE_READY is set)",
+    "CONTROL": "1 for SCREENSHOT, otherwise 0",
 }
 
 CONTROL_DIRECTION: dict[str, str] = {
     "GET_STATE": "controller -> producer",
+    "GET_SCREENSHOT": "controller -> producer",
     "SET_PLAYING": "controller -> producer",
     "SET_MUTED": "controller -> producer",
     "SET_VOLUME": "controller -> producer",

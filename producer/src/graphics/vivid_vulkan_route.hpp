@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "vivid_producer_buffer.h"
 #include "vivid_vulkan_dmabuf.h"
 #include "vivid_vulkan_transfer.hpp"
 
@@ -71,6 +72,18 @@ struct TransferImage
     void reset();
 };
 
+struct TransferBuffer
+{
+    VkDevice device {};
+    VkBuffer buffer {};
+    VkDeviceMemory memory {};
+
+    TransferBuffer() = default;
+    TransferBuffer(const TransferBuffer&) = delete;
+    TransferBuffer& operator=(const TransferBuffer&) = delete;
+    ~TransferBuffer();
+};
+
 struct TransferRoute
 {
     VkInstance instance { VK_NULL_HANDLE };
@@ -91,9 +104,16 @@ struct TransferRoute
     explicit operator bool() const { return device != VK_NULL_HANDLE; }
 
     bool probe(const VividGpuDevice& gpu_device);
+    bool ensure_device(const VividGpuDevice& gpu_device);
     bool ensure(const VividGpuDevice& gpu_device,
                 const ExportRequest& request);
     void reset();
+
+    VkResult import_image(const VividProducerBufferSet& pool,
+                          const VividProducerBuffer& buffer, TransferImage& image);
+    VkResult create_buffer(TransferBuffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage,
+                           VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0) const;
+    void copy_source(VkImage image, VkBuffer destination, const VkBufferImageCopy& region) const;
 
     std::optional<TransferImage> create_export_image(uint32_t width,
                                                       uint32_t height,

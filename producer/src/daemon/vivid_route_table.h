@@ -3,6 +3,7 @@
 
 #include "vivid_auto_policy.h"
 #include "vivid_dmabuf_negotiation.h"
+#include "vivid_frame_delivery.h"
 #include "vivid_producer_renderer.h"
 #include "vivid_render_layout.h"
 #include "../protocol/vivid_display_protocol.h"
@@ -64,8 +65,7 @@ struct _Output
     gboolean needs_renderer_rebind;
     gboolean needs_renderer_first_frame;
     gboolean transition_bound;
-    gboolean has_frame;
-    guint32 last_buffer_index;
+    VividFrameDelivery* published_frame;
     gboolean active;
     OutputMemoryKind memory_kind;
     OutputDmaBufPath dmabuf_path;

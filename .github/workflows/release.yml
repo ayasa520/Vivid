@@ -154,7 +154,7 @@ jobs:
           pacman -Syu --needed --noconfirm \
             base-devel git cmake curl bzip2 python gdbm sqlite spdlog unifdef \
             meson ninja patchelf glib2-devel libatomic \
-            json-glib gdk-pixbuf2 pango lz4 libdrm mesa libglvnd libva \
+            json-glib gdk-pixbuf2 libpng pango lz4 libdrm mesa libglvnd libva \
             vulkan-headers vulkan-icd-loader glslang ffnvcodec-headers \
             gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va gst-libav \
             alsa-lib libpulse nss libcups at-spi2-core libxcomposite \

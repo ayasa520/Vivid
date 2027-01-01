@@ -106,7 +106,7 @@ typedef struct
     guint64 target_time_usec;
     /*
      * Per-frame acquire fence exported as a dma_fence sync_file. The core
-     * takes ownership and closes it after FRAME_READY send. -1 is only valid
+     * takes ownership and closes it after the last reader. -1 is only valid
      * when the renderer module has already waited for the GPU work to finish
      * before returning the frame.
      */

@@ -5,6 +5,7 @@ include(GNUInstallDirs)
 include(CTest)
 
 find_package(PkgConfig REQUIRED)
+find_package(PNG REQUIRED)
 pkg_check_modules(GBM REQUIRED gbm)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(VULKAN REQUIRED vulkan)
@@ -94,6 +95,7 @@ add_custom_command(
 )
 add_library(vivid_transition_gpu STATIC
   "${VIVID_TRANSITION_SHADER}"
+  ../graphics/vivid_screenshot.cpp
   ../graphics/vivid_transition_gpu.cpp
   ../graphics/vivid_vulkan_dmabuf_import.c
   ../graphics/vivid_vulkan_route.cpp
@@ -102,7 +104,8 @@ add_library(vivid_transition_gpu STATIC
 target_compile_features(vivid_transition_gpu PRIVATE cxx_std_20)
 target_include_directories(vivid_transition_gpu PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR} ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
-target_link_libraries(vivid_transition_gpu PRIVATE PkgConfig::LIBDRM PkgConfig::GLIB ${VULKAN_LIBRARIES})
+target_link_libraries(vivid_transition_gpu PRIVATE
+  PkgConfig::LIBDRM PkgConfig::GIO PNG::PNG ${VULKAN_LIBRARIES})
 
 add_executable(vivid-producer ${VIVID_PRODUCER_DAEMON_SOURCES})
 target_include_directories(vivid-producer PRIVATE
@@ -204,6 +207,14 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_gpu_devices_test PRIVATE
     PkgConfig::LIBDRM PkgConfig::GLIB ${VULKAN_LIBRARIES})
   add_test(NAME vivid_gpu_devices COMMAND vivid_gpu_devices_test)
+
+  add_executable(vivid_screenshot_test
+    ../graphics/tests/vivid_screenshot_test.c ../graphics/vivid_gpu_devices.c)
+  target_include_directories(vivid_screenshot_test PRIVATE
+    ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
+  target_link_libraries(vivid_screenshot_test PRIVATE
+    vivid_transition_gpu PkgConfig::LIBDRM PkgConfig::GIO PNG::PNG)
+  add_test(NAME vivid_screenshot COMMAND vivid_screenshot_test)
 
   add_executable(vivid_transition_gpu_test
     ../graphics/tests/vivid_transition_gpu_test.c

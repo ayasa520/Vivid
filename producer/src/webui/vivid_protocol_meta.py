@@ -17,6 +17,9 @@ ERROR_NAMES = {
     301: "CONTROL_INVALID",
     302: "CONTROL_RENDERER_START_FAILED",
     303: "CONTROL_SUPERSEDED",
+    304: "CONTROL_NO_FRAME",
+    305: "CONTROL_SCREENSHOT_BUSY",
+    306: "CONTROL_SCREENSHOT_FAILED",
 }
 
 ERROR_DOMAINS = {
@@ -36,6 +39,9 @@ ERROR_DOMAINS = {
     301: "control",
     302: "control",
     303: "control",
+    304: "control",
+    305: "control",
+    306: "control",
 }
 
 ERROR_TERMINAL = {
@@ -55,6 +61,9 @@ ERROR_TERMINAL = {
     301: False,
     302: False,
     303: False,
+    304: False,
+    305: False,
+    306: False,
 }
 
 BIND_FAILED_REASON_NAMES = {

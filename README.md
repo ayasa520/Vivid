@@ -66,6 +66,27 @@ The animation starts when the new wallpaper has a frame ready. Cloned displays
 share the same animation. In independent mode, only displays whose wallpaper
 changes animate.
 
+### Download a wallpaper screenshot
+
+Open **Choose Display**, select a display and click **Download Screenshot**.
+The PNG contains the current wallpaper frame, including any transition in
+progress. Windows, panels and the pointer are excluded. Pausing playback
+keeps the last frame available. In clone mode all displays share the
+primary display's rendered resolution.
+
+With Vivid and the local controller running, a script can download the
+primary display's frame over HTTP.
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:8765/api/wallpaper/screenshot -o vivid-wallpaper.png
+```
+
+For a specific display, pass `--get --data-urlencode 'displayKey=DP-1'`
+to curl. Use the actual key from `control.payload.outputs[].displayKey`
+in `GET /api/state`. The endpoint accepts local requests only. HTTP 404
+means the display is disconnected, 409 means no frame is ready yet, and
+429 means another screenshot is in progress.
+
 ### Per-wallpaper settings
 
 Click the gear on a wallpaper card to open two sections, both collapsed by default.

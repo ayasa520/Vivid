@@ -38,7 +38,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates git gcc g++ cmake meson ninja-build pkg-config python3 nodejs \
-            libglib2.0-dev libjson-glib-dev libgbm-dev libdrm-dev libegl-dev libvulkan-dev glslang-tools \
+            libglib2.0-dev libjson-glib-dev libpng-dev libgbm-dev libdrm-dev libegl-dev libvulkan-dev glslang-tools \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good \
             libgtk-4-dev gobject-introspection libgirepository1.0-dev \
             libwayland-dev wayland-protocols libgles-dev libjson-c-dev

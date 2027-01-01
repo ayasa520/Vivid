@@ -162,6 +162,12 @@ struct REGISTER_OUTPUT {
     static inline const QString y{QStringLiteral("y")};
 };
 
+struct SCREENSHOT {
+    static inline const QString displayKey{QStringLiteral("displayKey")};
+    static inline const QString height{QStringLiteral("height")};
+    static inline const QString width{QStringLiteral("width")};
+};
+
 struct SET_CONFIG {
     static inline const QString active{QStringLiteral("active")};
     static inline const QString clearColor{QStringLiteral("clearColor")};

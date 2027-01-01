@@ -13,6 +13,7 @@
 #include "vivid_json.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
+#include "vivid_screenshot.h"
 #include "vivid_wallpaper_transition.h"
 #include "vivid_window_facts.h"
 
@@ -27,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <gio/gio.h>
 #include <glib-unix.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
@@ -75,6 +77,19 @@ typedef struct
     Client* client;
     guint64 request_id;
 } PendingSetState;
+
+typedef struct
+{
+    Client* client;
+    guint64 request_id;
+    gchar* display_key;
+    guint32 output_id;
+    guint64 generation;
+    VividGpuDevice device;
+    VividScreenshotReader* reader;
+    VividFrameDelivery* delivery;
+    VividProducerBufferSet image;
+} PendingScreenshot;
 
 typedef enum
 {
@@ -138,6 +153,8 @@ struct _Producer
     guint64 media_state_received;
     guint32 renderer_rebind_barrier_output_id;
     PendingSetState pending_set_state;
+    PendingScreenshot* screenshot;
+    VividScreenshotReader* screenshot_reader;
     gboolean shutdown_requested;
     gint64 shutdown_started_usec;
 };
@@ -379,7 +396,7 @@ output_apply_layout(Output* output, const RenderRoute* route)
         : producer_output_layout_params(route->producer, output);
     const gboolean resized = output->width != route->width || output->height != route->height;
     if (resized)
-        output->has_frame = FALSE;
+        g_clear_pointer(&output->published_frame, vivid_frame_delivery_unref);
     output->width = route->width;
     output->height = route->height;
     const gboolean changed =
@@ -1306,7 +1323,7 @@ send_json_frame(Client* client, guint16 opcode, const gchar* json)
 }
 
 static gboolean
-send_control_json(Client* client, guint16 control_opcode, const gchar* json)
+send_control_json_fd(Client* client, guint16 control_opcode, const gchar* json, gint fd)
 {
     const gchar* payload = json ? json : "{}";
     const gsize json_len = strlen(payload);
@@ -1326,8 +1343,14 @@ send_control_json(Client* client, guint16 control_opcode, const gchar* json)
                               VIVID_DISPLAY_EVT_CONTROL,
                               body,
                               VIVID_DISPLAY_CONTROL_HEADER_BYTES + json_len,
-                              NULL,
-                              0);
+                              fd < 0 ? NULL : &fd,
+                              fd < 0 ? 0 : 1);
+}
+
+static gboolean
+send_control_json(Client* client, guint16 control_opcode, const gchar* json)
+{
+    return send_control_json_fd(client, control_opcode, json, -1);
 }
 
 static gboolean
@@ -1521,6 +1544,7 @@ send_welcome(Client* client, guint32 negotiated_version)
                         "\"%s\":%u,"
                         "\"%s\":%u,"
                         "\"%s\":[\"socket-control-v1\","
+                        "\"wallpaper-screenshot-v1\","
                         "\"dmabuf-buffer-transport-v2\","
                         "\"explicit-sync-fd-v1\","
                         "\"dmabuf-bind-failed-v1\","
@@ -1576,6 +1600,11 @@ send_output_accepted(Client* client, const Output* output)
 static void
 producer_close_frame_queue(Producer* producer, gboolean cancel_pending)
 {
+    /* An in-flight download owns the old reader until its GPU copy ends. */
+    if (producer->screenshot)
+        producer->screenshot_reader = NULL;
+    else
+        g_clear_pointer(&producer->screenshot_reader, vivid_screenshot_reader_free);
     vivid_frame_queue_free(producer->frame_queue, cancel_pending);
     producer->frame_queue = NULL;
 
@@ -1825,7 +1854,7 @@ output_release_buffers(Output* output)
     }
     output->n_buffers = 0;
     output->transition_bound = FALSE;
-    output->has_frame = FALSE;
+    g_clear_pointer(&output->published_frame, vivid_frame_delivery_unref);
     output->stride = 0;
     output->modifier = 0;
     output->fourcc = 0;
@@ -2524,6 +2553,7 @@ output_select_route(Output* output, RenderRoute* route)
     if (output->route == route)
         return;
 
+    g_clear_pointer(&output->published_frame, vivid_frame_delivery_unref);
     if (route)
         vivid_route_attach(route, output);
     else
@@ -2979,15 +3009,18 @@ output_memory_kind_name(OutputMemoryKind kind)
 }
 
 static gboolean
-deliver_to_output(VividFrameDelivery* delivery, Output* output, guint32 buffer_index)
+deliver_to_output(VividFrameDelivery* delivery, Output* output)
 {
     Client* client = output->client;
+    /* A failed send must not pin an old point indefinitely. The display's
+     * own release token still protects any image it is sampling. */
+    g_clear_pointer(&output->published_frame, vivid_frame_delivery_unref);
     if (!client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) ||
         !vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation,
                                    output->sync, output->relay_mode))
         return FALSE;
-    output->last_buffer_index = buffer_index;
-    output->has_frame = TRUE;
+    if (output->transition_bound || output->n_buffers >= 2)
+        output->published_frame = vivid_frame_delivery_ref(delivery);
     return TRUE;
 }
 
@@ -3002,7 +3035,7 @@ send_frame_ready_event(Output* output, VividProducerRendererFrame* frame)
         g_warning("VividProducer: refusing FRAME_READY for output=%u generation=%"
                   G_GUINT64_FORMAT " unknown buffer=%u",
                   output->output_id, output->generation, frame->buffer_index);
-    const gboolean sent = valid && deliver_to_output(delivery, output, frame->buffer_index);
+    const gboolean sent = valid && deliver_to_output(delivery, output);
     vivid_frame_delivery_finish(delivery);
     return sent;
 }
@@ -3036,10 +3069,10 @@ route_present_transition(RenderRoute* route, VividProducerRendererFrame* frame, 
                 route_schedule_worker_progress(route);
                 continue;
             }
-            output->has_frame = FALSE;
+            g_clear_pointer(&output->published_frame, vivid_frame_delivery_unref);
             output->needs_renderer_first_frame = TRUE;
         }
-        if (delivery && deliver_to_output(delivery, output, frame->buffer_index)) {
+        if (delivery && deliver_to_output(delivery, output)) {
             output->sequence = frame->sequence;
             output->needs_renderer_first_frame = FALSE;
             output->renderer_first_frame_miss_count = 0;
@@ -3684,7 +3717,7 @@ route_send_frame(RenderRoute* route)
         output->sequence = frame.sequence;
         output->needs_renderer_first_frame = FALSE;
         output->renderer_first_frame_miss_count = 0;
-        if (!deliver_to_output(delivery, output, frame.buffer_index))
+        if (!deliver_to_output(delivery, output))
             ok = FALSE;
     }
     vivid_frame_delivery_finish(delivery);
@@ -3874,7 +3907,10 @@ route_frame_tick(RenderRoute* route)
                 return route_send_frame(route);
         }
 
-        vivid_frame_queue_discard_paused(producer->frame_queue, route->renderer);
+        /* Every output can retain the last publication, including after
+         * a shadow copy. Keep a successor in the FIFO so resume can
+         * replace that point even if the worker has filled the ring. */
+        vivid_frame_queue_trim(route->renderer, 1);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -4392,6 +4428,163 @@ control_request_id_from_payload(JsonObject* payload)
 }
 
 static gboolean
+send_screenshot(PendingScreenshot* job, gint fd)
+{
+    g_autofree gchar* key = vivid_json_quote_string(job->display_key);
+    g_autofree gchar* json = g_strdup_printf(
+        "{\"%s\":%" G_GUINT64_FORMAT ",\"%s\":%s,\"%s\":%u,\"%s\":%u}",
+        VIVID_JSON_CONTROL_ENVELOPE_REQUEST_ID, job->request_id,
+        VIVID_JSON_SCREENSHOT_DISPLAY_KEY, key,
+        VIVID_JSON_SCREENSHOT_WIDTH, job->image.width,
+        VIVID_JSON_SCREENSHOT_HEIGHT, job->image.height);
+    return send_control_json_fd(job->client, VIVID_DISPLAY_CONTROL_SCREENSHOT, json, fd);
+}
+
+static gboolean
+output_can_capture(const Output* output)
+{
+    return output && output->active && output->published_frame && !output->needs_renderer_rebind &&
+        output->renderer_generation == vivid_producer_renderer_generation(output_renderer(output));
+}
+
+static void
+screenshot_prepare_thread(GTask* task, gpointer source, gpointer data, GCancellable* cancellable)
+{
+    (void)source;
+    (void)cancellable;
+    PendingScreenshot* job = data;
+    g_autoptr(GError) error = NULL;
+    if (vivid_screenshot_reader_prepare(job->reader, &job->device, job->image.modifier, &error))
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_error(task, g_steal_pointer(&error));
+}
+
+static void
+screenshot_read_thread(GTask* task, gpointer source, gpointer data, GCancellable* cancellable)
+{
+    (void)source;
+    (void)cancellable;
+    PendingScreenshot* job = data;
+    g_autoptr(GError) error = NULL;
+    const gint acquire = vivid_frame_delivery_frame(job->delivery)->acquire_sync_fd;
+    g_autofree guint8* pixels =
+        vivid_screenshot_read_pixels(job->reader, &job->image, acquire, &error);
+
+    /* The display can be removed, or a new wallpaper selected, during
+     * readback. Only the delivery and a duplicate DMA-BUF are borrowed
+     * across that boundary. Never hold the worker slot through compression. */
+    close(job->image.buffers[0].planes[0].fd);
+    g_clear_pointer(&job->delivery, vivid_frame_delivery_unref);
+    const gint fd = pixels ? vivid_screenshot_encode_png(&job->image, pixels, &error) : -1;
+    if (fd < 0)
+        g_task_return_error(task, g_steal_pointer(&error));
+    else
+        g_task_return_int(task, fd);
+}
+
+static void
+screenshot_finish(Producer* producer, gint fd, guint code, const gchar* message)
+{
+    PendingScreenshot* job = g_steal_pointer(&producer->screenshot);
+    if (job->client) {
+        const gboolean sent = fd >= 0 ? send_screenshot(job, fd) :
+            send_control_error(job->client, VIVID_DISPLAY_CONTROL_GET_SCREENSHOT, code,
+                               job->request_id, message);
+        if (!sent)
+            client_disconnect(job->client, "screenshot reply failed");
+    }
+    if (fd >= 0)
+        close(fd);
+    if (job->reader != producer->screenshot_reader)
+        vivid_screenshot_reader_free(job->reader);
+    g_free(job->display_key);
+    g_free(job);
+}
+
+static void
+screenshot_done(GObject* source, GAsyncResult* result, gpointer data)
+{
+    (void)source;
+    g_autoptr(GError) error = NULL;
+    const gint fd = g_task_propagate_int(G_TASK(result), &error);
+    screenshot_finish(data, fd, VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED,
+                      error ? error->message : NULL);
+}
+
+static void
+screenshot_prepared(GObject* source, GAsyncResult* result, gpointer data)
+{
+    (void)source;
+    Producer* producer = data;
+    PendingScreenshot* job = producer->screenshot;
+    g_autoptr(GError) error = NULL;
+    if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+        screenshot_finish(producer, -1, VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED, error->message);
+        return;
+    }
+
+    /* Only pin the latest slot once the readback device is ready. A cold
+     * driver start can outlast the entire frame ring. Re-resolve the output
+     * on the main context and never capture a different pool after a switch. */
+    Output* output = producer_output_for_display_key(producer, job->display_key);
+    if (!job->client || !output_can_capture(output) || output->output_id != job->output_id ||
+        output->generation != job->generation || job->reader != producer->screenshot_reader ||
+        !vivid_output_dup_published_buffer(output, &job->image)) {
+        screenshot_finish(producer, -1, VIVID_DISPLAY_ERR_CONTROL_NO_FRAME,
+                          "Wallpaper frame is no longer available");
+        return;
+    }
+    job->delivery = vivid_frame_delivery_ref(output->published_frame);
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, screenshot_done, producer);
+    g_task_set_task_data(task, job, NULL);
+    g_task_run_in_thread(task, screenshot_read_thread);
+}
+
+static gboolean
+handle_screenshot(Client* client, JsonObject* payload, guint64 request_id)
+{
+    Producer* producer = client->producer;
+    const guint16 opcode = VIVID_DISPLAY_CONTROL_GET_SCREENSHOT;
+    const gchar* key = vivid_json_get_string(payload, VIVID_JSON_SCREENSHOT_DISPLAY_KEY, NULL);
+    if (json_object_has_member(payload, VIVID_JSON_SCREENSHOT_DISPLAY_KEY) && (!key || !*key))
+        return send_control_error(client, opcode, VIVID_DISPLAY_ERR_CONTROL_INVALID, request_id,
+                                  "Expected a nonempty displayKey");
+    Output* output = key ? producer_output_for_display_key(producer, key) :
+                           producer_primary_output(producer);
+    if (key && !output)
+        return send_control_error(client, opcode, VIVID_DISPLAY_ERR_OUTPUT_REJECTED, request_id,
+                                  "Display is not connected");
+    if (!output_can_capture(output))
+        return send_control_error(client, opcode, VIVID_DISPLAY_ERR_CONTROL_NO_FRAME, request_id,
+                                  "No wallpaper frame is ready on this display");
+    /* Bound simultaneous staging buffers and PNG encoders independently
+     * of the number of controllers connected to the display socket. */
+    if (producer->screenshot)
+        return send_control_error(client, opcode, VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY,
+                                  request_id, "A wallpaper screenshot is in progress");
+
+    g_autofree PendingScreenshot* job = g_new0(PendingScreenshot, 1);
+    if (!vivid_producer_renderer_resolved_gpu(output_renderer(output), &job->device))
+        return send_control_error(client, opcode, VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED,
+                                  request_id, "No GPU available for wallpaper readback");
+    if (!producer->screenshot_reader)
+        producer->screenshot_reader = vivid_screenshot_reader_new();
+    job->reader = producer->screenshot_reader;
+    job->client = client;
+    job->request_id = request_id;
+    job->display_key = g_strdup(output->display_key);
+    job->output_id = output->output_id;
+    job->generation = output->generation;
+    job->image.modifier = output->modifier;
+    producer->screenshot = g_steal_pointer(&job);
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, screenshot_prepared, producer);
+    g_task_set_task_data(task, producer->screenshot, NULL);
+    g_task_run_in_thread(task, screenshot_prepare_thread);
+    return TRUE;
+}
+
+static gboolean
 handle_control(Client* client, const guint8* body, gsize body_len)
 {
     if (body_len < VIVID_DISPLAY_CONTROL_HEADER_BYTES) {
@@ -4438,6 +4631,9 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     }
 
     const guint64 request_id = control_request_id_from_payload(payload);
+
+    if (header.opcode == VIVID_DISPLAY_CONTROL_GET_SCREENSHOT)
+        return handle_screenshot(client, payload, request_id);
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_GET_STATE) {
         /* JSON-GLib only stores signed integers. Keep the full unsigned
@@ -5533,6 +5729,8 @@ client_free(Client* client)
     if (producer) {
         if (producer->pending_set_state.client == client)
             producer->pending_set_state.client = NULL;
+        if (producer->screenshot && producer->screenshot->client == client)
+            producer->screenshot->client = NULL;
         for (guint i = 0; i < producer->clients->len; i++) {
             if (g_ptr_array_index(producer->clients, i) == client) {
                 g_ptr_array_remove_index_fast(producer->clients, i);
@@ -5871,6 +6069,8 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
+    while (producer.screenshot)
+        g_main_context_iteration(NULL, TRUE);
     vivid_transition_drain();
     producer_close_frame_queue(&producer, TRUE);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);

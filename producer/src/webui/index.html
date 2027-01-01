@@ -338,7 +338,15 @@
 
         <footer class="display-dialog-actions">
           <button id="displayChangeWallpaperButton" class="primary-button" type="button" data-i18n="action.changeWallpaper">Change Wallpaper</button>
+          <button id="displayScreenshotButton" class="secondary-button" type="button" disabled>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/>
+              <circle cx="12" cy="13" r="4"/>
+            </svg>
+            <span data-i18n="action.downloadScreenshot">Download Screenshot</span>
+          </button>
           <button id="displayRemoveWallpaperButton" class="danger-button" type="button" data-i18n="action.removeWallpaper">Remove Wallpaper</button>
+          <p id="displayScreenshotStatus" role="status"></p>
         </footer>
       </div>
     </section>

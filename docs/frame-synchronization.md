@@ -170,8 +170,13 @@ texture and token together until the scene graph replaces or retires it.
 Its release fence covers all preceding samples on the render queue.
 Skipped frames can still return their token immediately.
 
+Each output retains a reference to its latest published frame in a
+multi-buffer pool. This keeps the slot and its acquire fence readable after
+a shadow copy has finished. Cloned outputs share the same delivery.
+Replacing the frame or unbinding the pool drops the output's reference.
+
 When a pause races with frame production, the daemon keeps the newest
-unpublished frame in the worker queue if a display still needs a replacement.
+unpublished frame in the worker queue as a replacement.
 Resuming playback wakes the route to send that frame even if the ring is
 full. Discarded frames still wait for earlier releases on the ordered
 timeline. The worker can reuse the old slot only after every reader finishes.
@@ -189,6 +194,23 @@ pool without signaling the missing point or reusing its storage. A stalled
 direct release disables direct negotiation for the affected output until
 it disconnects.
 
+### Wallpaper screenshots
+
+When `WELCOME.features` includes `wallpaper-screenshot-v1`, a controller
+can send `GET_SCREENSHOT` with a request ID and optional `displayKey`.
+The daemon defaults to the primary output and allows one capture at a time.
+It prepares the readback device off the main thread, then checks that the
+output and generation still match before retaining the latest delivery.
+During a transition this delivery points to the compositor's published slot.
+
+The reader waits for the acquire fence. For a host-visible linear image
+it brackets the mapped read with DMA-BUF synchronization. Other layouts
+use a Vulkan transfer on the selected device. Once the copy completes, the
+reader releases the delivery before encoding the private pixels as PNG.
+The `SCREENSHOT` control reply carries the dimensions and display key, with
+one sealed, read-only file descriptor attached to its first byte. Errors
+carry no descriptor. The WebUI streams the file to the HTTP client.
+
 ### Wallpaper transitions
 
 When the selected project changes, the daemon duplicates the last published
@@ -201,8 +223,8 @@ The compositor waits for the incoming acquire fence before copying a frame.
 It keeps the latest completed pixels on the GPU so the transition can advance
 at display cadence even if playback is paused or the wallpaper is static.
 The daemon publishes a composed slot only after its submission fence signals.
-Each slot stays busy until every direct and shadow-copy recipient releases
-it. A failed release retires the slot. No worker timeline point is associated
+Each slot stays busy until its publication, display and screenshot references
+are released. A failed release retires the slot. No worker timeline point is associated
 with these temporary images.
 
 At the end of the animation the daemon binds the worker pool, forwards the

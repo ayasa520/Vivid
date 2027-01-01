@@ -17,6 +17,10 @@ gboolean vivid_transition_preparing(const RenderRoute* route);
 gboolean vivid_transition_prepare(Output* output, const VividProducerConfig* config,
                                   VividTransitionReady ready, VividTransitionPresent present);
 const VividProducerBufferSet* vivid_transition_pool(const Output* output);
+/* Resolve the image actually published to this output, including temporary
+ * transition pools. The caller owns one duplicate FD in the first plane
+ * and must hold the delivery while reading from a live pool. */
+gboolean vivid_output_dup_published_buffer(const Output* output, VividProducerBufferSet* set);
 gboolean vivid_transition_offer(RenderRoute* route, VividProducerRendererFrame* frame);
 void vivid_transition_finish(RenderRoute* route);
 void vivid_transition_cancel(RenderRoute* route);

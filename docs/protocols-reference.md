@@ -73,7 +73,7 @@ Every display socket message:
 | 4 | `VIVID_DISPLAY_EVT_SET_CONFIG` | JSON | 0 |  |
 | 5 | `VIVID_DISPLAY_EVT_FRAME_READY` | binary, 36 bytes | 2 (1 when FRAME_ACQUIRE_READY is set) |  |
 | 6 | `VIVID_DISPLAY_EVT_UNBIND` | binary, 12 bytes | 0 |  |
-| 7 | `VIVID_DISPLAY_EVT_CONTROL` | control header + JSON | 0 |  |
+| 7 | `VIVID_DISPLAY_EVT_CONTROL` | control header + JSON | 1 for SCREENSHOT, otherwise 0 |  |
 | 8 | `VIVID_DISPLAY_EVT_AUDIO_FRAME` | unused currently | 0 |  |
 | 9 | `VIVID_DISPLAY_EVT_ERROR` | JSON | 0 |  |
 
@@ -94,6 +94,8 @@ Every display socket message:
 | 11 | `VIVID_DISPLAY_CONTROL_ACK` | producer -> controller |  |
 | 12 | `VIVID_DISPLAY_CONTROL_ERROR` | producer -> controller |  |
 | 13 | `VIVID_DISPLAY_CONTROL_SET_STATE` | controller -> producer |  |
+| 14 | `VIVID_DISPLAY_CONTROL_GET_SCREENSHOT` | controller -> producer | Optional displayKey selects an output. Omit it for the primary display. |
+| 15 | `VIVID_DISPLAY_CONTROL_SCREENSHOT` | producer -> controller | Reply with requestId, displayKey, width, height and one sealed PNG file descriptor. |
 
 ## Error codes (`EVT_ERROR` JSON `code`)
 
@@ -115,6 +117,9 @@ Every display socket message:
 | 301 | `VIVID_DISPLAY_ERR_CONTROL_INVALID` |  |
 | 302 | `VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED` |  |
 | 303 | `VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED` |  |
+| 304 | `VIVID_DISPLAY_ERR_CONTROL_NO_FRAME` |  |
+| 305 | `VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY` |  |
+| 306 | `VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED` |  |
 
 ## Error code segments
 
@@ -446,6 +451,14 @@ Variable-length binary body.
 | `width` | `width` |
 | `x` | `x` |
 | `y` | `y` |
+
+### `SCREENSHOT`
+
+| Logical id | Wire name |
+| --- | --- |
+| `displayKey` | `displayKey` |
+| `height` | `height` |
+| `width` | `width` |
 
 ### `SET_CONFIG`
 

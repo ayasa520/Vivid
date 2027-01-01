@@ -8,6 +8,7 @@ import pathlib
 import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import time
 import urllib.parse
 import urllib.error
 import urllib.request
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from vivid_workshop import (
@@ -32,8 +33,10 @@ from vivid_protocol_meta import error_name
 from vivid_protocol_constants import (
     VIVID_DISPLAY_CONTROL_ACK as CONTROL_ACK,
     VIVID_DISPLAY_CONTROL_ERROR as CONTROL_ERROR,
+    VIVID_DISPLAY_CONTROL_GET_SCREENSHOT as CONTROL_GET_SCREENSHOT,
     VIVID_DISPLAY_CONTROL_GET_STATE as CONTROL_GET_STATE,
     VIVID_DISPLAY_CONTROL_HEADER_BYTES as CONTROL_HEADER_BYTES,
+    VIVID_DISPLAY_CONTROL_SCREENSHOT as CONTROL_SCREENSHOT,
     VIVID_DISPLAY_CONTROL_SET_CONTENT_FIT as CONTROL_SET_CONTENT_FIT,
     VIVID_DISPLAY_CONTROL_SET_MUTED as CONTROL_SET_MUTED,
     VIVID_DISPLAY_CONTROL_SET_SCENE_FPS as CONTROL_SET_SCENE_FPS,
@@ -41,6 +44,10 @@ from vivid_protocol_constants import (
     VIVID_DISPLAY_CONTROL_SET_VOLUME as CONTROL_SET_VOLUME,
     VIVID_DISPLAY_CONTROL_STATE_SNAPSHOT as CONTROL_STATE_SNAPSHOT,
     VIVID_DISPLAY_CODEC_MAX_BODY_BYTES as MAX_BODY_BYTES,
+    VIVID_DISPLAY_ERR_CONTROL_INVALID as ERR_CONTROL_INVALID,
+    VIVID_DISPLAY_ERR_CONTROL_NO_FRAME as ERR_CONTROL_NO_FRAME,
+    VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY as ERR_CONTROL_SCREENSHOT_BUSY,
+    VIVID_DISPLAY_ERR_OUTPUT_REJECTED as ERR_OUTPUT_REJECTED,
     VIVID_DISPLAY_FRAME_HEADER_BYTES as FRAME_HEADER_BYTES,
     VIVID_DISPLAY_EVT_CONTROL as EVT_CONTROL,
     VIVID_DISPLAY_EVT_WELCOME as EVT_WELCOME,
@@ -166,8 +173,10 @@ def read_exact(sock, size):
     return b"".join(chunks)
 
 
-def read_frame(sock):
-    header = read_exact(sock, FRAME_HEADER_BYTES)
+def read_frame(sock, header=b""):
+    if len(header) > FRAME_HEADER_BYTES:
+        raise ValueError("frame header is too large")
+    header += read_exact(sock, FRAME_HEADER_BYTES - len(header))
     opcode, total_length = struct.unpack("<HH", header)
     if total_length < FRAME_HEADER_BYTES:
         raise ValueError(f"invalid frame length: {total_length}")
@@ -198,13 +207,8 @@ def decode_control(body):
     }
 
 
-def producer_control(socket_path, control_opcode, payload=None, *, on_applied=None):
-    payload = dict(payload or {})
-    request_id = int(payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0)
-    if request_id <= 0:
-        request_id = int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF
-    payload[J["CONTROL_ENVELOPE"]["requestId"]] = request_id
-
+@contextmanager
+def controller_connection(socket_path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(5.0)
         sock.connect(socket_path)
@@ -219,7 +223,20 @@ def producer_control(socket_path, control_opcode, payload=None, *, on_applied=No
         opcode, body = read_frame(sock)
         if opcode != EVT_WELCOME:
             raise RuntimeError(f"expected WELCOME, got opcode {opcode}")
+        welcome = decode_json(body)
+        if not isinstance(welcome, dict):
+            raise ValueError("Invalid producer WELCOME")
+        yield sock, welcome
 
+
+def producer_control(socket_path, control_opcode, payload=None, *, on_applied=None):
+    payload = dict(payload or {})
+    request_id = int(payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0)
+    if request_id <= 0:
+        request_id = int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF
+    payload[J["CONTROL_ENVELOPE"]["requestId"]] = request_id
+
+    with controller_connection(socket_path) as (sock, _welcome):
         sock.sendall(encode_control_frame(control_opcode, payload))
         snapshot_id = None
         if control_opcode == CONTROL_SET_STATE:
@@ -257,6 +274,64 @@ def producer_control(socket_path, control_opcode, payload=None, *, on_applied=No
             return control
 
         raise TimeoutError("producer did not return a control response")
+
+
+class ScreenshotError(RuntimeError):
+    def __init__(self, control):
+        code = control["payload"].get(J["CONTROL_ENVELOPE"]["code"])
+        if type(code) is not int:
+            raise ValueError("Invalid screenshot error code")
+        super().__init__(producer_control_error_text(control))
+        self.status = {
+            ERR_CONTROL_INVALID: 400,
+            ERR_OUTPUT_REJECTED: 404,
+            ERR_CONTROL_NO_FRAME: 409,
+            ERR_CONTROL_SCREENSHOT_BUSY: 429,
+        }.get(code, 502)
+
+
+def producer_screenshot(socket_path, display_key):
+    request_id = J["CONTROL_ENVELOPE"]["requestId"]
+    request = {request_id: 1}
+    if display_key is not None:
+        request[J["SCREENSHOT"]["displayKey"]] = display_key
+
+    with controller_connection(socket_path) as (sock, welcome):
+        features = welcome.get(J["WELCOME"]["features"])
+        if not isinstance(features, list) or "wallpaper-screenshot-v1" not in features:
+            raise RuntimeError("The running producer does not support wallpaper screenshots")
+        sock.sendall(encode_control_frame(CONTROL_GET_SCREENSHOT, request))
+
+        # The descriptor travels with the first byte of the reply. A stream
+        # socket may split the header, even for a small control message.
+        header, ancillary, flags, _ = sock.recvmsg(
+            FRAME_HEADER_BYTES, socket.CMSG_SPACE(struct.calcsize("i")), socket.MSG_CMSG_CLOEXEC)
+        fds = [fd for level, kind, data in ancillary
+               if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS
+               for fd, in struct.iter_unpack("i", data)]
+        try:
+            opcode, body = read_frame(sock, header)
+            if opcode != EVT_CONTROL or flags & socket.MSG_CTRUNC:
+                raise ValueError("Invalid screenshot response")
+            control = decode_control(body)
+            payload = control["payload"]
+            if not isinstance(payload, dict) or payload.get(request_id) != request[request_id]:
+                raise ValueError("Unexpected screenshot request ID")
+            if control["opcode"] == CONTROL_ERROR:
+                raise ScreenshotError(control)
+            if control["opcode"] != CONTROL_SCREENSHOT or len(fds) != 1:
+                raise ValueError("Expected one wallpaper PNG descriptor")
+            if display_key is not None and payload.get(J["SCREENSHOT"]["displayKey"]) != display_key:
+                raise ValueError("Unexpected screenshot display")
+            fd = fds[0]
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.pread(fd, 8, 0) != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("Invalid wallpaper PNG")
+            source = os.fdopen(fd, "rb", buffering=0)
+            fds.clear()
+            return source
+        finally:
+            for fd in fds:
+                os.close(fd)
 
 
 def response_payload(response):
@@ -1166,9 +1241,57 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
         payload = response_payload(control)
         return control, payload
 
-    def do_GET(self):
-        request_path, query = parse_query(self.path)
+    def _loopback_request(self):
+        return (self.client_address[0] == "127.0.0.1"
+                and self.headers.get("Host", "").partition(":")[0] in ("127.0.0.1", "localhost"))
 
+    def _serve_screenshot(self, raw_query):
+        # Permit native clients without browser headers, and same-origin
+        # downloads from this WebUI. Never let a remote page request a frame
+        # by embedding the local URL as an image.
+        host = self.headers.get("Host", "")
+        if (not self._loopback_request()
+                or self.headers.get("Origin") not in (None, f"http://{host}")
+                or self.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")):
+            self._send_json(403, {"ok": False, "error": "localOnly"})
+            return
+        try:
+            query = urllib.parse.parse_qs(raw_query, keep_blank_values=True,
+                                          errors="strict", max_num_fields=1)
+            key = query["displayKey"][0] if query else None
+            if key is not None and (not key.strip() or "\0" in key):
+                raise ValueError
+        except (KeyError, ValueError):
+            self._send_json(400, {"ok": False, "error": "Expected an optional nonempty displayKey"})
+            return
+        try:
+            source = producer_screenshot(self.server.socket_path, key)
+        except ScreenshotError as error:
+            self._send_json(error.status, {"ok": False, "error": str(error)})
+            return
+        except (OSError, ValueError, RuntimeError) as error:
+            self._send_json(502, {"ok": False, "error": str(error)})
+            return
+
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Disposition", 'attachment; filename="vivid-wallpaper.png"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.connection.sendfile(source, count=size)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/wallpaper/screenshot":
+            self._serve_screenshot(parsed.query)
+            return
+
+        request_path, query = parse_query(self.path)
         if request_path == "/api/renderer-status":
             try:
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE,
@@ -1235,8 +1358,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
 
     def _local_json_request(self):
         host = self.headers.get("Host", "")
-        return (self.client_address[0] == "127.0.0.1"
-                and host.split(":")[0] in ("127.0.0.1", "localhost")
+        return (self._loopback_request()
                 and self.headers.get("Origin") == f"http://{host}"
                 and self.headers.get_content_type() == "application/json")
 
@@ -1358,6 +1480,9 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 request = self._read_json_body()
                 action = request.get("action")
                 opcode = int(request.get("opcode") or CONTROL_ACTIONS.get(action, CONTROL_SET_STATE))
+                if opcode == CONTROL_GET_SCREENSHOT:
+                    self._send_json(400, {"ok": False, "error": "Use GET /api/wallpaper/screenshot"})
+                    return
                 payload = request.get("payload")
                 if payload is None:
                     payload = {

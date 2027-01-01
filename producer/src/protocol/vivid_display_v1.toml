@@ -169,6 +169,9 @@ members = [
   { name = "CONTROL_INVALID", value = 301 },
   { name = "CONTROL_RENDERER_START_FAILED", value = 302 },
   { name = "CONTROL_SUPERSEDED", value = 303 },
+  { name = "CONTROL_NO_FRAME", value = 304 },
+  { name = "CONTROL_SCREENSHOT_BUSY", value = 305 },
+  { name = "CONTROL_SCREENSHOT_FAILED", value = 306 },
 ]
 
 [errors]
@@ -260,6 +263,8 @@ members = [
   { name = "ACK", value = 11 },
   { name = "ERROR", value = 12 },
   { name = "SET_STATE", value = 13 },
+  { name = "GET_SCREENSHOT", value = 14, doc = "Optional displayKey selects an output. Omit it for the primary display." },
+  { name = "SCREENSHOT", value = 15, doc = "Reply with requestId, displayKey, width, height and one sealed PNG file descriptor." },
 ]
 
 [enums.button-state]
@@ -469,6 +474,11 @@ message = "message"
 requestOpcode = "requestOpcode"
 configSaved = "configSaved"
 statusOnly = "statusOnly"
+
+[json-fields.SCREENSHOT]
+displayKey = "displayKey"
+width = "width"
+height = "height"
 
 [[config-keys.members]]
 kebab = "reset-defaults"
