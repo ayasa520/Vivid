@@ -36,9 +36,8 @@ directory containing the downloaded files.
 
 ### AppImage producer
 
-Make the downloaded file executable and run it. Open the controller at
-[localhost:8765](http://127.0.0.1:8765/). Quit any running Vivid producer first,
-as both packages use the same display socket and WebUI port.
+Quit any running Vivid producer first, as both packages use the same display
+socket and WebUI port. Make the downloaded file executable and run it.
 
 ```sh
 chmod +x ./Vivid-1.0.6-x86_64.AppImage
@@ -159,6 +158,10 @@ Start the producer first, then run `vivid-layer-shell-consumer`. See the
 autostart configuration.
 
 ## Wallpaper library
+
+When you start the producer with no wallpaper sources configured, Vivid opens
+the controller in your default browser. If any source is configured, even an
+offline one, you can [open the controller manually](http://127.0.0.1:8765/).
 
 Open **Settings → Wallpaper Library** and choose **Add source**. The list
 shows sources in the order you added them.

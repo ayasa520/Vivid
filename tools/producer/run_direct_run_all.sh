@@ -33,7 +33,7 @@ trap cleanup EXIT INT TERM
 "${SCRIPT_DIR}/run_direct_run_producer.sh" &
 PRODUCER_PID="$!"
 
-"${SCRIPT_DIR}/run_direct_run_webui.sh" &
+"${SCRIPT_DIR}/run_direct_run_webui.sh" --open-if-no-sources &
 WEBUI_PID="$!"
 
 set +e

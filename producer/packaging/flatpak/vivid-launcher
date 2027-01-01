@@ -155,10 +155,10 @@ start_producer() {
 start_webui() {
     if [ "${has_setsid}" = "1" ]; then
         setsid "${python_bin}" "${webui_server}" \
-            --web-root "${webui_root}" &
+            --web-root "${webui_root}" --open-if-no-sources &
     else
         "${python_bin}" "${webui_server}" \
-            --web-root "${webui_root}" &
+            --web-root "${webui_root}" --open-if-no-sources &
     fi
     webui_pid="$!"
 }

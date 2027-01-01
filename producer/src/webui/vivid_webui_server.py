@@ -6,9 +6,11 @@ import mimetypes
 import os
 import pathlib
 import select
+import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -1375,12 +1377,57 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
         return
 
 
+def should_open_on_startup(socket_path):
+    # The launcher starts both processes concurrently. Take one snapshot
+    # before serving requests so an early library edit cannot trigger a tab.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            control = producer_control(socket_path, CONTROL_GET_STATE)
+        except (OSError, RuntimeError, ValueError) as error:
+            if isinstance(error, (FileNotFoundError, ConnectionRefusedError)) and time.monotonic() < deadline:
+                time.sleep(0.1)
+                continue
+            print(f"VividWebUI: could not check wallpaper sources: {error}", file=sys.stderr)
+            return False
+
+        state = response_payload(control)
+        config = state.get("global") if isinstance(state, dict) else None
+        if not isinstance(config, dict):
+            return False
+        # A typed list takes precedence even when empty. The legacy path
+        # alone counts as a source without probing a potentially offline mount.
+        return not config.get(WALLPAPER_SOURCES, config.get(CHANGE_WALLPAPER_DIRECTORY_PATH))
+
+
+def open_browser(url):
+    env = os.environ.copy()
+    if env.get("APPDIR"):
+        # AppRun and sharun select bundled interpreters and media plugins.
+        # Host applications must keep working after the image is unmounted.
+        env["PATH"] = env.get("HOSTPATH", env.get("PATH", os.defpath))
+        for key in ("PYTHONHOME", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
+                    "GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
+                    "GST_PLUGIN_SCANNER_1_0", "GST_REGISTRY_1_0"):
+            env.pop(key, None)
+
+    # Some desktop openers wait for the browser to exit. Keep both out of
+    # the HTTP loop and the process group torn down by the launcher.
+    try:
+        opener = ["xdg-open"] if shutil.which("xdg-open", path=env.get("PATH")) else ["gio", "open"]
+        subprocess.run([*opener, url], check=True, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"VividWebUI: could not open {url} automatically: {error}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Vivid producer WebUI socket bridge")
     parser.add_argument("--host", default=os.environ.get("VIVID_WEBUI_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("VIVID_WEBUI_PORT", "8765")))
     parser.add_argument("--socket", default=default_socket_path())
     parser.add_argument("--web-root", default=str(pathlib.Path(__file__).resolve().parent))
+    parser.add_argument("--open-if-no-sources", action="store_true",
+                        help="Open the WebUI in the default browser if no wallpaper sources are configured")
     args = parser.parse_args()
 
     httpd = ThreadingHTTPServer((args.host, args.port), VividWebUIHandler)
@@ -1388,7 +1435,11 @@ def main():
     httpd.web_root = args.web_root
     httpd.report_environment = report_environment()
     httpd.workshop = WorkshopCatalog()
-    print(f"VividWebUI: http://{args.host}:{args.port}", flush=True)
+    host, port = httpd.server_address
+    url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}/"
+    print(f"VividWebUI: {url}", flush=True)
+    if args.open_if_no_sources and should_open_on_startup(args.socket):
+        threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     httpd.serve_forever()
 
 

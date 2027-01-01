@@ -9,6 +9,78 @@ from unittest import mock
 import vivid_webui_server as webui
 
 
+class WebUIStartupTest(unittest.TestCase):
+    @mock.patch.object(webui, "producer_control")
+    def test_waits_for_producer_and_respects_explicit_clear(self, control):
+        config = {webui.WALLPAPER_SOURCES: [], webui.CHANGE_WALLPAPER_DIRECTORY_PATH: "/old"}
+        control.side_effect = [FileNotFoundError, ConnectionRefusedError, {"payload": {"global": config}}]
+        with mock.patch.object(webui.time, "sleep"):
+            self.assertTrue(webui.should_open_on_startup("display.sock"))
+        self.assertEqual(control.call_args_list, [mock.call("display.sock", webui.CONTROL_GET_STATE)] * 3)
+
+    @mock.patch.object(webui, "producer_control")
+    def test_configured_sources_skip_open_even_when_offline(self, control):
+        for kind in ("steam", "folder", "video"):
+            source = {"type": kind, "path": "/offline/movie.mp4" if kind == "video" else "/offline"}
+            control.return_value = {"payload": {"global": {webui.WALLPAPER_SOURCES: [source]}}}
+            self.assertFalse(webui.should_open_on_startup("display.sock"))
+        control.return_value = {"payload": {"global": {webui.CHANGE_WALLPAPER_DIRECTORY_PATH: "/offline"}}}
+        self.assertFalse(webui.should_open_on_startup("display.sock"))
+
+    @mock.patch.object(webui, "producer_control")
+    def test_missing_snapshot_is_not_an_empty_library(self, control):
+        control.return_value = {"payload": {}}
+        self.assertFalse(webui.should_open_on_startup("display.sock"))
+        control.side_effect = FileNotFoundError
+        with mock.patch.object(webui.time, "monotonic", side_effect=[0, 15]), mock.patch.object(webui.sys, "stderr"):
+            self.assertFalse(webui.should_open_on_startup("display.sock"))
+
+    @mock.patch.object(webui.threading, "Thread")
+    @mock.patch.object(webui, "producer_control", return_value={"payload": {"global": {}}})
+    @mock.patch.object(webui, "ThreadingHTTPServer")
+    def test_joint_startup_uses_the_bound_port_once_before_serving_edits(self, server, control, thread):
+        httpd = server.return_value
+        httpd.server_address = ("0.0.0.0", 9876)
+
+        def serve():
+            control.assert_called_once_with("display.sock", webui.CONTROL_GET_STATE)
+
+        with mock.patch.object(webui.sys, "argv", ["webui", "--socket", "display.sock"]) as argv, \
+                mock.patch.object(webui.sys, "stdout"):
+            webui.main()
+            control.assert_not_called()
+            thread.assert_not_called()
+            argv.append("--open-if-no-sources")
+            httpd.serve_forever.side_effect = serve
+            webui.main()
+        thread.assert_called_once_with(target=webui.open_browser, args=("http://127.0.0.1:9876/",), daemon=True)
+        thread.return_value.start.assert_called_once()
+
+    @mock.patch.object(webui.subprocess, "run", side_effect=FileNotFoundError)
+    def test_missing_desktop_opener_is_nonfatal(self, run):
+        url = "http://127.0.0.1:9876/"
+        with mock.patch.object(webui.shutil, "which", return_value=None), mock.patch.object(webui.sys, "stderr"):
+            webui.open_browser(url)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["gio", "open", url])
+
+    @mock.patch.object(webui.subprocess, "run")
+    def test_appimage_opens_browser_with_host_runtime(self, run):
+        url = "http://127.0.0.1:9876/"
+        env = {"APPDIR": "/image", "PATH": "/image/bin:/usr/bin", "HOSTPATH": "/usr/bin",
+               "PYTHONHOME": "/image", "GST_PLUGIN_SYSTEM_PATH_1_0": "/image/lib/gstreamer-1.0"}
+        with mock.patch.dict(webui.os.environ, env, clear=True), mock.patch.object(webui.shutil, "which"):
+            webui.open_browser(url)
+            self.assertEqual(dict(webui.os.environ), env)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["xdg-open", url])
+        self.assertTrue(run.call_args.kwargs["start_new_session"])
+        host = run.call_args.kwargs["env"]
+        self.assertEqual(host["PATH"], "/usr/bin")
+        self.assertNotIn("PYTHONHOME", host)
+        self.assertNotIn("GST_PLUGIN_SYSTEM_PATH_1_0", host)
+
+
 class ReportEnvironmentTest(unittest.TestCase):
     def test_packaged_version_and_host_distribution_without_launch_paths(self):
         with mock.patch.dict(webui.os.environ, {
