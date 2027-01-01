@@ -209,7 +209,6 @@ const TRANSLATIONS = {
     'section.experimental': 'Experimental',
     'section.general': 'General Settings',
     'section.producerState': 'Producer State',
-    'section.reset': 'Reset',
     'section.scene': 'Scene Settings',
     'sceneAssets.help': 'Files in the wallpaper take priority. Other resources, including textures and fonts, come from one directory. Leave it blank to look for Wallpaper Engine assets in Steam.',
     'setting.scene-shader-source.name': 'Shader source',
@@ -480,7 +479,6 @@ const TRANSLATIONS = {
     'section.experimental': '实验性',
     'section.general': '通用设置',
     'section.producerState': 'Producer 状态',
-    'section.reset': '恢复默认',
     'section.scene': '场景设置',
     'sceneAssets.help': '优先使用壁纸自带文件。其他纹理、字体、材质等统一从一个资源目录读取。留空时自动在 Steam 库查找 Wallpaper Engine 的 assets 目录。',
     'setting.scene-shader-source.name': '着色器来源',
@@ -2548,7 +2546,7 @@ function buildSettings() {
 
 function updateEmptySettingSections() {
   document.querySelectorAll('.settings-section').forEach(section => {
-    if (section === dom.library || section.classList.contains('reset-section')) {
+    if (section === dom.library) {
       section.classList.remove('is-empty');
       return;
     }

@@ -283,11 +283,10 @@
             <summary data-i18n="section.producerState">Producer State</summary>
             <pre id="stateOutput">{}</pre>
           </details>
-        </section>
-        <section class="settings-section reset-section">
-          <h2 data-i18n="section.reset">Reset</h2>
-          <p class="setting-note" data-i18n="reset.defaultsDescription">Restore all global settings and wallpaper-specific settings to their defaults.</p>
-          <button id="resetDefaultsButton" class="danger-button" type="button" data-i18n="action.restoreDefaults">Restore Defaults</button>
+          <div class="reset-defaults">
+            <p id="resetDefaultsDescription" class="setting-note" data-i18n="reset.defaultsDescription">Restore all global settings and wallpaper-specific settings to their defaults.</p>
+            <button id="resetDefaultsButton" class="danger-button" type="button" aria-describedby="resetDefaultsDescription" data-i18n="action.restoreDefaults">Restore Defaults</button>
+          </div>
         </section>
       </form>
     </section>

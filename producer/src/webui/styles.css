@@ -2293,18 +2293,13 @@ h2 {
   color: var(--bg);
 }
 
-.reset-section {
+.reset-defaults {
   display: grid;
-  align-content: start;
+  justify-items: start;
   gap: 10px;
-}
-
-.reset-section h2 {
-  margin-bottom: 0;
-}
-
-.reset-section .danger-button {
-  justify-self: start;
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
 }
 
 .setting-list {
