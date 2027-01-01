@@ -233,7 +233,6 @@ const TRANSLATIONS = {
     'error.asset': 'Check the wallpaper files and the selected resource directory for the file below.',
     'section.web': 'Web Settings',
     'library.title': 'Wallpaper Library',
-    'library.help': 'Removing a source keeps your files.',
     'library.addSource': 'Add source',
     'library.empty': 'No wallpaper sources yet',
     'library.emptyHint': 'Add a Steam library, local folder or video file.',
@@ -489,7 +488,6 @@ const TRANSLATIONS = {
     'error.asset': '请检查壁纸文件和当前资源目录，确认下方文件存在且可读取。',
     'section.web': '网页设置',
     'library.title': '壁纸库',
-    'library.help': '移除来源不会删除原文件',
     'library.addSource': '添加来源',
     'library.empty': '还没有添加壁纸来源',
     'library.emptyHint': '可以添加 Steam 库、本地文件夹或视频文件。',
@@ -2288,7 +2286,7 @@ function setSettingName(element, setting) {
   }
 }
 
-function createUpscaleControl(setting, save, allowInherit = false) {
+function createUpscaleControl(setting, label, save, allowInherit = false) {
   const group = document.createElement('div');
   group.className = 'upscale-controls';
   group.setAttribute('role', 'group');
@@ -2305,7 +2303,7 @@ function createUpscaleControl(setting, save, allowInherit = false) {
   function createField(key, choices) {
     const row = document.createElement('div');
     row.className = 'upscale-field';
-    const caption = document.createElement('span');
+    const caption = key === 'scheme' ? label : document.createElement('span');
     const control = document.createElement(key === 'quality' ? 'div' : 'select');
     row.append(caption, control);
     if (key === 'quality') {
@@ -2352,7 +2350,7 @@ function createUpscaleControl(setting, save, allowInherit = false) {
   function render(value) {
     current = editor(value, allowInherit ? app.global[setting.key] ?? 0 : null, t);
     group.setAttribute('aria-label', settingName(setting));
-    labelField(scheme, 'scheme');
+    scheme.control.setAttribute('aria-label', settingName(setting));
     scheme.control.replaceChildren(...Array.from(current.options, ([name, {label}]) => new Option(label, name)));
     setSelectValue(scheme.control, current.scheme);
 
@@ -2419,7 +2417,7 @@ function createSettingRow(definition) {
   let output = null;
 
   if (definition.type === 'upscale') {
-    control = createUpscaleControl(definition, value => scheduleConfigPatch(definition, value));
+    control = createUpscaleControl(definition, label, value => scheduleConfigPatch(definition, value));
     upscaleViews.get(control)(app.global[definition.key]);
   } else if (definition.type === 'select') {
     control = document.createElement('select');
@@ -2462,7 +2460,9 @@ function createSettingRow(definition) {
   controlWrap.append(control);
   if (output)
     controlWrap.append(output);
-  row.append(label, controlWrap);
+  if (definition.type !== 'upscale')
+    row.append(label);
+  row.append(controlWrap);
   app.settingControls.set(definition.key, {definition, control, output, name, note});
   return row;
 }
@@ -3821,7 +3821,7 @@ function renderPlaybackControls() {
       saveWallpaperOverride(displayKey, project, key, value);
     };
     if (setting.type === 'upscale') {
-      wrapper.append(createUpscaleControl(setting, value => {
+      wrapper.append(createUpscaleControl(setting, name, value => {
         saveWallpaperOverride(displayKey, project, key, value);
         updateUpscaleStatus();
       }, true));
@@ -3832,7 +3832,9 @@ function renderPlaybackControls() {
       const displayFit = key === 'content-fit' ? perOutputEntryByKey(displayKey)[key] : null;
       appendPlaybackSelect(setting, wrapper, displayFit ?? app.global[key], save);
     }
-    row.append(name, wrapper);
+    if (setting.type !== 'upscale')
+      row.append(name);
+    row.append(wrapper);
     const edit = app.playbackEdits.get(JSON.stringify([displayKey, project.path, key]));
     setPlaybackValue(row, edit ? edit.value : saved?.[key]);
     if (setting.type === 'upscale') {
