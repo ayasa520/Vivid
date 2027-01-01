@@ -253,15 +253,13 @@
         <section class="settings-section">
           <h2 data-i18n="section.scene">Scene Settings</h2>
           <div class="setting-list" data-section="scene"></div>
-        </section>
-        <section class="settings-section">
-          <h2 data-i18n="section.sceneAssets">Scene resources</h2>
-          <p class="settings-description" data-i18n="sceneAssets.help"></p>
-          <div class="setting-list" data-section="sceneAssets"></div>
           <div class="assets-directory">
-            <label for="sceneAssetsDirectory" class="setting-name" data-i18n="sceneAssets.directory">Resource directory</label>
+            <div class="setting-label">
+              <label for="sceneAssetsDirectory" class="setting-name" data-i18n="sceneAssets.directory">Resource directory</label>
+              <span id="sceneAssetsHelp" class="setting-note" data-i18n="sceneAssets.help"></span>
+            </div>
             <input id="sceneAssetsDirectory" type="text" autocomplete="off" spellcheck="false"
-                   data-i18n-placeholder="sceneAssets.placeholder" aria-describedby="sceneAssetsResolved">
+                   data-i18n-placeholder="sceneAssets.placeholder" aria-describedby="sceneAssetsHelp sceneAssetsResolved">
             <span class="setting-note" id="sceneAssetsResolved" role="status"></span>
             <div class="assets-directory-actions">
               <button id="sceneAssetsChoose" type="button" class="secondary-button" data-i18n="sceneAssets.choose">Choose directory</button>
@@ -359,7 +357,7 @@
     <pre id="errorDetails"></pre>
     <form method="dialog" class="error-actions">
       <div id="errorReports"></div>
-      <button type="button" id="errorSettings" class="secondary-button" data-i18n="error.settings" hidden>Resource settings</button>
+      <button type="button" id="errorSettings" class="secondary-button" data-i18n="error.settings" hidden>Open Scene Settings</button>
       <button type="submit" class="primary-button" data-i18n="action.close" autofocus>Close</button>
     </form>
   </dialog>

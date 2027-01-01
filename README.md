@@ -189,8 +189,8 @@ and check download progress in Steam.
 
 ## Scene resources
 
-In **Settings → Scene resources**, choose **Built-in** (the default) or
-**Resource library** for shaders. Files supplied by the wallpaper take
+In **Settings → Scene Settings**, set **Shader source** to **Built-in**
+(the default) or **Resource library**. Files supplied by the wallpaper take
 priority. Textures, fonts, materials, effects, models and particles come
 from the wallpaper or one external directory.
 

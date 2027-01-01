@@ -2,7 +2,7 @@
 
 ## Configure a resource library
 
-Use **Settings → Scene resources** in the WebUI. These settings apply to
+Use **Settings → Scene Settings** in the WebUI. These settings apply to
 all scene wallpapers. Video and web renderers do not use the scene library.
 
 | Setting | Config key | Accepted values |
