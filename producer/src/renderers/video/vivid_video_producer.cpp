@@ -1561,6 +1561,7 @@ vivid_video_producer_set_audio_state(VividVideoProducer* self,
 void
 vivid_video_producer_set_upscale(VividVideoProducer* self, int mode)
 {
+    static_assert(wallpaper::video::Upscale::LastMode == VIVID_UPSCALE_MODE_MAX);
     if (self && self->vulkan.upscale_mode != mode) {
         self->vulkan.upscale_mode = mode;
         self->frame_requested = true;
@@ -1577,7 +1578,7 @@ vivid_video_producer_upscale_status(const VividVideoProducer* self)
     if (state.mode && !state.error) {
         if (!backend.upscale)
             state.skipped = 1;
-        else if (backend.upscale->Scale() == 2)
+        else if (backend.upscale->Enlarged())
             state.upscaled = 1;
         else
             state.restored = 1;

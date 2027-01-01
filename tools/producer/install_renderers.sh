@@ -41,8 +41,15 @@ mkdir -p \
     "${VIVID_INSTALL_WEB_RENDERER_DIR}" \
     "${VIVID_FLATPAK_RENDERER_BUILD_ROOT}"
 
-install -Dm644 "${ROOT_DIR}/third_party/wallpaper-scene-renderer/src/Video/shaders/Anime4K-LICENSE.txt" \
-    "${VIVID_INSTALL_SHARE_DIR}/licenses/vivid-producer/Anime4K-LICENSE.txt"
+for name in Anime4K ArtCNN FSR1 NIS CuNNy2; do
+    install -Dm644 "${ROOT_DIR}/third_party/wallpaper-scene-renderer/src/Video/shaders/${name}-LICENSE.txt" \
+        "${VIVID_INSTALL_SHARE_DIR}/licenses/vivid-producer/${name}-LICENSE.txt"
+done
+install -Dm644 "${ROOT_DIR}/third_party/wallpaper-scene-renderer/src/Video/shaders/CuNNy2-GPL.txt" \
+    "${VIVID_INSTALL_SHARE_DIR}/licenses/vivid-producer/CuNNy2-GPL.txt"
+install -Dm644 "${ROOT_DIR}/third_party/wallpaper-scene-renderer/src/Video/shaders/CuNNy2-NOTICE.txt" \
+    "${VIVID_INSTALL_SHARE_DIR}/licenses/vivid-producer/CuNNy2-NOTICE.txt"
+cunny_dir="${VIVID_INSTALL_SHARE_DIR}/vivid-producer/CuNNy2"
 
 # Flatpak extracts the CEF archive through the manifest before this command
 # runs. The renderer CMake trees may be mounted from a stable host-side .build
@@ -58,6 +65,7 @@ report_cache_state "web" "${VIVID_FLATPAK_WEB_BUILD_DIR}"
 echo "==> Building ${VIVID_SCENE_TARGET} in ${VIVID_FLATPAK_SCENE_BUILD_DIR}"
 "${CMAKE_BIN}" -S "${VIVID_SCENE_SOURCE_DIR}" --preset release \
     -B "${VIVID_FLATPAK_SCENE_BUILD_DIR}" \
+    -DWP_CUNNY_DIR="${cunny_dir}" \
     -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}"
 "${CMAKE_BIN}" --build "${VIVID_FLATPAK_SCENE_BUILD_DIR}" \
     --parallel "${BUILD_JOBS}" \
@@ -73,6 +81,7 @@ install -Dm644 "${VIVID_SCENE_SOURCE_DIR}/${VIVID_SCENE_MANIFEST_NAME}" \
 echo "==> Building ${VIVID_VIDEO_TARGET} in ${VIVID_FLATPAK_VIDEO_BUILD_DIR}"
 "${CMAKE_BIN}" -S "${VIVID_VIDEO_SOURCE_DIR}" \
     -B "${VIVID_FLATPAK_VIDEO_BUILD_DIR}" \
+    -DWP_CUNNY_DIR="${cunny_dir}" \
     -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}"
 "${CMAKE_BIN}" --build "${VIVID_FLATPAK_VIDEO_BUILD_DIR}" \
     --parallel "${BUILD_JOBS}" \
@@ -82,6 +91,8 @@ install -Dm755 "${VIVID_FLATPAK_VIDEO_EXECUTABLE}" \
     "${VIVID_INSTALL_VIDEO_RENDERER_DIR}/${VIVID_VIDEO_EXECUTABLE_NAME}"
 install -Dm644 "${VIVID_VIDEO_SOURCE_DIR}/${VIVID_VIDEO_MANIFEST_NAME}" \
     "${VIVID_INSTALL_RENDERER_ROOT}/${VIVID_VIDEO_MANIFEST_NAME}"
+mkdir -p "${cunny_dir}"
+install -m644 "${VIVID_FLATPAK_VIDEO_BUILD_DIR}"/wpVideo/CuNNy2/*.spv "${cunny_dir}/"
 
 if [ ! -d "${VIVID_FLATPAK_CEF_ROOT}/cmake" ]; then
     echo "CEF root is not an extracted CEF binary distribution: ${VIVID_FLATPAK_CEF_ROOT}" >&2

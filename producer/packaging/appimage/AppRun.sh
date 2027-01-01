@@ -8,6 +8,7 @@ export VIVID_PRODUCER_COMMAND="$APPDIR/bin/vivid-producer"
 export VIVID_DIRECTORY_CHOOSER="$APPDIR/bin/vivid-choose-directory"
 export VIVID_RENDERER_REGISTRY="$APPDIR/renderers"
 export VIVID_WEBUI_ROOT="$APPDIR/share/vivid-producer/webui"
+export WP_CUNNY_DIR="$APPDIR/share/vivid-producer/CuNNy2"
 export VIVID_PYTHON="$APPDIR/bin/python3"
 export PYTHONHOME="$APPDIR" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 

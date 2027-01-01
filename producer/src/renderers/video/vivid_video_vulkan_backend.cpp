@@ -1326,19 +1326,24 @@ VividVideoVulkanBackend::prepare_upscale(uint32_t width, uint32_t height,
     using wallpaper::video::Upscale;
     const auto& target = in_progress_image();
     const auto r = compute_video_blit_regions(fit, width, height, target.width, target.height);
-    const bool enlarge = Upscale::Needed(r.src1.x - r.src0.x, r.src1.y - r.src0.y,
-                                         r.draw_width, r.draw_height);
-    if (enlarge || upscale_mode >= Upscale::SoftRestore) {
+    // Cover may crop on either axis. Prepare the complete decoded frame at
+    // the scale of the visible region and apply the crop during presentation.
+    const auto extent = Upscale::Target(upscale_mode, {width, height},
+        double(width) * r.draw_width / (r.src1.x - r.src0.x),
+        double(height) * r.draw_height / (r.src1.y - r.src0.y));
+    const bool enlarge = Upscale::Enlarges({width, height}, extent);
+    if (enlarge || Upscale::RunsAtNativeSize(upscale_mode)) {
         upscale_error = VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)
             upscale = Upscale::Create(transfer.gpu, device, transfer.queue_family, upscale_mode,
-                                      enlarge, { width, height }, format, upscale_error);
+                                      enlarge, { width, height }, format, upscale_error,
+                                      { .target = extent });
         if (!upscale)
             return skip_upscale(upscale_error);
     }
     g_message("VividVideoProducer: upscale requested=%d active=%d src=%ux%u draw=%ux%u "
-              "scale=%u bytes=%zu", upscale_mode, upscale ? upscale_mode : 0,
-              width, height, r.draw_width, r.draw_height, upscale ? upscale->Scale() : 1,
+              "target=%ux%u bytes=%zu", upscale_mode, upscale ? upscale_mode : 0,
+              width, height, r.draw_width, r.draw_height, extent.width, extent.height,
               static_cast<size_t>(upscale ? upscale->Bytes() : 0));
     return true;
 }
@@ -1350,7 +1355,7 @@ VividVideoVulkanBackend::skip_upscale(VkResult error)
     // device or failed drain invalidates the entire negotiated pool.
     auto& upload = uploads.front();
     if (error == VK_ERROR_DEVICE_LOST)
-        return upload.check(error, "Anime4K allocation");
+        return upload.check(error, "upscale allocation");
     // Keep this failed request cached. The next frame must not repeatedly
     // allocate the effect at the expense of the decoder transfer buffer.
     if (upscale) {
@@ -1374,11 +1379,14 @@ VividVideoVulkanBackend::blit_upscaled(VkCommandBuffer cmd)
     upscale->Record(cmd);
     clear_bars(cmd, target, r);
     // Express the existing whole-pixel crop in the actual sampling image.
-    const auto scale = static_cast<int32_t>(upscale->Scale());
-    r.src0.x *= scale;
-    r.src0.y *= scale;
-    r.src1.x *= scale;
-    r.src1.y *= scale;
+    const auto extent = upscale->Extent();
+    auto project = [](int32_t x, uint32_t size, uint32_t target_size) {
+        return static_cast<int32_t>((int64_t(x) * target_size + size / 2) / size);
+    };
+    for (auto* p : {&r.src0, &r.src1}) {
+        p->x = project(p->x, upscale_request.width, extent.width);
+        p->y = project(p->y, upscale_request.height, extent.height);
+    }
     return blit_video_frame(*this, cmd, upscale->Output(), VK_FORMAT_R8G8B8A8_UNORM, r, true);
 }
 

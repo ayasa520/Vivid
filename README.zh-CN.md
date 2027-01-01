@@ -59,14 +59,21 @@ Vivid 会尝试软件解码。渲染仍需设备支持 Vulkan 和 DMA-BUF。
 
 ### 超分辨率
 
-在“设置 → 回放”中可以分别设置视频壁纸、场景视频纹理和场景图片的全局默认值，三项初始均为关闭。
+在“设置 → 回放”中，视频壁纸、场景视频纹理和场景图片各有独立的方案下拉框，默认均为“关闭”。选好方案后，下方会显示相应的配置项。也可以在壁纸属性面板中为当前显示器上的这张壁纸单独设置，选择“跟随全局”即可恢复默认设置。
 
-[Anime4K](https://github.com/bloc97/Anime4K) 的 S 和 M 档只在宽、高都放大超过 20% 时执行 ×2 超分。S 的 GPU 开销较低。视频壁纸、场景视频纹理和场景图片都可以选择两种修复模式。
+| 方案 | 配置项 |
+| --- | --- |
+| [Anime4K](https://github.com/bloc97/Anime4K/blob/master/md/GLSL_Instructions_Advanced.md) | Mode A、Mode B、Mode C、Mode A+A、Mode B+B、Mode C+A，每种模式都可选 Fast 或 HQ。 |
+| [ArtCNN](https://github.com/Artoriuz/ArtCNN) | C4F16、C4F16 DS、C4F32。 |
+| [CuNNy2](https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained) | veryfast-NVL、faster-NVL、fast-NVL、3x12-NVL、4x12-NVL、4x16-NVL、4x24-NVL、4x32-NVL、8x32-NVL。 |
+| [FSR 1](https://gpuopen.com/fidelityfx-superresolution/) | EASU 或 EASU + RCAS。RCAS 可选 1.0、0.5 或 0.2 stops，数值越小，锐化越强。 |
+| [NIS](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | 锐度可选 0%、20%、50% 或 80%。 |
 
-- 轻度修复使用 Restore CNN Soft M，适合希望保留柔和边缘的画面。
-- 标准修复使用 Restore CNN M，线条更突出。
+Anime4K 沿用官方 Fast 和 HQ 的着色器组合与放大条件。ArtCNN 和 CuNNy2 固定按 2 倍重建。FSR 1 和 NIS 在每个方向按 1 至 2 倍处理，剩余缩放和裁剪由渲染器完成。
 
-两种模式都在原始分辨率下修复画面。达到放大条件后，再执行 Upscale CNN M ×2。原尺寸或缩小时只做修复。视频每个新帧都需要处理。静态图片在来源、档位和放大条件不变时只处理一次，随后释放中间显存并复用处理后的纹理。
+原先保存的 S、M、轻度修复、标准修复依次对应 Mode C (Fast)、Mode C (HQ)、Mode B (Fast)、Mode A (Fast)。
+
+视频按新帧处理。静态图片在来源、预设和目标尺寸不变时只处理一次，随后释放中间显存并复用处理后的纹理。
 
 壁纸属性面板会分别显示视频和图片的实际处理方式。Vivid 分带计算并复用显存。显存不足时会尝试更窄的分带。若仍无法执行所选模型，受影响的纹理会保留原画，面板会显示原因。
 

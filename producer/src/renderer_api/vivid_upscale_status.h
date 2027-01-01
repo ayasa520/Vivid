@@ -3,6 +3,9 @@
 
 #include <glib.h>
 
+/* Persisted preset IDs are shared by the daemon and both renderer workers. */
+#define VIVID_UPSCALE_MODE_MAX 32
+
 /* A frame may contain both native-size and enlarged bindings of one texture.
  * A nonzero Vulkan result indicates that a source kept its original pixels. */
 typedef struct

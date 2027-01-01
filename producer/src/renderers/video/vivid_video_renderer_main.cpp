@@ -81,7 +81,8 @@ bool apply_settings_json(VideoWorker* worker, const char* json, GError** error)
     int content_fit = worker->content_fit;
     bool looping = worker->looping;
     if (!json_int_member(object, "fps", fps) ||
-        !json_int_member(object, "video-upscale", upscale) || upscale < 0 || upscale > 4 ||
+        !json_int_member(object, "video-upscale", upscale) ||
+        upscale < 0 || upscale > VIVID_UPSCALE_MODE_MAX ||
         !json_int_member(object, "content-fit", content_fit) ||
         !json_bool_member(object, "loop", looping) ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3) {

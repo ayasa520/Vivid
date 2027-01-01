@@ -127,7 +127,8 @@ bool apply_settings_json(SceneWorker* worker,
         !json_int_member(object, "gfx-texture-resolution", gfx_texture_resolution) ||
         !json_int_member(object, "scene-video-upscale", video_upscale) ||
         !json_int_member(object, "scene-image-upscale", image_upscale) ||
-        video_upscale < 0 || video_upscale > 4 || image_upscale < 0 || image_upscale > 4 ||
+        video_upscale < 0 || video_upscale > VIVID_UPSCALE_MODE_MAX ||
+        image_upscale < 0 || image_upscale > VIVID_UPSCALE_MODE_MAX ||
         fps < 5 || fps > 240 || content_fit < 1 || content_fit > 3 ||
         gfx_volumetrics < 0 || gfx_volumetrics > 4 ||
         gfx_shadows < 0 || gfx_shadows > 4 ||

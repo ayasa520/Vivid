@@ -1,3 +1,5 @@
+import {upscaleLabel} from './upscale.mjs';
+
 export const reportEmail = 'ayasa0520@gmail.com';
 const issueUrl = 'https://github.com/ayasa520/Vivid/issues/new';
 
@@ -100,7 +102,8 @@ export function wallpaperDiagnostics({project, environment, state, displayKey, e
       continue;
     const kind = key.includes('image') ? 'image' : 'video';
     const status = upscale?.projectPath === project.path && upscale[kind];
-    add(key, `mode=${mode}`, status?.mode === mode && status.error && `error=${status.error}`);
+    add(key, `mode=${mode}`, upscaleLabel(mode),
+      status?.mode === mode && status.error && `error=${status.error}`);
   }
   return lines.join('\n');
 }

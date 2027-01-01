@@ -1757,6 +1757,36 @@ h2 {
   font-size: 13px;
 }
 
+.setting-row.upscale-setting {
+  align-items: start;
+}
+
+.upscale-setting .setting-label {
+  padding-top: 7px;
+}
+
+.upscale-controls,
+.upscale-details:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  width: 100%;
+}
+
+.upscale-details label {
+  display: grid;
+  grid-template-columns: minmax(42px, max-content) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.upscale-details label > span {
+  color: var(--text-2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .upscale-setting .custom-select-trigger-text,
 .playback-controls .custom-select-trigger-text {
   white-space: normal;

@@ -52,6 +52,7 @@ test('scope a scene report to one display and keep the failure reason without pr
   assert.match(diagnostics, /reflections=false/);
   assert.match(diagnostics, /scene-image-upscale: mode=0/);
   assert.match(diagnostics, /scene-video-upscale: mode=3/);
+  assert.match(diagnostics, /Anime4K Mode B \(Fast\)/);
   assert.doesNotMatch(diagnostics, /private|monitor|home|My scene|3840|error=-2|with spaces/);
 });
 
