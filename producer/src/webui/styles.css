@@ -1759,18 +1759,28 @@ h2 {
 
 .setting-list[data-section="playback"],
 .playback-controls {
+  --upscale-caption-width: 80px;
+  --upscale-field-gap: 6px;
   container-type: inline-size;
 }
 
-.setting-row.upscale-setting {
-  grid-template-columns: minmax(132px, 1fr) minmax(285px, 59%);
-  align-items: start;
-  gap: 15px;
-  padding: 10px 0 16px;
+.setting-list[data-section="playback"]:lang(zh),
+.playback-controls:lang(zh) {
+  --upscale-caption-width: 61px;
 }
 
-.upscale-setting .setting-label {
-  padding-top: 8px;
+@media (min-width: 761px) {
+  .setting-row.upscale-setting {
+    grid-template-columns: minmax(0, 1fr)
+      calc(var(--upscale-caption-width) + var(--upscale-field-gap) + var(--setting-control-width));
+    align-items: start;
+  }
+
+  .upscale-setting .setting-label {
+    display: flex;
+    align-items: center;
+    min-height: 35px;
+  }
 }
 
 .upscale-setting .setting-name,
@@ -1800,14 +1810,10 @@ h2 {
 
 .upscale-field {
   display: grid;
-  grid-template-columns: 80px minmax(0, 1fr);
+  grid-template-columns: var(--upscale-caption-width) minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
+  gap: var(--upscale-field-gap);
   font-size: 14px;
-}
-
-.upscale-field:lang(zh) {
-  grid-template-columns: 61px minmax(0, 1fr);
 }
 
 .upscale-field > span {
@@ -1815,7 +1821,7 @@ h2 {
   font-size: 13px;
 }
 
-.upscale-field .custom-select-trigger {
+.playback-controls .upscale-field .custom-select-trigger {
   min-height: 38px;
 }
 
@@ -1861,24 +1867,14 @@ h2 {
 }
 
 @container (max-width: 510px) {
-  .setting-row.upscale-setting {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-    padding: 6px 0 12px;
-  }
-
-  .upscale-setting .setting-label {
-    padding-top: 0;
-  }
-
-  .upscale-field:lang(zh) {
-    grid-template-columns: 54px minmax(0, 1fr);
+  .playback-controls .upscale-field:lang(zh) {
+    --upscale-caption-width: 54px;
   }
 }
 
 @container (max-width: 310px) {
-  .upscale-field:lang(zh) {
-    grid-template-columns: 47px minmax(0, 1fr);
+  .playback-controls .upscale-field:lang(zh) {
+    --upscale-caption-width: 47px;
   }
 
   .upscale-field .custom-select-trigger {
@@ -2545,11 +2541,15 @@ h2 {
 
 .reset-defaults {
   display: grid;
-  justify-items: start;
+  align-items: center;
   gap: 10px;
   margin-top: 12px;
   border-top: 1px solid var(--border);
   padding-top: 8px;
+}
+
+.reset-defaults .setting-note {
+  margin: 0;
 }
 
 .setting-list {
@@ -2591,8 +2591,10 @@ h2 {
   justify-self: stretch;
 }
 
-.setting-row {
-  grid-template-columns: minmax(0, 1fr) minmax(140px, 44%);
+.setting-row,
+.reset-defaults {
+  --setting-control-width: 44%;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, var(--setting-control-width));
 }
 
 /* State details (developer section) */
@@ -3069,7 +3071,9 @@ pre {
   }
 
   .property-row,
-  .setting-row {
+  .setting-row,
+  .reset-defaults,
+  .upscale-setting .upscale-field {
     grid-template-columns: 1fr;
   }
 
