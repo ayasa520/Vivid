@@ -208,7 +208,8 @@ flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
 
 ## 构建
 
-Producer 的构建产物位于 `producer/.build`。编译超分着色器需要 Python 3 和 `glslangValidator` 或 `glslang`。
+Producer 的构建产物位于 `producer/.build`。编译超分着色器需要 Python 3 和着色器编译器。
+构建时优先使用支持 `-Os` 的 `glslangValidator` 或 `glslang`，不可用时改用 `glslc`。
 
 ### AppImage
 
@@ -226,6 +227,8 @@ tools/vivid.sh build appimage
 如果发行版缺少 GStreamer 的 `nvcodec` 插件，脚本会用对应版本的上游源码编译该插件。
 
 ### Flatpak
+
+Flatpak 使用 `org.gnome.Sdk//51` 构建，运行时为 `org.gnome.Platform//51`。
 
 ```sh
 tools/vivid.sh flatpak prefetch
@@ -267,7 +270,14 @@ tools/vivid.sh build direct-run
 tools/vivid.sh direct-run run
 ```
 
-Direct-run 产物位于 `producer/.build/direct-run`。
+默认的 Debug 构建产物位于 `producer/.build/direct-run`。如需单独构建原生 Release 版，
+请在构建和启动时指定同一个输出目录。
+
+```sh
+release_dir="$PWD/producer/.build/direct-run-release"
+VIVID_CMAKE_BUILD_TYPE=Release VIVID_DIRECT_RUN_BUILD_DIR="$release_dir" tools/vivid.sh build direct-run
+VIVID_DIRECT_RUN_BUILD_DIR="$release_dir" tools/vivid.sh direct-run run
+```
 
 构建视频和场景渲染器时，CMake 会在 `Video decoding` 一行列出已启用的解码方式。
 NVDEC 需要 `gstreamer-cuda-1.0` 1.26 及以上版本和 `ffnvcodec` 12.0 及以上版本。

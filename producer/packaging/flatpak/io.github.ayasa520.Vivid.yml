@@ -7,7 +7,7 @@
 # @VIVID_TEMPLATE_COMMENT_END@
 app-id: io.github.ayasa520.Vivid
 runtime: org.gnome.Platform
-runtime-version: "49"
+runtime-version: "51"
 sdk: org.gnome.Sdk
 command: vivid
 

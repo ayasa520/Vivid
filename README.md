@@ -269,7 +269,9 @@ the update after publication. Vivid leaves driver and extension management to th
 
 ## Build
 
-Producer build artifacts are written under `producer/.build`. Building the upscale shaders requires Python 3 and `glslangValidator` or `glslang`.
+Producer build artifacts are written under `producer/.build`. Building the
+upscale shaders requires Python 3 and a shader compiler. The build uses
+`glslangValidator` or `glslang` with `-Os` support and falls back to `glslc`.
 
 ### AppImage
 
@@ -288,6 +290,8 @@ and DwarFS. When the distribution omits the GStreamer `nvcodec` plugin, the
 build compiles it from the matching upstream release.
 
 ### Flatpak
+
+The Flatpak build uses `org.gnome.Sdk//51` and targets `org.gnome.Platform//51`.
 
 ```sh
 tools/vivid.sh flatpak prefetch
@@ -329,7 +333,14 @@ tools/vivid.sh build direct-run
 tools/vivid.sh direct-run run
 ```
 
-Direct-run artifacts stay in `producer/.build/direct-run`.
+The default Debug build uses `producer/.build/direct-run`. To keep a separate
+native Release build, use the same output directory for both commands.
+
+```sh
+release_dir="$PWD/producer/.build/direct-run-release"
+VIVID_CMAKE_BUILD_TYPE=Release VIVID_DIRECT_RUN_BUILD_DIR="$release_dir" tools/vivid.sh build direct-run
+VIVID_DIRECT_RUN_BUILD_DIR="$release_dir" tools/vivid.sh direct-run run
+```
 
 The video and scene builds detect hardware decoders independently of the
 software path. NVDEC needs `gstreamer-cuda-1.0` 1.26+ and `ffnvcodec` 12.0+
