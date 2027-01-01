@@ -422,8 +422,8 @@ def validate_wallpaper_override(action, project_type, key, value):
         allowed = {"video": (VIDEO_UPSCALE,), "scene": (SCENE_IMAGE_UPSCALE, SCENE_VIDEO_UPSCALE)}
         if key not in allowed.get(project_type, ()):
             raise ValueError("Invalid upscaling preference")
-        if value is not None and (type(value) is not int or not 0 <= value <= 32):
-            raise ValueError("Upscaling must be null or an integer from 0 to 32")
+        if value is not None and (type(value) is not int or not 0 <= value <= 41):
+            raise ValueError("Upscaling must be null or an integer from 0 to 41")
         return
     if key not in (CONTENT_FIT, MUTE, VOLUME):
         raise ValueError("Invalid wallpaper playback preference")

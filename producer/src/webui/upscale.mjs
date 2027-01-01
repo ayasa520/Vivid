@@ -27,11 +27,21 @@ const presets = [
   [30, 'CuNNy2', {model: '4x24-NVL'}],
   [31, 'CuNNy2', {model: '4x32-NVL'}],
   [32, 'CuNNy2', {model: '8x32-NVL'}],
+  [33, 'CuNNy DS', {model: 'faster-DS'}],
+  [34, 'CuNNy DS', {model: 'fast-DS'}],
+  [35, 'CuNNy DS', {model: '2x12-DS'}],
+  [36, 'CuNNy DS', {model: '3x12-DS'}],
+  [37, 'CuNNy DS', {model: '4x12-DS'}],
+  [38, 'CuNNy DS', {model: '4x16-DS'}],
+  [39, 'CuNNy DS', {model: '4x24-DS'}],
+  [40, 'CuNNy DS', {model: '4x32-DS'}],
+  [41, 'CuNNy DS', {model: '8x32-DS'}],
 ].map(([id, scheme, fields]) => ({id, scheme, fields}));
 
 const byId = new Map(presets.map(preset => [preset.id, preset]));
 export const upscaleSchemes = new Map([
-  ['Off', 0], ['Anime4K', 1], ['ArtCNN', 13], ['CuNNy2', 27], ['FSR 1', 16], ['NIS', 21],
+  ['Off', 0], ['Anime4K', 1], ['ArtCNN', 13], ['CuNNy2', 27], ['CuNNy DS', 36],
+  ['FSR 1', 16], ['NIS', 21],
 ]);
 
 export function upscalePreset(id) {
@@ -44,6 +54,8 @@ export function upscaleLabel(id) {
     return `${scheme} ${fields.mode} (${fields.quality})`;
   if (fields.stops)
     return `${scheme} ${fields.filter} (${fields.stops} stops)`;
+  if (scheme === 'CuNNy DS')
+    return `CuNNy ${fields.model}`;
   return [scheme, ...Object.values(fields)].join(' ');
 }
 

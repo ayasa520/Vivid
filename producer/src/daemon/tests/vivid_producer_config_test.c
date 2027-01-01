@@ -124,23 +124,23 @@ test_upscale_preferences(void)
     /* All three settings persist independently. A wallpaper can override
      * both scene sources without changing the global video preset. */
     g_autoptr(JsonNode) presets = json_from_string(
-        "{\"video-upscale\":27,\"scene-video-upscale\":16,\"scene-image-upscale\":15,"
+        "{\"video-upscale\":39,\"scene-video-upscale\":16,\"scene-image-upscale\":15,"
         "\"per-output-projects\":{\"DP-1\":{\"project-path\":\"one\",\"saved-projects\":{"
-        "\"one\":{\"scene-video-upscale\":26,\"scene-image-upscale\":32}}}}}", NULL);
+        "\"one\":{\"scene-video-upscale\":33,\"scene-image-upscale\":41}}}}}", NULL);
     g_assert_true(vivid_producer_config_apply_control(
         &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(presets), &changes, NULL));
     g_assert_false(changes.rebind_outputs);
     g_assert_true(vivid_producer_config_save(&config));
     vivid_producer_config_reset_defaults(&config);
     g_assert_true(vivid_producer_config_load(&config));
-    g_assert_cmpint(config.video_upscale, ==, 27);
+    g_assert_cmpint(config.video_upscale, ==, 39);
     g_assert_cmpint(config.scene_video_upscale, ==, 16);
     g_assert_cmpint(config.scene_image_upscale, ==, 15);
     route = config;
     vivid_display_prefs_apply_settings(vivid_producer_config_display_prefs(&config, "DP-1"), &route);
-    g_assert_cmpint(route.video_upscale, ==, 27);
-    g_assert_cmpint(route.scene_video_upscale, ==, 26);
-    g_assert_cmpint(route.scene_image_upscale, ==, 32);
+    g_assert_cmpint(route.video_upscale, ==, 39);
+    g_assert_cmpint(route.scene_video_upscale, ==, 33);
+    g_assert_cmpint(route.scene_image_upscale, ==, 41);
     vivid_producer_config_clear(&config);
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(root), ==, 0);

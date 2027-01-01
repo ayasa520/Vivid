@@ -58,8 +58,8 @@ class CaptureSettingsTest(unittest.TestCase):
             self.assertEqual(saved, {"tint": "1 0 0"})
 
             args, _, _ = parse_capture_inputs(
-                build_parser(), cli + ["--image-upscale", "32", "--video-upscale", "27"])
-            self.assertEqual((args.image_upscale, args.video_upscale), (32, 27))
+                build_parser(), cli + ["--image-upscale", "41", "--video-upscale", "36"])
+            self.assertEqual((args.image_upscale, args.video_upscale), (41, 36))
 
             args, _, saved = parse_capture_inputs(build_parser(), cli + ["--project", "/current"])
             self.assertEqual((args.project, args.image_upscale, args.video_upscale), ("/current", 0, 0))

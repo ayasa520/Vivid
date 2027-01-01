@@ -66,12 +66,11 @@ Vivid 会尝试软件解码。渲染仍需设备支持 Vulkan 和 DMA-BUF。
 | [Anime4K](https://github.com/bloc97/Anime4K/blob/master/md/GLSL_Instructions_Advanced.md) | Mode A、Mode B、Mode C、Mode A+A、Mode B+B、Mode C+A，每种模式都可选 Fast 或 HQ。 |
 | [ArtCNN](https://github.com/Artoriuz/ArtCNN) | C4F16、C4F16 DS、C4F32。 |
 | [CuNNy2](https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained) | veryfast-NVL、faster-NVL、fast-NVL、3x12-NVL、4x12-NVL、4x16-NVL、4x24-NVL、4x32-NVL、8x32-NVL。 |
+| [CuNNy DS](https://github.com/funnyplanter/CuNNy/tree/906031b/mpv/ds) | faster-DS、fast-DS、2x12-DS、3x12-DS、4x12-DS、4x16-DS、4x24-DS、4x32-DS、8x32-DS。 |
 | [FSR 1](https://gpuopen.com/fidelityfx-superresolution/) | EASU 或 EASU + RCAS。RCAS 可选 1.0、0.5 或 0.2 stops，数值越小，锐化越强。 |
 | [NIS](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | 锐度可选 0%、20%、50% 或 80%。 |
 
-Anime4K 沿用官方 Fast 和 HQ 的着色器组合与放大条件。ArtCNN 和 CuNNy2 固定按 2 倍重建。FSR 1 和 NIS 在每个方向按 1 至 2 倍处理，剩余缩放和裁剪由渲染器完成。
-
-原先保存的 S、M、轻度修复、标准修复依次对应 Mode C (Fast)、Mode C (HQ)、Mode B (Fast)、Mode A (Fast)。
+Anime4K 沿用官方 Fast 和 HQ 的着色器组合与放大条件。ArtCNN、CuNNy2 和 CuNNy DS 固定按 2 倍重建。CuNNy DS 在重建时对亮度通道降噪和锐化。FSR 1 和 NIS 在每个方向按 1 至 2 倍处理，剩余缩放和裁剪由渲染器完成。
 
 视频按新帧处理。静态图片在来源、预设和目标尺寸不变时只处理一次，随后释放中间显存并复用处理后的纹理。
 

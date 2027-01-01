@@ -77,15 +77,14 @@ you can override any of these settings for the selected display or choose
 | [Anime4K](https://github.com/bloc97/Anime4K/blob/master/md/GLSL_Instructions_Advanced.md) | Mode A, Mode B, Mode C, Mode A+A, Mode B+B or Mode C+A. Each has Fast and HQ variants. |
 | [ArtCNN](https://github.com/Artoriuz/ArtCNN) | C4F16, C4F16 DS or C4F32. |
 | [CuNNy2](https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained) | veryfast-NVL, faster-NVL, fast-NVL, 3x12-NVL, 4x12-NVL, 4x16-NVL, 4x24-NVL, 4x32-NVL or 8x32-NVL. |
+| [CuNNy DS](https://github.com/funnyplanter/CuNNy/tree/906031b/mpv/ds) | faster-DS, fast-DS, 2x12-DS, 3x12-DS, 4x12-DS, 4x16-DS, 4x24-DS, 4x32-DS or 8x32-DS. |
 | [FSR 1](https://gpuopen.com/fidelityfx-superresolution/) | EASU or EASU + RCAS. Lower RCAS values sharpen more strongly (1.0, 0.5 or 0.2 stops). |
 | [NIS](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | Sharpness of 0%, 20%, 50% or 80%. |
 
 Anime4K follows the upstream Fast and HQ shader sequences and their scaling
-conditions. ArtCNN and CuNNy2 reconstruct at 2×. FSR 1 and NIS process each
+conditions. ArtCNN, CuNNy2 and CuNNy DS reconstruct at 2×. The DS models
+denoise and sharpen luma during reconstruction. FSR 1 and NIS process each
 axis from 1× to 2×. The renderer handles any remaining resize and crop.
-
-Previously saved S, M, Soft restore and Standard restore settings now select
-Mode C (Fast), Mode C (HQ), Mode B (Fast) and Mode A (Fast), respectively.
 
 Videos are processed on each new frame. Static images are processed once per
 source, preset and target size. Vivid then releases the temporary GPU buffers

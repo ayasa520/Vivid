@@ -191,7 +191,7 @@ class WallpaperSettingsTest(unittest.TestCase):
         request["value"] = None
         reset = webui.wallpaper_update_patch("upscale", request, {**state, "global": patch})
         self.assertEqual(reset[key]["panel"]["saved-projects"]["/lake"], original)
-        for value in (True, -1, 33, "S"):
+        for value in (True, -1, 42, "S"):
             with self.assertRaises(ValueError):
                 webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
         with self.assertRaises(ValueError):
@@ -255,11 +255,11 @@ class WallpaperSettingsTest(unittest.TestCase):
                           ("scene", "scene-image-upscale")):
             request = {"displayKey": "panel", "projectPath": "/lake", "projectType": kind,
                        "key": key}
-            for value in range(33):
+            for value in range(42):
                 patch = webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
                 saved = patch[webui.PER_OUTPUT_PROJECTS]["panel"]["saved-projects"]["/lake"]
                 self.assertEqual(saved[key], value)
-            for value in (True, -1, 33, "3", 3.0):
+            for value in (True, -1, 42, "3", 3.0):
                 with self.assertRaises(ValueError):
                     webui.wallpaper_update_patch("upscale", {**request, "value": value}, state)
 

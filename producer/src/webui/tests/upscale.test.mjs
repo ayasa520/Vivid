@@ -19,7 +19,7 @@ test('all renderer presets are reachable and each editor field round-trips its I
       }
     }
   }
-  assert.deepEqual([...visited].sort((a, b) => a - b), Array.from({length: 33}, (_, i) => i));
+  assert.deepEqual([...visited].sort((a, b) => a - b), Array.from({length: 42}, (_, i) => i));
   assert.equal(new Set(Array.from(visited, upscaleLabel)).size, visited.size);
 });
 
@@ -59,4 +59,17 @@ test('CuNNy2 exposes all NVL models without changing the saved NIS IDs', () => {
     'veryfast-NVL', 'faster-NVL', 'fast-NVL', '3x12-NVL', '4x12-NVL',
     '4x16-NVL', '4x24-NVL', '4x32-NVL', '8x32-NVL',
   ]);
+});
+
+test('CuNNy DS offers the nine luma models separately from NVL', () => {
+  const id = upscaleSchemes.get('CuNNy DS');
+  assert.equal(upscaleLabel(id), 'CuNNy 3x12-DS');
+  const [field] = upscaleFields(id);
+  assert.equal(field.key, 'model');
+  assert.deepEqual([...field.choices.keys()], [
+    'faster-DS', 'fast-DS', '2x12-DS', '3x12-DS', '4x12-DS',
+    '4x16-DS', '4x24-DS', '4x32-DS', '8x32-DS',
+  ]);
+  assert.equal(upscaleLabel(32), 'CuNNy2 8x32-NVL');
+  assert.equal(upscaleLabel(41), 'CuNNy 8x32-DS');
 });
