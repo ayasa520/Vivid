@@ -12,12 +12,12 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
 
-import * as Logger from '../logger.js';
-
-const logger = new Logger.Logger('roundedCorners');
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 // This shader is copied from Mutter project.
 // See <https://gitlab.gnome.org/GNOME/mutter/-/blob/main/src/compositor/meta-background-content.c>.
@@ -77,43 +77,101 @@ const fragmentShaderCode = [
     'cogl_color_out *= rounded_rect_coverage (texture_coord);                 \n',
 ].join('');
 
-// A naive pipeline that just updates uniforms.
-export const RoundedCornersEffect = GObject.registerClass(
-    class RoundedCornersEffect extends Shell.GLSLEffect {
-        vfunc_build_pipeline() {
-            this.add_glsl_snippet(
-                Shell.SnippetHook.FRAGMENT,
-                fragmentShaderDeclarations,
-                fragmentShaderCode,
-                false
-            );
+// Shell 51 moved snippet-based effects to Clutter. Older Shell releases
+// build a pipeline themselves and expose the hook enum in Shell or Cogl.
+const RoundedCornersEffect = GObject.registerClass(
+    {GTypeName: 'VividWallpaperRoundedCornersEffect'},
+    Clutter.ShaderEffect.new_with_snippet
+        ? class extends Clutter.ShaderEffect {
+            vfunc_get_static_snippet() {
+                return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT,
+                    fragmentShaderDeclarations, fragmentShaderCode);
+            }
         }
-
-        setBounds(bounds) {
-            logger.debug('bounds:', ...bounds);
-            this.set_uniform_float(
-                this.get_uniform_location('bounds'),
-                4,
-                bounds
-            );
+        : class extends Shell.GLSLEffect {
+            vfunc_build_pipeline() {
+                this.add_glsl_snippet((Shell.SnippetHook ?? Cogl.SnippetHook).FRAGMENT,
+                    fragmentShaderDeclarations, fragmentShaderCode, false);
+            }
         }
-
-        setClipRadius(clipRadius) {
-            logger.debug('clipRadius:', clipRadius);
-            this.set_uniform_float(
-                this.get_uniform_location('clip_radius'),
-                1,
-                [clipRadius]
-            );
-        }
-
-        setPixelStep(pixelStep) {
-            logger.debug('pixelStep:', ...pixelStep);
-            this.set_uniform_float(
-                this.get_uniform_location('pixel_step'),
-                2,
-                pixelStep
-            );
-        }
-    }
 );
+
+/**
+ * Shell addresses uniforms by location, Clutter by name.
+ *
+ * @param {Clutter.OffscreenEffect} effect - The active clipping effect
+ * @param {string} name - Shader uniform name
+ * @param {number[]} values - Components of the uniform
+ */
+function setUniform(effect, name, values) {
+    const uniform = effect.get_uniform_location?.(name) ?? name;
+    effect.set_uniform_float(uniform, values.length, values);
+}
+
+/**
+ * Follow the background content's animated clip. Mutter only rounds the
+ * content itself, so its live wallpaper child needs the same mask.
+ *
+ * @param {Meta.BackgroundActor} backgroundActor - Shell's background for this monitor
+ * @param {Clutter.Actor} wallpaper - The widget containing the helper clone
+ */
+export function bindRoundedCorners(backgroundActor, wallpaper) {
+    const {content, monitor: monitorIndex} = backgroundActor;
+    let effect = null;
+
+    const updateBounds = () => {
+        if (!effect)
+            return;
+
+        const monitor = Main.layoutManager.monitors[monitorIndex];
+        const {width, height} = wallpaper;
+        if (!monitor || !width || !height)
+            return;
+
+        // The clone spans the full monitor, but panels and docks can inset
+        // the visible work area on any side. Use the same monitor pixels as
+        // the background content, including on fractionally scaled outputs.
+        const area = Main.layoutManager.getWorkAreaForMonitor(monitorIndex);
+        const scale = monitor.geometry_scale;
+        const sx = monitor.width * scale / width;
+        const sy = monitor.height * scale / height;
+
+        // ClutterOffscreenEffect pads an integral actor allocation by two
+        // units at the top/left and one at the bottom/right. Its texture
+        // coordinates include this border even though the clone does not.
+        const x = (area.x - monitor.x) * scale + 2 * sx;
+        const y = (area.y - monitor.y) * scale + 2 * sy;
+        setUniform(effect, 'pixel_step', [1 / ((width + 3) * sx), 1 / ((height + 3) * sy)]);
+        setUniform(effect, 'bounds', [x, y, x + area.width * scale, y + area.height * scale]);
+        effect.queue_repaint();
+    };
+
+    const updateRadius = () => {
+        const radius = content.rounded_clip_radius;
+        const monitor = Main.layoutManager.monitors[monitorIndex];
+        if (!radius || !monitor) {
+            if (effect) {
+                wallpaper.remove_effect(effect);
+                wallpaper.clip_to_allocation = false;
+                effect = null;
+            }
+            return;
+        }
+
+        if (!effect) {
+            // Older Clutter versions include the full-size clone source in
+            // the paint volume unless it is clipped to the preview allocation.
+            wallpaper.clip_to_allocation = true;
+            effect = new RoundedCornersEffect();
+            wallpaper.add_effect(effect);
+            updateBounds();
+        }
+        setUniform(effect, 'clip_radius', [radius * monitor.geometry_scale]);
+        effect.queue_repaint();
+    };
+
+    wallpaper.connect('notify::allocation', updateBounds);
+    global.display.connectObject('workareas-changed', updateBounds, wallpaper);
+    content.connectObject('notify::rounded-clip-radius', updateRadius, wallpaper);
+    updateRadius();
+}

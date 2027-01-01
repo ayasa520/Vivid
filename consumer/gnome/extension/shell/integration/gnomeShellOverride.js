@@ -15,22 +15,19 @@
 
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
-import St from 'gi://St';
 
 import {InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
 import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThumbnail.js';
-import * as Util from 'resource:///org/gnome/shell/misc/util.js';
 
 import * as Logger from '../logger.js';
 import * as Wallpaper from '../ui/wallpaper.js';
+import {bindRoundedCorners} from './roundedCornersEffect.js';
 
 const logger = new Logger.Logger();
 
-// Ref: https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/main/js/ui/workspace.js
-const BACKGROUND_CORNER_RADIUS_PIXELS = 30;
 const isHelperWindow = window => window?.title?.startsWith(Wallpaper.TITLE_PREFIX);
 
 function appLabel(app) {
@@ -66,8 +63,8 @@ export class GnomeShellOverride {
         });
 
         /**
-         * WorkspaceBackground has its own bgManager,
-         * we have to recreate it to use our actors, so it can set radius to our actor.
+         * Each WorkspaceBackground has its own background manager. Rebuild
+         * the views so existing workspaces also pick up the wallpaper actors.
          *
          * Shell calls into other overview/dock extensions while rebuilding
          * workspaces. During session shutdown, extension disable, or dash-to-dock
@@ -108,16 +105,16 @@ export class GnomeShellOverride {
                 return function () {
                     const backgroundActor = originalMethod.call(this);
 
-                    // We need to pass radius to actors, so save a ref in bgManager.
-                    this.videoActor = new Wallpaper.LiveWallpaper(
+                    const wallpaper = new Wallpaper.LiveWallpaper(
                         backgroundActor,
                         thisRef._extension.displayHelper
                     );
-                    thisRef._wallpaperActors.add(this.videoActor);
+                    thisRef._wallpaperActors.add(wallpaper);
 
-                    this.videoActor.connect('destroy', actor => {
+                    wallpaper.connect('destroy', actor => {
                         thisRef._wallpaperActors.delete(actor);
                     });
+                    bindRoundedCorners(backgroundActor, wallpaper);
 
                     return backgroundActor;
                 };
@@ -243,26 +240,6 @@ export class GnomeShellOverride {
             'get_running',
             originalMethod => function () {
                 return originalMethod.call(this).filter(app => !shouldHideRunningApp(app));
-            }
-        );
-
-        /**
-         * Rounded corner
-         *
-         * Ref: https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/a6d35fdd2abd63d23c7a9d093645f760691539a0/js/ui/workspace.js#L1003-1022
-         */
-        this._injectionManager.overrideMethod(Workspace.WorkspaceBackground.prototype, '_updateBorderRadius',
-            // Don't call the orginal method, use our implementation of rounded corners instead.
-            _originalMethod => {
-                return function () {
-                    // The scale factor here is an integer, not the fractional scale factor.
-                    // Ref: https://gjs-docs.gnome.org/st13~13/st.themecontext#method-get_scale_factor
-                    const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
-                    const cornerRadius = scaleFactor * BACKGROUND_CORNER_RADIUS_PIXELS;
-
-                    const radius = Util.lerp(0, cornerRadius, this._stateAdjustment.value);
-                    this._bgManager.videoActor?.setRoundedClipRadius?.(radius);
-                };
             }
         );
 
