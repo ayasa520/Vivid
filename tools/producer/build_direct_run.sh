@@ -29,13 +29,15 @@ mkdir -p "${BUILD_DIR}"
 echo "==> Building Scene renderer worker for direct-run"
 SCENE_PRESET=release
 SCENE_BUILD_ARGS=(--target "${VIVID_SCENE_TARGET}")
-DAEMON_BUILD_TESTING=OFF
+VIDEO_BUILD_ARGS=(--target "${VIVID_VIDEO_TARGET}")
+BUILD_TESTING=OFF
 if [[ "${VIVID_CMAKE_BUILD_TYPE}" == Debug ]]; then
   SCENE_PRESET=debug
-  DAEMON_BUILD_TESTING=ON
+  BUILD_TESTING=ON
   # The Debug preset enables the capture library and the native test suites.
   # Build its default targets so new tests are included automatically.
   SCENE_BUILD_ARGS=()
+  VIDEO_BUILD_ARGS=()
 fi
 "${CMAKE_BIN}" -S "${VIVID_SCENE_SOURCE_DIR}" --preset "${SCENE_PRESET}" \
   -B "${SCENE_BUILD_DIR}" \
@@ -46,8 +48,10 @@ fi
 echo "==> Building Video renderer worker for direct-run"
 "${CMAKE_BIN}" -S "${VIVID_VIDEO_SOURCE_DIR}" \
   -B "${VIDEO_BUILD_DIR}" \
-  -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}"
-"${CMAKE_BIN}" --build "${VIDEO_BUILD_DIR}" --target "${VIVID_VIDEO_TARGET}" --parallel "${JOBS}" --verbose
+  -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}" \
+  -DBUILD_TESTING="${BUILD_TESTING}"
+"${CMAKE_BIN}" --build "${VIDEO_BUILD_DIR}" "${VIDEO_BUILD_ARGS[@]}" \
+  --parallel "${JOBS}" --verbose
 
 echo "==> Extracting the CEF binary distribution for the web backend"
 if [[ ! -f "${CEF_ARCHIVE}" ]]; then
@@ -114,7 +118,7 @@ echo "==> Building ${PRODUCER_BIN}"
 "${CMAKE_BIN}" -S "${VIVID_PRODUCER_DAEMON_DIR}" \
   -B "${DAEMON_BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}" \
-  -DBUILD_TESTING="${DAEMON_BUILD_TESTING}"
+  -DBUILD_TESTING="${BUILD_TESTING}"
 "${CMAKE_BIN}" --build "${DAEMON_BUILD_DIR}" --parallel "${JOBS}" --verbose
 "${CMAKE_BIN}" -E copy_if_different "${DAEMON_BUILD_DIR}/vivid-producer" "${PRODUCER_BIN}"
 

@@ -86,9 +86,16 @@ conditions. ArtCNN, CuNNy2 and CuNNy DS reconstruct at 2×. The DS models
 denoise and sharpen luma during reconstruction. FSR 1 and NIS process each
 axis from 1× to 2×. The renderer handles any remaining resize and crop.
 
-Videos are processed on each new frame. Static images are processed once per
-source, preset and target size. Vivid then releases the temporary GPU buffers
-and reuses the processed texture.
+Video wallpapers feed native frames to the selected filter. For fixed 2×
+models, Vivid uses Lanczos2 to reduce the reconstructed crop when both display
+dimensions fall between the original crop size and 2×. An exact match needs
+no further scaling. The fit mode still controls cropping and letterboxing.
+
+Scene video textures and images are sampled at the size of the drawn layer.
+Built-in color materials use Lanczos2 for small reductions and prefer mipmaps
+for larger ones. A video needs a new reconstruction only when a new frame
+arrives. Static layers can reuse the result after Vivid releases the temporary
+GPU buffers.
 
 The wallpaper inspector reports image and video processing separately. Vivid
 reuses GPU memory across horizontal bands and retries with narrower bands if
@@ -97,7 +104,7 @@ original pixels and displays the reason in the inspector.
 
 Scene image enhancement targets recognized primary color textures on orthographic
 image layers. For padded textures, only the visible area is processed.
-Masks, text, particles and render targets keep their
+Masks, text, particles and custom shaders keep their
 normal rendering paths. Reduced texture resolution disables static image enhancement.
 Choose High Quality under Texture resolution to keep it enabled.
 

@@ -572,14 +572,21 @@ run_tests() {
         echo "Skip: WebUI JavaScript tests require Node.js 18 or later" >&2
     fi
     local test_dir
-    for test_dir in "${VIVID_DIRECT_RUN_SCENE_BUILD_DIR}" "${VIVID_DIRECT_RUN_DAEMON_BUILD_DIR}"; do
+    local -a test_args
+    for test_dir in "${VIVID_DIRECT_RUN_SCENE_BUILD_DIR}" "${VIVID_DIRECT_RUN_VIDEO_BUILD_DIR}" \
+                    "${VIVID_DIRECT_RUN_DAEMON_BUILD_DIR}"; do
         if [[ ! -f "${test_dir}/CTestTestfile.cmake" ]]; then
             echo "Skip: no test manifest in ${test_dir} (run 'tools/vivid.sh build direct-run' first)" >&2
             failed=1
             continue
         fi
         echo "==> ctest ${test_dir}"
-        if ! ctest --test-dir "${test_dir}" --output-on-failure; then
+        test_args=()
+        if [[ "${test_dir}" == "${VIVID_DIRECT_RUN_VIDEO_BUILD_DIR}" ]]; then
+            # The scene suite already runs the shared decoder and Vulkan model tests.
+            test_args=(-R '^vivid_video_' --no-tests=error)
+        fi
+        if ! ctest --test-dir "${test_dir}" --output-on-failure "${test_args[@]}"; then
             failed=1
         fi
     done

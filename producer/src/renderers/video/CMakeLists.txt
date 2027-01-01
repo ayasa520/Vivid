@@ -62,3 +62,9 @@ set_target_properties(vivid-video-renderer PROPERTIES
   INSTALL_RPATH "$ORIGIN"
   BUILD_WITH_INSTALL_RPATH TRUE
 )
+
+if(BUILD_TESTING)
+  add_executable(vivid_video_upscale_plan_test tests/vivid_video_upscale_plan_test.cpp)
+  target_link_libraries(vivid_video_upscale_plan_test PRIVATE wpUpscale)
+  add_test(NAME vivid_video_upscale_plan COMMAND vivid_video_upscale_plan_test)
+endif()

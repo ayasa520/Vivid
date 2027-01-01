@@ -293,6 +293,7 @@ struct VividVideoVulkanBackend
         VideoFillMode fit;
         bool operator==(const UpscaleRequest&) const = default;
     } upscale_request {};
+    VkRect2D upscale_input {};
     std::shared_ptr<wallpaper::video::Upscale> upscale;
     VkResult upscale_error { VK_SUCCESS };
     bool prepare_upscale(uint32_t width, uint32_t height, VkFormat format, VideoFillMode fit);

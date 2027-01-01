@@ -6,6 +6,7 @@
  */
 
 #include "vivid_video_vulkan_backend.hpp"
+#include "vivid_video_upscale.hpp"
 #include "../../../../common/vivid_sync_file.h"
 #include "../../../../common/vivid_vulkan_sync.h"
 #include "Video/Decode.hpp"
@@ -310,6 +311,7 @@ VividVideoVulkanBackend::release_output()
     drain_decoder_inputs();
     upscale.reset();
     upscale_request = {};
+    upscale_input = {};
     upscale_error = VK_SUCCESS;
     release_staging_buffer();
     for (auto& image : images)
@@ -1326,18 +1328,23 @@ VividVideoVulkanBackend::prepare_upscale(uint32_t width, uint32_t height,
     using wallpaper::video::Upscale;
     const auto& target = in_progress_image();
     const auto r = compute_video_blit_regions(fit, width, height, target.width, target.height);
-    // Cover may crop on either axis. Prepare the complete decoded frame at
-    // the scale of the visible region and apply the crop during presentation.
-    const auto extent = Upscale::Target(upscale_mode, {width, height},
-        double(width) * r.draw_width / (r.src1.x - r.src0.x),
-        double(height) * r.draw_height / (r.src1.y - r.src0.y));
-    const bool enlarge = Upscale::Enlarges({width, height}, extent);
+    VkRect2D crop {
+        { r.src0.x, r.src0.y },
+        { static_cast<uint32_t>(r.src1.x - r.src0.x), static_cast<uint32_t>(r.src1.y - r.src0.y) }
+    };
+    const VkExtent2D draw { r.draw_width, r.draw_height };
+    const auto [input, extent] =
+        compute_video_upscale_plan(upscale_mode, { width, height }, crop, draw);
+    upscale_input = input;
+    crop.offset.x -= input.offset.x;
+    crop.offset.y -= input.offset.y;
+    const bool enlarge = Upscale::Enlarges(input.extent, extent);
     if (enlarge || Upscale::RunsAtNativeSize(upscale_mode)) {
         upscale_error = VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (target_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)
             upscale = Upscale::Create(transfer.gpu, device, transfer.queue_family, upscale_mode,
-                                      enlarge, { width, height }, format, upscale_error,
-                                      { .target = extent });
+                                      enlarge, input.extent, format, upscale_error,
+                                      { .target = extent, .crop = crop, .draw = draw });
         if (!upscale)
             return skip_upscale(upscale_error);
     }
@@ -1378,16 +1385,23 @@ VividVideoVulkanBackend::blit_upscaled(VkCommandBuffer cmd)
                                         upscale_request.height, target.width, target.height);
     upscale->Record(cmd);
     clear_bars(cmd, target, r);
-    // Express the existing whole-pixel crop in the actual sampling image.
-    const auto extent = upscale->Extent();
-    auto project = [](int32_t x, uint32_t size, uint32_t target_size) {
-        return static_cast<int32_t>((int64_t(x) * target_size + size / 2) / size);
-    };
-    for (auto* p : {&r.src0, &r.src1}) {
-        p->x = project(p->x, upscale_request.width, extent.width);
-        p->y = project(p->y, upscale_request.height, extent.height);
+    if (upscale->Resolved() || upscale_input.extent.width != upscale_request.width ||
+        upscale_input.extent.height != upscale_request.height) {
+        // The upload or compute pass already selected the visible rectangle.
+        r.src0 = {};
+        r.src1 = { static_cast<int32_t>(r.draw_width), static_cast<int32_t>(r.draw_height), 1 };
+    } else {
+        // Express the existing whole-pixel crop in the actual sampling image.
+        const auto extent = upscale->Extent();
+        for (auto* p : {&r.src0, &r.src1}) {
+            p->x = project_video_edge(p->x, upscale_request.width, extent.width);
+            p->y = project_video_edge(p->y, upscale_request.height, extent.height);
+        }
     }
-    return blit_video_frame(*this, cmd, upscale->Output(), VK_FORMAT_R8G8B8A8_UNORM, r, true);
+    // Keep 1:1 transfers exact, including a crop of a larger reconstruction.
+    const bool resize = static_cast<uint32_t>(r.src1.x - r.src0.x) != r.draw_width ||
+                        static_cast<uint32_t>(r.src1.y - r.src0.y) != r.draw_height;
+    return blit_video_frame(*this, cmd, upscale->Output(), VK_FORMAT_R8G8B8A8_UNORM, r, resize);
 }
 
 VkResult
@@ -1680,10 +1694,17 @@ VividVideoVulkanBackend::submit_rgba_buffer(VkBuffer rgba_buffer, GstBuffer* cud
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                          from_cuda ? 1u : 0u, &cuda_to_transfer, 1, &acquire);
 
+    // Both software and CUDA write a full native RGBA frame before upscaling.
+    // A cropped upload starts at the selected pixel but retains that row pitch.
+    const auto rect = upscale ? upscale_input : VkRect2D { {}, { target.width, target.height } };
+    const uint32_t row_length = upscale ? upscale_request.width : target.width;
+    const auto first = static_cast<VkDeviceSize>(rect.offset.y) * row_length +
+                       static_cast<VkDeviceSize>(rect.offset.x);
     const VkBufferImageCopy copy {
+        .bufferOffset = first * 4,
+        .bufferRowLength = rect.extent.width == row_length ? 0u : row_length,
         .imageSubresource = kColorLayer,
-        .imageExtent = { upscale ? upscale_request.width : target.width,
-                         upscale ? upscale_request.height : target.height, 1 },
+        .imageExtent = { rect.extent.width, rect.extent.height, 1 },
     };
     vkCmdCopyBufferToImage(command_buffer, rgba_buffer,
                            upscale ? upscale->BeginUpload(command_buffer) : target.image,
@@ -1807,8 +1828,9 @@ VividVideoVulkanBackend::submit_imported_image(const VividVideoVulkanImportedIma
     if (upscale) {
         const VkImageCopy copy {
             .srcSubresource = kColorLayer,
+            .srcOffset = { upscale_input.offset.x, upscale_input.offset.y, 0 },
             .dstSubresource = kColorLayer,
-            .extent = { source.width, source.height, 1 },
+            .extent = { upscale_input.extent.width, upscale_input.extent.height, 1 },
         };
         vkCmdCopyImage(command_buffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        upscale->BeginUpload(command_buffer), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
