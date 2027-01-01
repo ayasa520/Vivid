@@ -38,10 +38,17 @@ typedef struct
     gint64  sent_usec;
 } ConsumerRelease;
 
+struct _VividFrameSlot
+{
+    gint busy;
+    gboolean retired;
+};
+
 struct _VividFrameDelivery
 {
     VividFrameQueue*           queue;
     VividProducerRenderer*     renderer;
+    VividFrameSlot*            slot;
     VividProducerRendererFrame frame;
     guint                      capacity;
     guint                      count;
@@ -62,6 +69,36 @@ typedef struct
 } DisplayedFrame;
 
 static VividFrameDelivery shutdown_marker;
+
+VividFrameSlot*
+vivid_frame_slot_new(void)
+{
+    return g_atomic_rc_box_new0(VividFrameSlot);
+}
+
+void
+vivid_frame_slot_retire(VividFrameSlot* slot)
+{
+    /* Only the main context retires slots and watches direct releases.
+     * A desktop may keep its final image until another wallpaper appears.
+     * That hold cannot invalidate the next pool's direct-import support. */
+    slot->retired = TRUE;
+    g_atomic_rc_box_release(slot);
+}
+
+gboolean
+vivid_frame_slot_available(const VividFrameSlot* slot)
+{
+    return !slot->retired && !g_atomic_int_get(&slot->busy);
+}
+
+void
+vivid_frame_delivery_track_slot(VividFrameDelivery* delivery, VividFrameSlot* slot)
+{
+    g_return_if_fail(!delivery->renderer && !delivery->slot && vivid_frame_slot_available(slot));
+    g_atomic_int_set(&slot->busy, TRUE);
+    delivery->slot = g_atomic_rc_box_acquire(slot);
+}
 
 static const gchar*
 drm_error(gint result)
@@ -217,6 +254,15 @@ vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame*
 }
 
 void
+vivid_frame_queue_trim(VividProducerRenderer* renderer, guint keep)
+{
+    VividProducerRendererFrame frame;
+    while (vivid_producer_renderer_pending_dmabuf_frame_count(renderer) > keep &&
+           vivid_producer_renderer_next_dmabuf_frame(renderer, &frame))
+        vivid_frame_discard(renderer, &frame);
+}
+
+void
 vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer)
 {
     /* A direct recipient may hold the oldest release point until it gets a
@@ -233,10 +279,7 @@ vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* 
             break;
         }
     }
-    VividProducerRendererFrame frame;
-    while (vivid_producer_renderer_pending_dmabuf_frame_count(renderer) > keep &&
-           vivid_producer_renderer_next_dmabuf_frame(renderer, &frame))
-        vivid_frame_discard(renderer, &frame);
+    vivid_frame_queue_trim(renderer, keep);
 }
 
 static void
@@ -248,6 +291,13 @@ complete_delivery(VividFrameDelivery* delivery, gboolean released)
         g_atomic_int_set(&delivery->failed, TRUE);
     if (!g_atomic_int_dec_and_test(&delivery->pending))
         return;
+    if (delivery->slot) {
+        /* The animation can finish while a display still owns a frame.
+         * Only this small token crosses threads, never the Vulkan device. */
+        if (!g_atomic_int_get(&delivery->failed))
+            g_atomic_int_set(&delivery->slot->busy, FALSE);
+        g_atomic_rc_box_release(delivery->slot);
+    }
     if (delivery->renderer) {
         /* A timeout or a malformed reply does not prove GPU completion.
          * Withhold the ordered point until the renderer's unbind barrier
@@ -382,12 +432,10 @@ display_released(gint fd, GIOCondition condition, gpointer data)
     } else {
         done = vivid_sync_file_check_signaled(displayed->completion_fd) == 0;
     }
-    if (!done && displayed->detached) {
-        /* The peer may have exited with its last reply endpoint open. The
-         * pool still needs retiring, but this is not a fallback decision
-         * for any other output sharing it. */
-        g_debug("VividProducer: output=%u disconnected before release of sequence=%"
-                G_GUINT64_FORMAT ", retiring pool",
+    const VividFrameSlot* slot = displayed->delivery->slot;
+    if (!done && (displayed->detached || (slot && slot->retired))) {
+        g_debug("VividProducer: output=%u retired before release of sequence=%"
+                G_GUINT64_FORMAT,
                 release->output_id, displayed->delivery->frame.sequence);
     } else if (!done) {
         g_hash_table_add(queue->direct_failures, GUINT_TO_POINTER(release->output_id));
@@ -581,7 +629,8 @@ vivid_frame_delivery_send(VividFrameDelivery* delivery,
     }
 
     const gboolean direct = relay_mode == VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT;
-    if (direct && (!delivery->renderer || !(queue->direct_release_caps & sync.release)))
+    if (direct && ((!delivery->renderer && !delivery->slot) ||
+                   !(queue->direct_release_caps & sync.release)))
         return FALSE;
     /* A direct delivery moves this token into its own main-context watch.
      * Only copies occupy the array submitted to the blocking reaper. */

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(vivid-producer-daemon LANGUAGES C)
+project(vivid-producer-daemon LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CTest)
@@ -18,6 +18,7 @@ set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_auto_policy.c
   vivid_frame_clock.c
   vivid_frame_delivery.c
+  vivid_wallpaper_transition.c
   vivid_json.c
   vivid_window_facts.c
   vivid_route_table.c
@@ -74,13 +75,42 @@ set(VIVID_PRODUCER_DAEMON_LIBS
   m
 )
 
+# Embed the transition kernel so the daemon can run from the same binary
+# in a development tree, an AppImage or the Flatpak sandbox.
+find_program(VIVID_GLSLANG NAMES glslangValidator glslang)
+if(VIVID_GLSLANG)
+  set(VIVID_SHADER_COMMAND "${VIVID_GLSLANG}" -V -x)
+else()
+  find_program(VIVID_GLSLC NAMES glslc REQUIRED)
+  set(VIVID_SHADER_COMMAND "${VIVID_GLSLC}" -mfmt=num)
+endif()
+set(VIVID_TRANSITION_SHADER "${CMAKE_CURRENT_BINARY_DIR}/vivid_transition_shader.inc")
+add_custom_command(
+  OUTPUT "${VIVID_TRANSITION_SHADER}"
+  COMMAND ${VIVID_SHADER_COMMAND} -o "${VIVID_TRANSITION_SHADER}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/vivid_transition.comp"
+  DEPENDS ../graphics/vivid_transition.comp ../graphics/vivid_transition_effect.h
+  VERBATIM
+)
+add_library(vivid_transition_gpu STATIC
+  "${VIVID_TRANSITION_SHADER}"
+  ../graphics/vivid_transition_gpu.cpp
+  ../graphics/vivid_vulkan_dmabuf_import.c
+  ../graphics/vivid_vulkan_route.cpp
+  ../graphics/vivid_vulkan_transfer.cpp
+)
+target_compile_features(vivid_transition_gpu PRIVATE cxx_std_20)
+target_include_directories(vivid_transition_gpu PRIVATE
+  ${CMAKE_CURRENT_BINARY_DIR} ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
+target_link_libraries(vivid_transition_gpu PRIVATE PkgConfig::LIBDRM PkgConfig::GLIB ${VULKAN_LIBRARIES})
+
 add_executable(vivid-producer ${VIVID_PRODUCER_DAEMON_SOURCES})
 target_include_directories(vivid-producer PRIVATE
   ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS}
   ${VIVID_PRODUCER_DAEMON_PKG_INCLUDE_DIRS}
 )
 target_compile_options(vivid-producer PRIVATE ${VIVID_PRODUCER_DAEMON_CFLAGS})
-target_link_libraries(vivid-producer PRIVATE ${VIVID_PRODUCER_DAEMON_LIBS})
+target_link_libraries(vivid-producer PRIVATE vivid_transition_gpu ${VIVID_PRODUCER_DAEMON_LIBS})
 
 set(VIVID_REPO_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 set(VIVID_PROTOCOL_GEN ${VIVID_REPO_ROOT}/tools/protocol_gen.sh)
@@ -174,6 +204,17 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_gpu_devices_test PRIVATE
     PkgConfig::LIBDRM PkgConfig::GLIB ${VULKAN_LIBRARIES})
   add_test(NAME vivid_gpu_devices COMMAND vivid_gpu_devices_test)
+
+  add_executable(vivid_transition_gpu_test
+    ../graphics/tests/vivid_transition_gpu_test.c
+    ../graphics/vivid_gpu_devices.c
+  )
+  target_include_directories(vivid_transition_gpu_test PRIVATE
+    ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${GBM_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
+  target_link_libraries(vivid_transition_gpu_test PRIVATE
+    vivid_transition_gpu PkgConfig::LIBDRM PkgConfig::GLIB ${GBM_LIBRARIES} m)
+  add_test(NAME vivid_transition_gpu COMMAND vivid_transition_gpu_test)
+  set_tests_properties(vivid_transition_gpu PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
 
   add_executable(vivid_frame_sync_test
     tests/vivid_frame_sync_test.c

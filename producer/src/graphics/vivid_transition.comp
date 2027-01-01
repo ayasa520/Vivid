@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vivid_transition_effect.h"
+
+// Transfer-only DMA-BUFs can carry either RGBA or BGRA. Work on tightly
+// packed pixels in the destination's channel order, independent of image
+// tiling, row pitch and support for storage-image writes to the modifier.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer Outgoing { uint previous[]; };
+layout(std430, binding = 1) readonly buffer Incoming { uint current[]; };
+layout(std430, binding = 2) writeonly buffer Composite { uint result[]; };
+layout(push_constant) uniform Parameters {
+    ivec2 size;
+    int effect;
+    float progress;
+    bool swapRB;
+    bool oldPremultiplied;
+    bool newPremultiplied;
+};
+
+int offsetOf(ivec2 p) {
+    return p.y * size.x + p.x;
+}
+
+vec4 outgoing(ivec2 p) {
+    vec4 c = unpackUnorm4x8(previous[offsetOf(p)]);
+    if (swapRB)
+        c = c.bgra;
+    if (!oldPremultiplied)
+        c.rgb *= c.a;
+    return c;
+}
+
+vec4 incoming(ivec2 p) {
+    vec4 c = unpackUnorm4x8(current[offsetOf(p)]);
+    if (!newPremultiplied)
+        c.rgb *= c.a;
+    return c;
+}
+
+vec4 transition(ivec2 p, float t) {
+    if (effect >= VIVID_TRANSITION_SLIDE_LEFT && effect <= VIVID_TRANSITION_SLIDE_DOWN) {
+        // Both images move by the same whole-pixel distance. Their edges
+        // meet exactly even on odd-sized displays and at fractional times.
+        bool horizontal = effect == VIVID_TRANSITION_SLIDE_LEFT || effect == VIVID_TRANSITION_SLIDE_RIGHT;
+        ivec2 travel = horizontal ? ivec2(size.x, 0) : ivec2(0, size.y);
+        if (effect == VIVID_TRANSITION_SLIDE_RIGHT || effect == VIVID_TRANSITION_SLIDE_DOWN)
+            travel = -travel;
+        ivec2 src = p + ivec2(round(vec2(travel) * t));
+        if (any(lessThan(src, ivec2(0))) || any(greaterThanEqual(src, size)))
+            return incoming(src - travel);
+        return outgoing(src);
+    }
+
+    float weight = t;
+    vec2 pixel = vec2(p) + 0.5;
+    if (effect == VIVID_TRANSITION_CIRCLE_OUT || effect == VIVID_TRANSITION_CIRCLE_IN) {
+        // Measure in pixels to keep the reveal circular at any aspect ratio.
+        vec2 center = vec2(size) * 0.5;
+        bool expand = effect == VIVID_TRANSITION_CIRCLE_OUT;
+        float radius = mix(-1.0, length(center) + 1.0, expand ? t : 1.0 - t);
+        float outside = smoothstep(-1.0, 1.0, length(pixel - center) - radius);
+        weight = expand ? 1.0 - outside : outside;
+    } else if (effect == VIVID_TRANSITION_DIAGONAL) {
+        float edge = mix(-2.0, float(size.x + size.y) + 2.0, t);
+        weight = smoothstep(-2.0, 2.0, edge - pixel.x - pixel.y);
+    }
+    return mix(outgoing(p), incoming(p), weight);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size)))
+        return;
+    vec4 color = transition(p, smoothstep(0.0, 1.0, progress));
+    if (!newPremultiplied && color.a > 0.0)
+        color.rgb /= color.a;
+    result[offsetOf(p)] = packUnorm4x8(color);
+}

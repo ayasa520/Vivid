@@ -53,6 +53,19 @@ CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
 tries a software decoder, including on Jetson systems with only V4L2 decoding.
 Rendering still requires Vulkan and DMA-BUF support.
 
+### Wallpaper transitions
+
+In **Settings → General Settings → Wallpaper Transition**, choose a crossfade,
+a slide in any of four directions, a circular reveal, a circular close or a
+diagonal wipe. **Random** picks a new effect on each switch. **Off** switches
+directly. The default is a 600 ms crossfade. Set **Transition Duration** from
+100 to 3000 ms. Click the thumbnail to replay a sample without changing the
+desktop wallpaper.
+
+The animation starts when the new wallpaper has a frame ready. Cloned displays
+share the same animation. In independent mode, only displays whose wallpaper
+changes animate.
+
 ### Per-wallpaper settings
 
 Click the gear on a wallpaper card to open two sections, both collapsed by default.

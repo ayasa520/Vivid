@@ -13,6 +13,7 @@
 #include "vivid_json.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
+#include "vivid_wallpaper_transition.h"
 #include "vivid_window_facts.h"
 
 #include "vivid_dmabuf_caps.h"
@@ -162,6 +163,9 @@ static gboolean route_send_frame(RenderRoute* route);
 static void route_ensure_frame_source(RenderRoute* route);
 static void route_stop_frame_source(RenderRoute* route);
 static void route_schedule_worker_progress(RenderRoute* route);
+static void route_present_transition(RenderRoute* route,
+                                     VividProducerRendererFrame* frame,
+                                     VividFrameSlot* slot);
 static void route_renderer_progress(VividProducerRenderer* renderer,
                                     gpointer user_data);
 static void route_schedule_orphan_reap(RenderRoute* route);
@@ -278,6 +282,7 @@ render_route_free(RenderRoute* route)
         return;
 
     route_stop_frame_source(route);
+    vivid_transition_cancel(route);
     g_clear_handle_id(&route->orphan_reap_source_id, g_source_remove);
     vivid_producer_renderer_set_progress_callback(route->renderer, NULL, NULL);
     if (route->owns_renderer)
@@ -373,6 +378,8 @@ output_apply_layout(Output* output, const RenderRoute* route)
         }
         : producer_output_layout_params(route->producer, output);
     const gboolean resized = output->width != route->width || output->height != route->height;
+    if (resized)
+        output->has_frame = FALSE;
     output->width = route->width;
     output->height = route->height;
     const gboolean changed =
@@ -1817,6 +1824,8 @@ output_release_buffers(Output* output)
         output->bo = NULL;
     }
     output->n_buffers = 0;
+    output->transition_bound = FALSE;
+    output->has_frame = FALSE;
     output->stride = 0;
     output->modifier = 0;
     output->fourcc = 0;
@@ -1995,6 +2004,12 @@ output_prepare_renderer_buffers(Producer* producer, Output* output, GError** err
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
     }
 
+    if (!vivid_transition_prepare(output, &producer->config,
+                                   route_schedule_worker_progress, route_present_transition)) {
+        vivid_set_buffer_error(error, "wallpaper transition buffers are being prepared");
+        return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_NOT_READY;
+    }
+    output->transition_bound = vivid_transition_pool(output) != NULL;
     return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_OK;
 }
 
@@ -2885,8 +2900,31 @@ send_bind_with_config(Client* client, const Output* output)
      * as one producer-side operation so every initial bind and rebind follows the
      * same ordering before the frame clock can publish a buffer index.
      */
-    if (!send_bind_buffers(client, output))
+    if (output->transition_bound) {
+        /* Keep the worker descriptors on Output for the handoff. Only the
+         * temporary slots are visible to this generation of the consumer. */
+        const VividProducerBufferSet* pool = vivid_transition_pool(output);
+        if (!pool)
+            return FALSE;
+        Output view = *output;
+        view.n_buffers = pool->n_buffers;
+        for (guint i = 0; i < pool->n_buffers; ++i) {
+            const VividProducerBuffer* src = &pool->buffers[i];
+            OutputBuffer* dst = &view.buffers[i];
+            dst->index = src->index;
+            dst->size = src->size;
+            dst->n_planes = src->n_planes;
+            for (guint j = 0; j < src->n_planes; ++j) {
+                dst->plane_fds[j] = src->planes[j].fd;
+                dst->plane_strides[j] = src->planes[j].stride;
+                dst->plane_offsets[j] = src->planes[j].offset;
+            }
+        }
+        if (!send_bind_buffers(client, &view))
+            return FALSE;
+    } else if (!send_bind_buffers(client, output)) {
         return FALSE;
+    }
     if (!send_set_config(client, output))
         return FALSE;
     return TRUE;
@@ -2941,12 +2979,16 @@ output_memory_kind_name(OutputMemoryKind kind)
 }
 
 static gboolean
-deliver_to_output(VividFrameDelivery* delivery, Output* output)
+deliver_to_output(VividFrameDelivery* delivery, Output* output, guint32 buffer_index)
 {
     Client* client = output->client;
-    return client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) &&
-        vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation,
-                                  output->sync, output->relay_mode);
+    if (!client_prepare_fd_send(client, VIVID_DISPLAY_EVT_FRAME_READY) ||
+        !vivid_frame_delivery_send(delivery, client->fd, output->output_id, output->generation,
+                                   output->sync, output->relay_mode))
+        return FALSE;
+    output->last_buffer_index = buffer_index;
+    output->has_frame = TRUE;
+    return TRUE;
 }
 
 static gboolean
@@ -2960,9 +3002,56 @@ send_frame_ready_event(Output* output, VividProducerRendererFrame* frame)
         g_warning("VividProducer: refusing FRAME_READY for output=%u generation=%"
                   G_GUINT64_FORMAT " unknown buffer=%u",
                   output->output_id, output->generation, frame->buffer_index);
-    const gboolean sent = valid && deliver_to_output(delivery, output);
+    const gboolean sent = valid && deliver_to_output(delivery, output, frame->buffer_index);
     vivid_frame_delivery_finish(delivery);
     return sent;
+}
+
+static void
+route_present_transition(RenderRoute* route, VividProducerRendererFrame* frame, VividFrameSlot* slot)
+{
+    VividFrameDelivery* delivery = frame ? vivid_frame_delivery_begin(
+        route->producer->frame_queue, route->renderer, frame, route->outputs->len) : NULL;
+    if (slot)
+        vivid_frame_delivery_track_slot(delivery, slot);
+
+    for (guint i = 0; i < route->outputs->len; ++i) {
+        Output* output = g_ptr_array_index(route->outputs, i);
+        if (!output->transition_bound || !output->n_buffers || output->needs_renderer_rebind)
+            continue;
+        const guint64 generation = output->generation;
+        if (!slot) {
+            /* Publish the real pool and its held frame before retiring the
+             * temporary generation. No new worker frame is required, even
+             * when the user paused playback during the animation. */
+            output->transition_bound = FALSE;
+            output->generation++;
+            if (!(vivid_frame_queue_direct_release_caps(route->producer->frame_queue,
+                                                        output->output_id) & output->sync.release))
+                output->relay_mode = VIVID_DMABUF_RELAY_MODE_SHADOW_COPY;
+            if (!send_bind_with_config(output->client, output)) {
+                output->generation = generation;
+                output->transition_bound = TRUE;
+                output->needs_renderer_rebind = TRUE;
+                route_schedule_worker_progress(route);
+                continue;
+            }
+            output->has_frame = FALSE;
+            output->needs_renderer_first_frame = TRUE;
+        }
+        if (delivery && deliver_to_output(delivery, output, frame->buffer_index)) {
+            output->sequence = frame->sequence;
+            output->needs_renderer_first_frame = FALSE;
+            output->renderer_first_frame_miss_count = 0;
+        }
+        if (!slot) {
+            send_unbind(output->client, output, generation);
+            vivid_frame_queue_end_generation(route->producer->frame_queue,
+                                             output->output_id, generation);
+        }
+    }
+    if (delivery)
+        vivid_frame_delivery_finish(delivery);
 }
 
 static void
@@ -3041,7 +3130,7 @@ client_prepare_rebind_candidate(Client*                     client,
          * it, then discards the candidate and repeats. run15 recorded this 90
          * times without ever sending BIND_BUFFERS to KDE.
          */
-        if (output->n_buffers == 0) {
+        if (output->n_buffers == 0 || candidate->transition_bound) {
             candidate->sequence = output->sequence;
             output->renderer_first_frame_miss_count = 0;
             if (prepare_state)
@@ -3124,6 +3213,7 @@ client_rebind_output(Client* client, Output* output)
     if (output && output->route &&
         vivid_producer_renderer_is_waiting_for_unbind(output->route->renderer)) {
         RenderRoute* route = output->route;
+        vivid_transition_unbind(route, &client->producer->config);
         // A clone can span multiple clients. Notify every live output in the
         // same pass and let normal socket dispatch retire each generation.
         // A slow display must not block control requests or another monitor.
@@ -3247,11 +3337,13 @@ client_rebind_output(Client* client, Output* output)
      * committed generation. No frame is polled synchronously for a cold bind.
      */
     const gboolean defer_cold_first_frame =
-        output->n_buffers == 0 &&
+        (output->n_buffers == 0 || candidate.transition_bound) &&
         candidate.memory_kind == OUTPUT_MEMORY_RENDERER_DMABUF;
     if (defer_cold_first_frame) {
         vivid_frame_discard(output_renderer(output), &first_frame);
 
+        if (output->n_buffers)
+            send_unbind(client, output, old_generation);
         output_release_buffers(output);
         *output = candidate;
         output->needs_renderer_rebind = FALSE;
@@ -3416,7 +3508,12 @@ send_frame_ready(Client* client, Output* output)
         vivid_producer_renderer_generation(output_renderer(output));
     if (output_needs_renderer_rebind(output, renderer_generation)) {
         const guint64 now = (guint64)g_get_monotonic_time();
+        /* Another display may still be initializing its replacement. A
+         * quiesced worker only needs to retire its old pool here. Delaying
+         * that step past UNBIND_DONE can time out the last direct frame
+         * while the compositor is correctly keeping it on screen. */
         const gboolean blocked_by_other_output =
+            !vivid_producer_renderer_is_waiting_for_unbind(output_renderer(output)) &&
             producer_renderer_rebind_barrier_blocks(client->producer, output);
         if (blocked_by_other_output) {
             if (!output_can_keep_current_renderer_frame(output, renderer_generation))
@@ -3468,6 +3565,8 @@ send_frame_ready(Client* client, Output* output)
             }
             return TRUE;
         }
+        if (vivid_transition_offer(output->route, &frame))
+            return TRUE;
         output->sequence = frame.sequence;
         if (output->needs_renderer_first_frame) {
             g_message("VividProducer: initial renderer-owned DMA-BUF first frame "
@@ -3575,6 +3674,8 @@ route_send_frame(RenderRoute* route)
         }
     }
 
+    if (vivid_transition_offer(route, &frame))
+        return TRUE;
     VividFrameDelivery* delivery = vivid_frame_delivery_begin(
         producer->frame_queue, route->renderer, &frame, outputs->len);
     gboolean ok = TRUE;
@@ -3583,7 +3684,7 @@ route_send_frame(RenderRoute* route)
         output->sequence = frame.sequence;
         output->needs_renderer_first_frame = FALSE;
         output->renderer_first_frame_miss_count = 0;
-        if (!deliver_to_output(delivery, output))
+        if (!deliver_to_output(delivery, output, frame.buffer_index))
             ok = FALSE;
     }
     vivid_frame_delivery_finish(delivery);
@@ -3701,6 +3802,8 @@ route_ensure_frame_source(RenderRoute* route)
     if (!route)
         return;
     if (route->outputs->len == 0) {
+        route->switch_requested = FALSE;
+        vivid_transition_cancel(route);
         route_stop_frame_source(route);
         route_complete_empty_unbind(route);
         return;
@@ -3784,6 +3887,16 @@ route_worker_progress_dispatch(gpointer user_data)
         return G_SOURCE_REMOVE;
     route->frame_source_id = 0;
     route->frame_source_is_worker_event = FALSE;
+
+    /* Shader compilation can outlast a worker's entire ring. Keep the
+     * newest frame (possibly the only one for a static wallpaper) and
+     * return superseded frames while the GPU setup callback is pending.
+     * Lifecycle edges such as QUIESCED must still advance immediately. */
+    if (vivid_transition_preparing(route) &&
+        vivid_producer_renderer_worker_is_active(route->renderer)) {
+        vivid_frame_queue_trim(route->renderer, 1);
+        return G_SOURCE_REMOVE;
+    }
 
     /*
      * The retry timestamp only throttles repeated attempts made without new
@@ -4119,19 +4232,29 @@ producer_apply_playback_policy(Producer* producer)
 
 static void
 producer_configure_renderer(Producer* producer,
-                            VividProducerRenderer* renderer,
+                            RenderRoute* route,
                             const gchar* display_key)
 {
+    VividProducerRenderer* renderer = route ? route->renderer : producer->renderer;
     const VividDisplayPrefs* prefs =
         vivid_producer_config_display_prefs(&producer->config, display_key);
     VividProducerConfig config = producer->config;
     vivid_display_prefs_apply_settings(prefs, &config);
     config.mute |= producer->policy_muted;
 
+    const gchar* project = vivid_display_prefs_project_path(prefs);
+    const gchar* current = vivid_producer_renderer_project_path(renderer);
+    if (route && g_strcmp0(project, current) != 0) {
+        /* Geometry, GPU and property changes can also replace a worker.
+         * Only a change of selected wallpaper requests a transition. */
+        route->switch_requested = *project && current && *current &&
+            config.wallpaper_transition != VIVID_TRANSITION_NONE &&
+            vivid_producer_renderer_has_live_worker(renderer);
+    }
+    if (route && route->transition && !config.wallpaper_transition)
+        vivid_transition_finish(route);
     g_autofree gchar* properties = vivid_display_prefs_user_properties_json(prefs);
-    vivid_producer_renderer_apply_config(renderer, &config,
-                                          vivid_display_prefs_project_path(prefs),
-                                          properties);
+    vivid_producer_renderer_apply_config(renderer, &config, project, properties);
 }
 
 static void
@@ -4140,7 +4263,7 @@ producer_apply_config_to_renderers(Producer* producer)
     /* The root renderer resolves devices and supplies state snapshots in
      * both modes. Cloned outputs share its primary wallpaper and pool. */
     const Output* primary = producer_primary_output(producer);
-    producer_configure_renderer(producer, producer->renderer,
+    producer_configure_renderer(producer, producer_find_clone_route(producer),
                                 primary ? primary->display_key : NULL);
 
     for (guint i = 0; i < producer->routes->len; i++) {
@@ -4148,7 +4271,7 @@ producer_apply_config_to_renderers(Producer* producer)
         /* An idle worker must be able to quiesce while its last frames are
          * awaiting release. Apply settings once its connector is attached. */
         if (route->owns_renderer && route->outputs->len > 0)
-            producer_configure_renderer(producer, route->renderer, route->display_key);
+            producer_configure_renderer(producer, route, route->display_key);
     }
 }
 
@@ -4365,6 +4488,15 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     const gboolean resume = header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE &&
         producer_reapply_window_policy(client->producer, payload);
     producer_apply_config_to_renderers(client->producer);
+    if (changes.render_device_changed) {
+        /* Images from the retiring device need not be importable by its
+         * replacement, even when both drivers report the same modifier. */
+        for (guint i = 0; i < client->producer->routes->len; ++i) {
+            RenderRoute* route = g_ptr_array_index(client->producer->routes, i);
+            route->switch_requested = FALSE;
+            vivid_transition_cancel(route);
+        }
+    }
     /* The diagnostic GBM allocator borrows its original descriptor. Normal
      * wallpaper buffers belong to the workers, so the release queue can
      * follow the selected GPU without keeping the previous one open. */
@@ -5108,6 +5240,17 @@ handle_bind_failed(Client* client, const guint8* body, gsize body_len)
             continue;
         saw_matching_output = TRUE;
         if (!have_generation || generation == output->generation) {
+            /* The temporary images are allocated by the compositor. An
+             * import failure here says nothing about the worker's own
+             * pool, even though both use the same format and modifier. */
+            if (output->transition_bound && output->route) {
+                g_message("VividProducer: transition bind rejected for output=%u, "
+                          "returning to worker buffers", output->output_id);
+                if (!output->needs_renderer_rebind &&
+                    !vivid_producer_renderer_is_waiting_for_unbind(output->route->renderer))
+                    vivid_transition_finish(output->route);
+                return TRUE;
+            }
             targets_live_output = TRUE;
             break;
         }
@@ -5728,6 +5871,7 @@ main(int argc, char** argv)
     }
 
     producer_stop(&producer);
+    vivid_transition_drain();
     producer_close_frame_queue(&producer, TRUE);
     g_clear_pointer(&producer.routes, g_ptr_array_unref);
     vivid_producer_renderer_free(producer.renderer);

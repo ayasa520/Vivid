@@ -22,6 +22,12 @@ CHANGE_WALLPAPER_INTERVAL_CAMEL = "changeWallpaperInterval"
 CHANGE_WALLPAPER_MODE = "change-wallpaper-mode"
 CHANGE_WALLPAPER_MODE_CAMEL = "changeWallpaperMode"
 
+WALLPAPER_TRANSITION = "wallpaper-transition"
+WALLPAPER_TRANSITION_CAMEL = "wallpaperTransition"
+
+WALLPAPER_TRANSITION_DURATION = "wallpaper-transition-duration"
+WALLPAPER_TRANSITION_DURATION_CAMEL = "wallpaperTransitionDuration"
+
 PLAYBACK_ON_FOCUS = "playback-on-focus"
 PLAYBACK_ON_FOCUS_CAMEL = "playbackOnFocus"
 

@@ -34,6 +34,10 @@ typedef struct {
     VkDeviceSize size;
     guint32 offset;
     guint32 stride;
+    /* Optional explicit layouts for modifiers with auxiliary planes in
+     * the same allocation. A null pointer uses offset and stride above. */
+    const VkSubresourceLayout* layouts;
+    guint32 plane_count;
 } VividVulkanDmaBuf;
 
 /* One per Vulkan device. Only the memory type mask survives a frame. */

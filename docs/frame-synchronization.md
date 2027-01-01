@@ -189,6 +189,29 @@ pool without signaling the missing point or reusing its storage. A stalled
 direct release disables direct negotiation for the affected output until
 it disconnects.
 
+### Wallpaper transitions
+
+When the selected project changes, the daemon duplicates the last published
+image's DMA-BUF at the outgoing worker's quiesce barrier. That worker exits
+before the image is read. The next worker negotiates its normal pool. A
+short-lived Vulkan compositor imports both sets of images and exports a
+temporary display generation with the new pool's format and modifier.
+
+The compositor waits for the incoming acquire fence before copying a frame.
+It keeps the latest completed pixels on the GPU so the transition can advance
+at display cadence even if playback is paused or the wallpaper is static.
+The daemon publishes a composed slot only after its submission fence signals.
+Each slot stays busy until every direct and shadow-copy recipient releases
+it. A failed release retires the slot. No worker timeline point is associated
+with these temporary images.
+
+At the end of the animation the daemon binds the worker pool, forwards the
+held worker frame with its acquire fence and retires the temporary generation.
+Another wallpaper change during the animation uses the last published
+composite as its starting image. If composition or import is unavailable,
+the daemon switches directly to the worker pool. A rejected temporary bind
+does not blacklist the worker's modifier.
+
 ### Returning a release
 
 For a DRM token the consumer can pass the syncobj to the compositor, import

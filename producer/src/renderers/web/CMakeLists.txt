@@ -72,6 +72,7 @@ add_executable(vivid-web-renderer
   ../../graphics/vivid_gpu_devices.c
   ../../graphics/vivid_vulkan_dmabuf_import.c
   ../../graphics/vivid_vulkan_transfer.cpp
+  ../../graphics/vivid_vulkan_route.cpp
   ../../renderer_host/vivid_renderer_frame_pump.c
   ../../renderer_host/vivid_renderer_host.c
   ../../renderer_host/vivid_renderer_release_timeline.c

@@ -60,6 +60,16 @@ json_get_int_clamped(JsonObject* object,
     return fallback;
 }
 
+static void
+load_wallpaper_transition(VividProducerConfig* config, JsonObject* settings)
+{
+    config->wallpaper_transition = json_get_int_clamped(
+        settings, "wallpaper-transition", config->wallpaper_transition,
+        VIVID_TRANSITION_NONE, VIVID_TRANSITION_RANDOM);
+    config->wallpaper_transition_duration_ms = json_get_int_clamped(
+        settings, "wallpaper-transition-duration", config->wallpaper_transition_duration_ms, 100, 3000);
+}
+
 static gboolean
 replace_string(gchar** target, const gchar* value)
 {
@@ -799,6 +809,8 @@ vivid_producer_config_reset_defaults(VividProducerConfig* config)
     config->scene_library_paths = g_ptr_array_new_with_free_func(g_free);
     config->change_wallpaper_interval = 15;
     config->change_wallpaper_mode = 1;
+    config->wallpaper_transition = VIVID_TRANSITION_FADE;
+    config->wallpaper_transition_duration_ms = 600;
     config->playback_on_focus = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
     config->playback_on_maximize_or_fullscreen = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
     config->playback_on_audio = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
@@ -1056,6 +1068,7 @@ vivid_producer_config_load(VividProducerConfig* config)
         json_get_int_clamped(global, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
     config->change_wallpaper_mode =
         json_get_int_clamped(global, "change-wallpaper-mode", config->change_wallpaper_mode, 0, 3);
+    load_wallpaper_transition(config, global);
     config->playback_on_focus =
         json_get_playback_action(global,
                                  "playback-on-focus",
@@ -1201,6 +1214,8 @@ builder_add_config_global(JsonBuilder* builder, const VividProducerConfig* confi
     ADD_STRING("change-wallpaper-directory-path", legacy);
     ADD_INT("change-wallpaper-interval", config->change_wallpaper_interval);
     ADD_INT("change-wallpaper-mode", config->change_wallpaper_mode);
+    ADD_INT("wallpaper-transition", config->wallpaper_transition);
+    ADD_INT("wallpaper-transition-duration", config->wallpaper_transition_duration_ms);
     ADD_INT("playback-on-focus", (gint)config->playback_on_focus);
     ADD_INT("playback-on-maximize-or-fullscreen",
             (gint)config->playback_on_maximize_or_fullscreen);
@@ -1325,6 +1340,7 @@ apply_set_state_payload(VividProducerConfig* config,
         json_get_int_clamped(payload, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
     config->change_wallpaper_mode =
         json_get_int_clamped(payload, "change-wallpaper-mode", config->change_wallpaper_mode, 0, 3);
+    load_wallpaper_transition(config, payload);
     config->playback_on_focus =
         json_get_playback_action(payload,
                                  "playback-on-focus",

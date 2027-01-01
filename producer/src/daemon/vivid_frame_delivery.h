@@ -6,6 +6,16 @@
 
 typedef struct _VividFrameQueue VividFrameQueue;
 typedef struct _VividFrameDelivery VividFrameDelivery;
+typedef struct _VividFrameSlot VividFrameSlot;
+
+/* A daemon-owned DMA-BUF has no worker release timeline. The slot remains
+ * unavailable until all direct and copy recipients have finished reading.
+ * A failed release permanently retires that slot. Retire drops the owner's
+ * reference and lets the release watches finish on their own. */
+VividFrameSlot* vivid_frame_slot_new(void);
+void vivid_frame_slot_retire(VividFrameSlot* slot);
+gboolean vivid_frame_slot_available(const VividFrameSlot* slot);
+void vivid_frame_delivery_track_slot(VividFrameDelivery* delivery, VividFrameSlot* slot);
 
 VividFrameQueue* vivid_frame_queue_new(gint render_fd);
 guint32 vivid_frame_queue_sync_caps(const VividFrameQueue* queue);
@@ -19,6 +29,7 @@ void vivid_frame_queue_free(VividFrameQueue* queue, gboolean cancel_pending);
 
 /* Return an unpublished frame directly to the worker's ordered timeline. */
 void vivid_frame_discard(VividProducerRenderer* renderer, VividProducerRendererFrame* frame);
+void vivid_frame_queue_trim(VividProducerRenderer* renderer, guint keep);
 void vivid_frame_queue_discard_paused(VividFrameQueue* queue, VividProducerRenderer* renderer);
 
 /* Begin takes ownership of the acquire fence. Finish once after attempting

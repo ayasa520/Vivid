@@ -72,6 +72,51 @@ test_display_project(void)
 }
 
 static void
+test_wallpaper_transition(void)
+{
+    g_autofree gchar* root = g_dir_make_tmp("vivid-transition-XXXXXX", NULL);
+    g_assert_nonnull(root);
+    g_autofree gchar* path = g_build_filename(root, "config.json", NULL);
+    VividProducerConfig config;
+    VividConfigChanges changes;
+    vivid_producer_config_init(&config, path);
+    g_assert_cmpint(config.wallpaper_transition, ==, VIVID_TRANSITION_FADE);
+    g_assert_cmpint(config.wallpaper_transition_duration_ms, ==, 600);
+
+    g_autoptr(JsonNode) patch = json_from_string(
+        "{\"wallpaperTransition\":6,\"wallpaperTransitionDuration\":850}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(patch), &changes, NULL));
+    g_assert_false(changes.rebind_outputs);
+    g_assert_false(changes.render_device_changed);
+    g_assert_true(vivid_producer_config_save(&config));
+    vivid_producer_config_reset_defaults(&config);
+    g_assert_true(vivid_producer_config_load(&config));
+    g_assert_cmpint(config.wallpaper_transition, ==, VIVID_TRANSITION_CIRCLE_OUT);
+    g_assert_cmpint(config.wallpaper_transition_duration_ms, ==, 850);
+    g_autoptr(JsonNode) snapshot = vivid_producer_config_snapshot(&config);
+    JsonObject* global = json_object_get_object_member(json_node_get_object(snapshot), "global");
+    g_assert_cmpint(json_object_get_int_member(global, "wallpaper-transition"), ==, 6);
+    g_assert_cmpint(json_object_get_int_member(global, "wallpaper-transition-duration"), ==, 850);
+
+    g_autoptr(JsonNode) disable = json_from_string(
+        "{\"wallpaper-transition\":0,\"wallpaper-transition-duration\":-1}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(disable), &changes, NULL));
+    g_assert_cmpint(config.wallpaper_transition, ==, VIVID_TRANSITION_NONE);
+    g_assert_cmpint(config.wallpaper_transition_duration_ms, ==, 100);
+    g_autoptr(JsonNode) long_duration = json_from_string(
+        "{\"wallpaper-transition-duration\":9999}", NULL);
+    g_assert_true(vivid_producer_config_apply_control(
+        &config, VIVID_DISPLAY_CONTROL_SET_STATE, json_node_get_object(long_duration), &changes, NULL));
+    g_assert_cmpint(config.wallpaper_transition_duration_ms, ==, 3000);
+    g_assert_cmpint(config.wallpaper_transition, ==, VIVID_TRANSITION_NONE);
+    vivid_producer_config_clear(&config);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+}
+
+static void
 test_upscale_preferences(void)
 {
     g_autofree gchar* root = g_dir_make_tmp("vivid-upscale-XXXXXX", NULL);
@@ -405,6 +450,7 @@ main(int argc, char** argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/config/display-policy-round-trip", test_display_policy_round_trip);
     g_test_add_func("/config/display-project", test_display_project);
+    g_test_add_func("/config/wallpaper-transition", test_wallpaper_transition);
     g_test_add_func("/config/upscale-preferences", test_upscale_preferences);
     g_test_add_func("/config/wallpaper-playback-preferences", test_wallpaper_playback_preferences);
     g_test_add_func("/config/wallpaper-sources", test_wallpaper_sources);

@@ -509,6 +509,16 @@ camel = "changeWallpaperMode"
 type = "int"
 
 [[config-keys.members]]
+kebab = "wallpaper-transition"
+camel = "wallpaperTransition"
+type = "int"
+
+[[config-keys.members]]
+kebab = "wallpaper-transition-duration"
+camel = "wallpaperTransitionDuration"
+type = "int"
+
+[[config-keys.members]]
 kebab = "playback-on-focus"
 camel = "playbackOnFocus"
 type = "int"

@@ -18,91 +18,15 @@
  */
 #pragma once
 
-#include "vivid_vulkan_dmabuf.h"
-#include "vivid_vulkan_transfer.hpp"
+#include "vivid_vulkan_route.hpp"
 
-#include <vulkan/vulkan.h>
+using VividWebVulkanImage = vivid::vulkan::TransferImage;
+using VividWebVulkanExportRequest = vivid::vulkan::ExportRequest;
+using VividWebVulkanExportMemory = vivid::vulkan::ExportMemory;
 
-#include <array>
-#include <cstdint>
-#include <optional>
-
-enum class VividWebVulkanExportMemory
+struct VividWebVulkanRoute : vivid::vulkan::TransferRoute
 {
-    HostVisible,
-    DeviceLocal,
-};
-
-struct VividWebVulkanExportRequest
-{
-    uint32_t fourcc { 0 };
-    uint64_t modifier { 0 };
-    uint32_t plane_count { 1 };
-    bool require_modifier { false };
-    VividWebVulkanExportMemory memory { VividWebVulkanExportMemory::HostVisible };
-};
-
-struct VividWebVulkanImage
-{
-    static constexpr uint32_t kMaxPlanes = vivid::vulkan::kMaxPlanes;
-
-    VkDevice device { VK_NULL_HANDLE };
-    VkImage image { VK_NULL_HANDLE };
-    VkDeviceMemory memory { VK_NULL_HANDLE };
-    VkFormat format { VK_FORMAT_UNDEFINED };
-    VkFormatFeatureFlags features { 0 };
-    uint32_t width { 0 };
-    uint32_t height { 0 };
-    uint32_t stride { 0 };
-    uint32_t offset { 0 };
-    uint64_t size { 0 };
-    uint64_t modifier { 0 };
-    int fd { -1 };
-    uint32_t n_planes { 0 };
-    std::array<int, kMaxPlanes> plane_fds { -1, -1, -1, -1 };
-    std::array<uint32_t, kMaxPlanes> plane_strides {};
-    std::array<uint32_t, kMaxPlanes> plane_offsets {};
-    bool initialized { false };
-
-    VividWebVulkanImage() = default;
-    VividWebVulkanImage(const VividWebVulkanImage&) = delete;
-    VividWebVulkanImage& operator=(const VividWebVulkanImage&) = delete;
-    VividWebVulkanImage(VividWebVulkanImage&& other) noexcept;
-    VividWebVulkanImage& operator=(VividWebVulkanImage&& other) noexcept;
-    ~VividWebVulkanImage();
-
-    explicit operator bool() const { return image != VK_NULL_HANDLE; }
-    void reset();
-};
-
-struct VividWebVulkanRoute
-{
-    VkInstance instance { VK_NULL_HANDLE };
-    vivid::vulkan::TransferCaps transfer;
-    VkFormatFeatureFlags target_features { 0 };
-    VkDevice device { VK_NULL_HANDLE };
-    VkQueue graphics_queue { VK_NULL_HANDLE };
-    VkCommandPool command_pool { VK_NULL_HANDLE };
-    VkCommandBuffer command_buffer { VK_NULL_HANDLE };
-    PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
-    VividVulkanDmaBufImporter importer {};
-    PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };
-    VividWebVulkanRoute() = default;
-    VividWebVulkanRoute(const VividWebVulkanRoute&) = delete;
-    VividWebVulkanRoute& operator=(const VividWebVulkanRoute&) = delete;
-    ~VividWebVulkanRoute();
-
-    explicit operator bool() const { return device != VK_NULL_HANDLE; }
-
-    bool probe(const VividGpuDevice& gpu_device);
-    bool ensure(const VividGpuDevice& gpu_device,
-                const VividWebVulkanExportRequest& request);
-    void reset();
     void abandon_for_process_lifetime();
-
-    std::optional<VividWebVulkanImage> create_export_image(uint32_t width,
-                                                            uint32_t height,
-                                                            const VividWebVulkanExportRequest& request);
 
     /*
      * Import a single-plane RGBA/BGRA dmabuf. fd is dup'ed internally; the

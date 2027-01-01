@@ -30,6 +30,8 @@ static const VividConfigSchemaEntry vivid_set_state_schema[] = {
     {"wallpaper-sources", "wallpaperSources", VIVID_CONFIG_SCHEMA_ARRAY},
     {"change-wallpaper-interval", "changeWallpaperInterval", VIVID_CONFIG_SCHEMA_INT},
     {"change-wallpaper-mode", "changeWallpaperMode", VIVID_CONFIG_SCHEMA_INT},
+    {"wallpaper-transition", "wallpaperTransition", VIVID_CONFIG_SCHEMA_INT},
+    {"wallpaper-transition-duration", "wallpaperTransitionDuration", VIVID_CONFIG_SCHEMA_INT},
     {"playback-on-focus", "playbackOnFocus", VIVID_CONFIG_SCHEMA_INT},
     {"playback-on-maximize-or-fullscreen", "playbackOnMaximizeOrFullscreen", VIVID_CONFIG_SCHEMA_INT},
     {"playback-on-audio", "playbackOnAudio", VIVID_CONFIG_SCHEMA_INT},

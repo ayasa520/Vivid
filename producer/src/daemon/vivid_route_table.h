@@ -13,6 +13,7 @@ typedef struct _Producer Producer;
 typedef struct _Client Client;
 typedef struct _Output Output;
 typedef struct _RenderRoute RenderRoute;
+typedef struct _VividWallpaperTransition VividWallpaperTransition;
 
 typedef enum
 {
@@ -62,6 +63,9 @@ struct _Output
     guint32 renderer_first_frame_miss_count;
     gboolean needs_renderer_rebind;
     gboolean needs_renderer_first_frame;
+    gboolean transition_bound;
+    gboolean has_frame;
+    guint32 last_buffer_index;
     gboolean active;
     OutputMemoryKind memory_kind;
     OutputDmaBufPath dmabuf_path;
@@ -101,6 +105,8 @@ struct _RenderRoute
     gboolean policy_paused;
     VividAutoAction synthesized_action;
     VividProducerRenderer* renderer;
+    gboolean switch_requested;
+    VividWallpaperTransition* transition;
     guint32 width;
     guint32 height;
     gdouble scale;

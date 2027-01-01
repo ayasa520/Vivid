@@ -3,6 +3,7 @@
 
 #include <glib.h>
 #include <json-glib/json-glib.h>
+#include "../graphics/vivid_transition_effect.h"
 #include "../renderer_api/vivid_scene_asset_sources.h"
 
 typedef struct _VividProducerConfig VividProducerConfig;
@@ -81,6 +82,8 @@ struct _VividProducerConfig
     GPtrArray* scene_library_paths;
     gint change_wallpaper_interval;
     gint change_wallpaper_mode;
+    gint wallpaper_transition;
+    gint wallpaper_transition_duration_ms;
     VividPlaybackAction playback_on_focus;
     VividPlaybackAction playback_on_maximize_or_fullscreen;
     VividPlaybackAction playback_on_audio;

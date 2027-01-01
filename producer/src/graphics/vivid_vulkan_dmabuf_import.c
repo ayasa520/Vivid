@@ -68,8 +68,8 @@ vivid_vulkan_import_dmabuf_take_fd(VkDevice                   device,
     const VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifier = source->modifier,
-        .drmFormatModifierPlaneCount = 1,
-        .pPlaneLayouts = &plane,
+        .drmFormatModifierPlaneCount = source->layouts ? source->plane_count : 1,
+        .pPlaneLayouts = source->layouts ? source->layouts : &plane,
     };
     const VkExternalMemoryImageCreateInfo external = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,

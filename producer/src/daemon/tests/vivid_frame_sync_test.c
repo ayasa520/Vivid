@@ -449,6 +449,67 @@ test_display_reply(void)
 }
 
 static void
+test_transition_slot(void)
+{
+    const VividFrameSync sync = {TRUE, VIVID_DMABUF_SYNC_CAP_SYNC_FILE_RELEASE};
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    VividFrameSlot* slot = vivid_frame_slot_new();
+    for (guint pass = 0; pass < 2; ++pass) {
+        VividFrameQueue* queue = vivid_frame_queue_new(-1);
+        VividProducerRendererFrame frame = {
+            .buffer_index = 2, .sequence = 9, .acquire_sync_fd = -1,
+        };
+        g_assert_true(vivid_frame_slot_available(slot));
+        VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, NULL, &frame, 2);
+        vivid_frame_delivery_track_slot(delivery, slot);
+        g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                                 VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+        g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 11, 5, sync,
+                                                 VIVID_DMABUF_RELAY_MODE_SHADOW_COPY));
+        vivid_frame_delivery_finish(delivery);
+        int direct = take_token(pair[1], 10, TRUE, TRUE);
+        int copy = take_token(pair[1], 11, TRUE, TRUE);
+
+        /* A simultaneous clone copy keeps the image busy after a direct
+         * release. An abandoned direct import must never become writable. */
+        if (pass == 0)
+            g_assert_cmpint(vivid_display_send_release(direct, -1), ==, 0);
+        else
+            g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*direct release stalled*");
+        close(direct);
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_test_assert_expected_messages();
+        g_assert_false(vivid_frame_slot_available(slot));
+        g_assert_cmpint(vivid_display_send_release(copy, -1), ==, 0);
+        close(copy);
+        vivid_frame_queue_free(queue, FALSE);
+        g_assert_cmpint(vivid_frame_slot_available(slot), ==, pass == 0);
+    }
+    vivid_frame_slot_retire(slot);
+
+    /* A retired animation has no writable successor in its old generation.
+     * Dropping the last hold after teardown must not downgrade a new pool. */
+    VividFrameQueue* queue = vivid_frame_queue_new(-1);
+    VividProducerRendererFrame frame = {
+        .buffer_index = 2, .sequence = 9, .acquire_sync_fd = -1,
+    };
+    slot = vivid_frame_slot_new();
+    VividFrameDelivery* delivery = vivid_frame_delivery_begin(queue, NULL, &frame, 1);
+    vivid_frame_delivery_track_slot(delivery, slot);
+    g_assert_true(vivid_frame_delivery_send(delivery, pair[0], 10, 5, sync,
+                                             VIVID_DMABUF_RELAY_MODE_DIRECT_IMPORT));
+    vivid_frame_delivery_finish(delivery);
+    vivid_frame_slot_retire(slot);
+    close(take_token(pair[1], 10, TRUE, TRUE));
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    g_assert_cmpuint(vivid_frame_queue_direct_release_caps(queue, 10), !=, 0);
+    vivid_frame_queue_free(queue, FALSE);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void
 test_display_pause(void)
 {
     VividProducerRenderer renderer = { .expected_points = { 2, 1, 3 } };
@@ -593,6 +654,7 @@ main(int argc, char** argv)
     g_test_add_data_func("/sync/reply/acquire", GINT_TO_POINTER(FALSE), test_delivery);
     g_test_add_func("/sync/reply/invalid", test_invalid_release);
     g_test_add_func("/sync/display/reply", test_display_reply);
+    g_test_add_func("/sync/display/transition-slot", test_transition_slot);
     g_test_add_func("/sync/display/pause", test_display_pause);
     g_test_add_func("/sync/display/lifetime", test_display_lifetime);
     return g_test_run();

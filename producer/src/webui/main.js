@@ -133,6 +133,7 @@ const TRANSLATIONS = {
     'action.cancel': 'Cancel',
     'action.hideProperties': 'Hide properties',
     'action.openWallpaperSettings': 'Configure wallpaper',
+    'action.previewTransition': 'Preview wallpaper transition',
     'action.refresh': 'Refresh',
     'action.addRule': 'Add rule',
     'action.removeRule': 'Remove rule',
@@ -260,6 +261,9 @@ const TRANSLATIONS = {
     'setting.change-wallpaper-interval.note': 'Minutes',
     'setting.change-wallpaper-mode.name': 'Change Wallpaper Mode',
     'setting.change-wallpaper.name': 'Change Wallpaper Automatically',
+    'setting.wallpaper-transition.name': 'Wallpaper Transition',
+    'setting.wallpaper-transition-duration.name': 'Transition Duration',
+    'setting.wallpaper-transition-duration.note': 'Milliseconds',
     'setting.video-upscale.name': 'Video wallpapers',
     'setting.scene-video-upscale.name': 'Scene video textures',
     'setting.scene-image-upscale.name': 'Scene images',
@@ -322,6 +326,16 @@ const TRANSLATIONS = {
     'settingOption.change-wallpaper-mode.0': 'Sequential',
     'settingOption.change-wallpaper-mode.1': 'Inverse Sequential',
     'settingOption.change-wallpaper-mode.2': 'Random',
+    'settingOption.wallpaper-transition.0': 'Off',
+    'settingOption.wallpaper-transition.1': 'Crossfade',
+    'settingOption.wallpaper-transition.2': 'Slide left',
+    'settingOption.wallpaper-transition.3': 'Slide right',
+    'settingOption.wallpaper-transition.4': 'Slide up',
+    'settingOption.wallpaper-transition.5': 'Slide down',
+    'settingOption.wallpaper-transition.6': 'Circle out',
+    'settingOption.wallpaper-transition.7': 'Circle in',
+    'settingOption.wallpaper-transition.8': 'Diagonal wipe',
+    'settingOption.wallpaper-transition.9': 'Random',
     'settingOption.content-fit.1': 'Cover',
     'settingOption.content-fit.2': 'Fill',
     'settingOption.content-fit.3': 'Stretch',
@@ -388,6 +402,7 @@ const TRANSLATIONS = {
     'action.cancel': '取消',
     'action.hideProperties': '隐藏属性',
     'action.openWallpaperSettings': '配置壁纸',
+    'action.previewTransition': '预览壁纸切换动画',
     'action.refresh': '刷新',
     'action.addRule': '添加规则',
     'action.removeRule': '删除规则',
@@ -515,6 +530,9 @@ const TRANSLATIONS = {
     'setting.change-wallpaper-interval.note': '分钟',
     'setting.change-wallpaper-mode.name': '自动更换模式',
     'setting.change-wallpaper.name': '自动更换壁纸',
+    'setting.wallpaper-transition.name': '壁纸切换动画',
+    'setting.wallpaper-transition-duration.name': '动画时长',
+    'setting.wallpaper-transition-duration.note': '毫秒',
     'setting.video-upscale.name': '视频壁纸',
     'setting.scene-video-upscale.name': '场景视频纹理',
     'setting.scene-image-upscale.name': '场景图片',
@@ -577,6 +595,16 @@ const TRANSLATIONS = {
     'settingOption.change-wallpaper-mode.0': '顺序',
     'settingOption.change-wallpaper-mode.1': '反向顺序',
     'settingOption.change-wallpaper-mode.2': '随机',
+    'settingOption.wallpaper-transition.0': '关闭',
+    'settingOption.wallpaper-transition.1': '淡入淡出',
+    'settingOption.wallpaper-transition.2': '向左滑动',
+    'settingOption.wallpaper-transition.3': '向右滑动',
+    'settingOption.wallpaper-transition.4': '向上滑动',
+    'settingOption.wallpaper-transition.5': '向下滑动',
+    'settingOption.wallpaper-transition.6': '圆形扩散',
+    'settingOption.wallpaper-transition.7': '圆形收拢',
+    'settingOption.wallpaper-transition.8': '斜向擦除',
+    'settingOption.wallpaper-transition.9': '随机',
     'settingOption.content-fit.1': '覆盖',
     'settingOption.content-fit.2': '填充',
     'settingOption.content-fit.3': '拉伸',
@@ -1187,6 +1215,38 @@ const SETTINGS = [
   {section: 'general', key: 'volume', name: 'Volume Level', type: 'range', min: 0, max: 100, step: 1,
     afterSave: renderPlaybackControls},
   {section: 'general', key: 'show-panel-menu', name: 'Show Panel Menu', type: 'boolean'},
+  {
+    section: 'general',
+    key: 'wallpaper-transition',
+    name: 'Wallpaper Transition',
+    type: 'select',
+    valueType: 'integer',
+    defaultValue: 1,
+    options: [
+      ['0', 'Off'],
+      ['1', 'Crossfade'],
+      ['2', 'Slide left'],
+      ['3', 'Slide right'],
+      ['4', 'Slide up'],
+      ['5', 'Slide down'],
+      ['6', 'Circle out'],
+      ['7', 'Circle in'],
+      ['8', 'Diagonal wipe'],
+      ['9', 'Random'],
+    ],
+  },
+  {
+    section: 'general',
+    key: 'wallpaper-transition-duration',
+    name: 'Transition Duration',
+    note: 'Milliseconds',
+    type: 'range',
+    min: 100,
+    max: 3000,
+    step: 50,
+    defaultValue: 600,
+    debounce: 150,
+  },
   {section: 'general', key: 'change-wallpaper', name: 'Change Wallpaper Automatically', type: 'boolean'},
   {
     section: 'general',
@@ -2113,7 +2173,7 @@ function applySettingControlValue(definition, value) {
     renderApplicationRulesControl(control, definition, value);
     break;
   default:
-    control.value = value !== undefined && value !== null ? `${value}` : '';
+    control.value = value ?? definition.defaultValue ?? '';
     break;
   }
   if (output)
@@ -2392,7 +2452,8 @@ function createUpscaleControl(setting, label, save, allowInherit = false) {
 }
 
 function createSettingRow(definition) {
-  const row = document.createElement(definition.type === 'upscale' ? 'div' : 'label');
+  const hasMultipleControls = definition.type === 'upscale' || definition.key === 'wallpaper-transition';
+  const row = document.createElement(hasMultipleControls ? 'div' : 'label');
   row.className = 'setting-row';
   if (definition.type === 'upscale')
     row.classList.add('upscale-setting');
@@ -2474,7 +2535,72 @@ function buildSettings() {
     const target = document.querySelector(`.setting-list[data-section="${definition.section}"]`);
     target?.append(createSettingRow(definition));
   }
+  setupTransitionPreview();
   updateEmptySettingSections();
+}
+
+function setupTransitionPreview() {
+  const effect = app.settingControls.get('wallpaper-transition');
+  const duration = app.settingControls.get('wallpaper-transition-duration').control;
+  const preview = document.createElement('button');
+  preview.type = 'button';
+  preview.className = 'icon-button transition-preview';
+  preview.dataset.i18nTitle = preview.dataset.i18nAriaLabel = 'action.previewTransition';
+  preview.innerHTML = '<span class="sunrise"></span><span class="night"></span>';
+  effect.name.parentElement.classList.add('transition-label');
+  effect.name.after(preview);
+  effect.preview = preview;
+
+  // Local samples allow replay without changing the selected project or
+  // launching another renderer. The upper layer is the last visible sample.
+  function play() {
+    const selection = Number(effect.control.value);
+    if (!selection)
+      return;
+    const mode = selection === 9 ? 1 + Math.floor(Math.random() * 8) : selection;
+    const [incoming, outgoing] = preview.children;
+    for (const layer of preview.children)
+      layer.getAnimations().forEach(animation => animation.cancel());
+    preview.append(incoming);
+    preview.classList.add('is-playing');
+    const timing = {duration: Number(duration.value), easing: 'cubic-bezier(.333, 0, .667, 1)'};
+    const circle = ['circle(0%)', 'circle(71%)'];
+    let animation;
+    if (mode >= 2 && mode <= 5) {
+      const [x, y] = [[100, 0], [-100, 0], [0, 100], [0, -100]][mode - 2];
+      outgoing.animate({transform: ['none', `translate(${-x}%, ${-y}%)`]}, timing);
+      animation = incoming.animate({transform: [`translate(${x}%, ${y}%)`, 'none']}, timing);
+    } else if (mode === 6) {
+      animation = incoming.animate({clipPath: circle}, timing);
+    } else if (mode === 7) {
+      animation = outgoing.animate({clipPath: circle.reverse(), zIndex: [1, 1]}, timing);
+    } else if (mode === 8) {
+      const edge = preview.clientWidth + preview.clientHeight;
+      animation = incoming.animate({clipPath: [
+        'polygon(0 0, 0 0, 0 0)', `polygon(0 0, ${edge}px 0, 0 ${edge}px)`,
+      ]}, timing);
+    } else {
+      animation = incoming.animate({opacity: [0, 1]}, timing);
+    }
+    animation.onfinish = () => preview.classList.remove('is-playing');
+  }
+
+  preview.addEventListener('click', play);
+  for (const control of [effect.control, duration]) {
+    control.addEventListener('change', () => {
+      updateTransitionControls();
+      if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+        play();
+    });
+  }
+}
+
+function updateTransitionControls() {
+  const effect = app.settingControls.get('wallpaper-transition');
+  const duration = app.settingControls.get('wallpaper-transition-duration').control;
+  const off = effect.control.value === '0';
+  effect.preview.hidden = off;
+  duration.closest('.setting-row').hidden = off;
 }
 
 function updateEmptySettingSections() {
@@ -2512,6 +2638,7 @@ function populateSettings() {
       : app.global[definition.key];
     applySettingControlValue(definition, value);
   }
+  updateTransitionControls();
   app.populatingSettings = false;
 }
 
@@ -4622,7 +4749,7 @@ function enhanceSelect(nativeSelect) {
 
   function syncText() {
     text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
-    const label = nativeSelect.getAttribute('aria-label') || wrapper.closest('.property-row, label')
+    const label = nativeSelect.getAttribute('aria-label') || wrapper.closest('.property-row, .setting-row, label')
       ?.querySelector('.property-name, .setting-name, .visually-hidden')?.textContent;
     if (label)
       trigger.setAttribute('aria-label', label);
