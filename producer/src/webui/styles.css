@@ -691,19 +691,11 @@ h2 {
 }
 
 .filter-dropdown {
-  display: none;
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 100;
-  min-width: 260px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--elevated-solid);
-  box-shadow: var(--shadow-3);
+  width: min(300px, var(--popup-width));
+  max-height: 70dvh;
   padding: 12px;
 }
-.filter-dropdown.is-open { display: block; }
+
 .filter-dropdown-section { margin-bottom: 12px; }
 .filter-dropdown-section:last-child { margin-bottom: 0; }
 .filter-dropdown-label {
@@ -761,14 +753,25 @@ h2 {
 
 .topbar .custom-select { width: auto; }
 
-/* Hide browse-only controls in settings view (keep space) */
+.topbar .custom-select:has(#settingsCategory),
+.topbar:not(.is-settings) .settings-title,
 .topbar.is-settings .topbar-center,
 .topbar.is-settings .topbar-filter,
-.topbar.is-settings #projectSort,
-.topbar.is-settings #projectSort + .custom-select,
 .topbar.is-settings .custom-select:has(#projectSort) {
-  visibility: hidden;
-  pointer-events: none;
+  display: none;
+}
+
+.settings-title {
+  padding-left: 14px;
+  margin-left: 6px;
+  border-left: 1px solid var(--border-strong);
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.topbar.is-settings {
+  justify-content: space-between;
 }
 
 /* ----- Views ----- */
@@ -789,8 +792,9 @@ h2 {
 }
 
 #settingsView.view.is-active {
-  overflow: auto;
-  padding-right: 2px;
+  display: grid;
+  grid-template-columns: clamp(208px, 16vw, 236px) minmax(0, 1fr);
+  overflow: hidden;
 }
 
 /* ----- Browse Layout ----- */
@@ -811,7 +815,7 @@ h2 {
 /* ----- Panels (Project Column, Inspector, Settings Sections) ----- */
 .project-column,
 .inspector,
-.settings-section {
+#settingsView {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--content);
@@ -1215,6 +1219,38 @@ h2 {
   font-weight: 700;
 }
 
+.playlist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.playlist-actions button,
+.playlist-now button {
+  gap: 6px;
+  min-height: 33px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.playlist-next[hidden] {
+  display: none;
+}
+
+#favoritesToggle[aria-pressed="true"] {
+  background: var(--pink-20);
+  border-color: var(--pink-40);
+}
+
+#favoritesToggle[aria-pressed="true"] .icon,
+.project-favorite[aria-pressed="true"] .icon {
+  color: color-mix(in oklab, var(--pink), var(--danger) 32%);
+  fill: currentColor;
+}
+
 /* Filter chips (shared between topbar dropdown) */
 .filter-row {
   display: flex;
@@ -1412,8 +1448,409 @@ h2 {
   right: 14px;
 }
 
-.project-report-button {
+.project-favorite {
+  right: 54px;
+}
+
+/* Keep the list in reach while the collection scrolls. */
+@media (min-width: 761px) {
+  .project-column {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .library-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    margin: -7px -9px 0;
+    padding: 7px 9px 14px;
+  }
+}
+
+#projectGrid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 175px), 1fr));
+  padding-inline: 0;
+}
+
+.is-inspector-open #projectGrid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 160px), 1fr));
+}
+
+#projectGrid .project-select-button {
+  grid-template-rows: auto 58px;
+}
+
+#projectGrid .project-meta {
+  height: 58px;
+  align-content: center;
+  padding: 6px 40px 2px 7px;
+}
+
+#projectGrid .project-title {
+  display: block;
+  white-space: nowrap;
+}
+
+.project-more {
   left: 14px;
+}
+
+.project-more .icon {
+  stroke-width: 3.5;
+}
+
+.project-queue {
+  position: absolute;
+  right: 11px;
+  bottom: 18px;
+  z-index: 3;
+  width: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  height: 30px;
+  background: var(--fill-1);
+  color: var(--text-2);
+  border-radius: 50%;
+}
+
+.project-queue:hover,
+.project-queue[aria-pressed="true"] {
+  background: var(--accent-10);
+  color: var(--accent-hover);
+  box-shadow: inset 0 0 0 1px var(--accent-40);
+}
+
+#projectMenu,
+#libraryMenu,
+.filter-dropdown,
+.display-monitor-menu-list,
+.custom-select-dropdown {
+  position: fixed;
+  inset: auto;
+  z-index: 1000;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-1);
+  background: var(--elevated-solid);
+  box-shadow: var(--shadow-3);
+}
+
+#projectMenu {
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  padding: 5px;
+}
+
+#projectMenu:not([hidden]) {
+  display: grid;
+  min-width: min(185px, 95vw);
+}
+
+#projectMenu hr {
+  margin: 4px 6px;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+#projectMenu button {
+  width: 100%;
+  justify-content: flex-start;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  padding: 7px 14px 7px 10px;
+  gap: 10px;
+  font-size: 13px;
+  box-shadow: none;
+  outline-offset: -2px;
+}
+
+#projectMenu button:is(:hover, :focus-visible) {
+  background: var(--accent-10);
+  color: var(--accent-hover);
+}
+
+#projectMenu button:first-child .icon {
+  color: var(--accent);
+}
+
+#playlistBar {
+  flex-shrink: 0;
+  container-type: inline-size;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+#playlistBar.is-drop {
+  background: var(--accent-10);
+  border-radius: var(--radius);
+  outline: 2px dashed var(--accent-60);
+  outline-offset: 3px;
+}
+
+.playlist-toolbar,
+.playlist-transport,
+.playlist-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.playlist-toolbar button {
+  flex-shrink: 0;
+  gap: 6px;
+  min-height: 34px;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 13px;
+  padding: 5px 10px;
+}
+
+.playlist-toolbar .icon-button {
+  width: 34px;
+  min-width: 34px;
+  padding: 0;
+}
+
+.playlist-picker {
+  flex: 0 1 auto;
+}
+
+.playlist-picker .custom-select {
+  width: auto;
+  max-width: 290px;
+  min-width: 0;
+}
+
+.playlist-picker .custom-select-trigger.secondary-button {
+  font-weight: 650;
+  background: var(--fill-alt);
+}
+
+.playlist-picker .custom-select-trigger:is(:hover, [aria-expanded="true"]) {
+  color: var(--accent-hover);
+  background: var(--accent-10);
+}
+
+.playlist-picker .custom-select-arrow {
+  color: var(--text-3);
+}
+
+.playlist-picker .custom-select-dropdown {
+  min-width: min(max(180px, var(--anchor-width)), var(--popup-width));
+}
+
+.playlist-picker .custom-select-option:last-child {
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  margin-top: 4px;
+}
+
+#playlistCount {
+  flex-shrink: 0;
+  min-width: 19px;
+  padding: 2px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--fill-1);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+#playlistNotice {
+  flex: 1 4 100px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 13px;
+  margin-inline: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.playlist-transport {
+  margin-left: auto;
+}
+
+#playlistPlay {
+  background: var(--accent-10);
+  border-color: var(--accent-40);
+  color: color-mix(in oklab, var(--accent), var(--text-1) 25%);
+}
+
+#playlistPlay:hover:not(:disabled) {
+  background: var(--accent-20);
+}
+
+#playlistPlay .icon {
+  fill: currentColor;
+}
+
+#playlistExpand {
+  background: transparent;
+}
+
+#playlistExpand:hover {
+  background: var(--fill-1);
+}
+
+#playlistExpand[aria-expanded="false"] .icon {
+  transform: rotate(180deg);
+}
+
+#playlistClear:hover:not(:disabled) {
+  background: var(--danger-20);
+  color: var(--danger);
+}
+
+#playlistStrip {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  list-style: none;
+  padding: 7px 5px 5px;
+  margin: 5px -4px -4px;
+  gap: 10px;
+}
+
+#playlistStrip:not([hidden]) {
+  display: flex;
+}
+
+#playlistStrip li {
+  flex: 0 0 58px;
+  position: relative;
+}
+
+#playlistStrip .secondary-button {
+  display: block;
+  overflow: hidden;
+  width: 58px;
+  height: 58px;
+  padding: 0;
+  background: var(--fill-1);
+  border-radius: var(--radius-sm);
+  cursor: grab;
+}
+
+#playlistStrip li:is([aria-current], .is-drop) .secondary-button {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#playlistStrip img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+#playlistStrip .icon-button {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-height: 21px;
+  min-width: 21px;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: var(--content-solid);
+  box-shadow: var(--shadow-1);
+}
+
+#playlistStrip .icon-button:hover {
+  color: var(--danger);
+}
+
+#playlistStrip .icon-button .icon {
+  width: 13px;
+  height: 13px;
+}
+
+@media (hover: hover) {
+  #playlistStrip li:not(:hover, :focus-within) .icon-button {
+    opacity: 0;
+  }
+}
+
+@container (max-width: 700px) {
+  .playlist-toolbar,
+  .playlist-transport {
+    gap: 5px;
+  }
+
+  #playlistNotice,
+  .playlist-toolbar button:not(.custom-select-trigger) span {
+    display: none;
+  }
+
+  .playlist-toolbar button:not(.custom-select-trigger) {
+    width: 34px;
+    padding: 0;
+  }
+
+  .playlist-toolbar .custom-select-trigger {
+    gap: 4px;
+    padding-inline: 7px;
+  }
+}
+
+@container (max-width: 390px) {
+  .playlist-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .playlist-picker {
+    flex: 1;
+  }
+
+  .playlist-transport {
+    flex: 1 0 100%;
+  }
+
+  #playlistPlay {
+    flex-grow: 1;
+  }
+
+  #playlistPlay span {
+    display: inline;
+  }
+}
+
+@media (max-width: 760px) {
+  #projectGrid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
+    padding-bottom: 14px;
+  }
+
+  #playlistBar {
+    position: sticky;
+    z-index: 8;
+    bottom: 0;
+    padding: 10px 12px;
+    margin: 0 -12px -10px;
+    border-radius: var(--radius);
+    background: var(--content-solid);
+    box-shadow: var(--shadow-2);
+  }
+
+  #projectGrid .project-action {
+    width: 30px;
+    min-width: 30px;
+    min-height: 30px;
+    height: 30px;
+  }
+
+  .project-favorite {
+    right: 49px;
+  }
 }
 
 .project-action {
@@ -1444,10 +1881,19 @@ h2 {
 
 .project-card:hover .project-action,
 .project-card:focus-within .project-action,
-.project-card.is-active .project-action {
+.project-card.is-active .project-action,
+.project-favorite[aria-pressed="true"] {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0) scale(1);
+}
+
+@media (hover: none) {
+  #projectGrid .project-action {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
 }
 
 .project-action:hover {
@@ -1780,7 +2226,8 @@ h2 {
   margin-inline-start: var(--upscale-indent);
 }
 
-.setting-row.upscale-setting {
+.setting-row.upscale-setting,
+.setting-row:has(.application-rules-control) {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -2135,45 +2582,91 @@ h2 {
 }
 
 /* ----- Settings ----- */
-.settings-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(320px, 1fr));
-  gap: 16px;
+#settingsNav {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 18px 12px;
+  border-right: 1px solid var(--border);
+  background: color-mix(in oklab, var(--bg) 48%, transparent);
+  overflow: auto;
+}
+
+#settingsNav .tab {
+  justify-content: flex-start;
+  flex: none;
+  gap: 11px;
+  min-height: 42px;
+  padding: 6px 12px;
+  text-align: left;
+  color: var(--text-2);
+  font-weight: 550;
+  background: transparent;
+  border-radius: 9px;
+}
+
+#settingsNav .tab:hover {
+  background: var(--fill-1);
+}
+
+#settingsNav .icon {
+  width: 18px;
+  height: 18px;
+}
+
+#settingsNav .tab[aria-current] {
+  background: var(--accent-10);
+  color: color-mix(in oklab, var(--accent), var(--text-1) 32%);
+  box-shadow: inset 0 0 0 1px var(--accent-20);
+  font-weight: 700;
+}
+
+#settingsForm {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--fill-alt);
 }
 
 .settings-section {
-  position: relative;
-  padding: 16px;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  border: 0;
+  padding: 21px 24px;
 }
 
-.settings-section:has(.custom-select.is-open) {
-  z-index: 20;
-}
-
-.settings-section.is-empty {
+.settings-section.is-empty,
+.settings-section[hidden] {
   display: none;
 }
 
 .settings-section h2 {
   margin-bottom: 12px;
+  font-size: 17px;
 }
 
-@media (min-width: 1081px) {
-  .settings-grid {
-    grid-template-rows: max-content auto;
-  }
+#settingsForm .setting-row {
+  padding-block: 9px;
+}
 
-  .scene-section {
-    grid-row: 1 / span 2;
-    grid-column: 2;
-    align-self: start;
-  }
+#settingsForm .setting-row:last-child {
+  border-bottom: 0;
+}
+
+#smartPlaylists,
+#smartPlaylists .setting-list {
+  border-top: 1px solid var(--border);
+}
+
+#smartPlaylists .setting-list {
+  margin-top: 12px;
+  padding-top: 3px;
 }
 
 .library-section {
   --library-accent: color-mix(in oklab, var(--accent), var(--text-1) 33%);
   min-width: 0;
-  margin: 0;
 }
 
 :root[data-theme="dark"] .library-section {
@@ -2200,18 +2693,26 @@ h2 {
   position: relative;
 }
 
-#libraryAdd {
+#libraryAdd,
+#playlistAdd {
+  width: 138px;
   min-height: 33px;
   padding: 5px 11px;
   gap: 5px;
   border-radius: 9px;
   font-size: 13px;
+  white-space: nowrap;
   color: var(--library-accent);
   background: var(--accent-10);
   border-color: var(--accent-20);
   box-shadow: none;
 }
 
+:lang(zh):is(#libraryAdd, #playlistAdd) {
+  width: 118px;
+}
+
+#playlistAdd:hover,
 #libraryAdd:hover,
 #libraryAdd[aria-expanded="true"] {
   background: var(--accent-20);
@@ -2229,18 +2730,9 @@ h2 {
 }
 
 #libraryMenu {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 10;
-  width: min(318px, calc(100vw - 60px));
+  width: min(318px, var(--popup-width));
   max-height: 65dvh;
-  overflow: auto;
   padding: 6px;
-  background: var(--elevated-solid);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-3);
 }
 
 #libraryMenu button {
@@ -2376,7 +2868,8 @@ h2 {
 }
 
 .library-paths button,
-#libraryDialog .icon-button {
+#libraryDialog .icon-button,
+.playlist-dialog .report-header .icon-button {
   width: 32px;
   min-width: 32px;
   min-height: 32px;
@@ -2394,8 +2887,13 @@ h2 {
   background: var(--danger-20);
 }
 
-#libraryDialog {
+#libraryDialog,
+#confirmDialog {
   width: min(470px, calc(100% - 24px));
+}
+
+#confirmMessage {
+  white-space: pre-line;
 }
 
 #libraryDialog form {
@@ -2403,17 +2901,356 @@ h2 {
   gap: 14px;
 }
 
-#libraryDialog .report-header {
+#libraryDialog .report-header,
+.playlist-dialog .report-header {
   align-items: center;
 }
 
-#libraryDialog h2 {
+#libraryDialog h2,
+#confirmDialog h2,
+.playlist-dialog .report-header h2 {
   margin: 0;
   font-size: 16px;
 }
 
-#libraryDialog .icon-button:hover {
+#libraryDialog .icon-button:hover,
+.playlist-dialog .report-header .icon-button:hover {
   background: var(--fill-1);
+}
+
+/* Smart playlists */
+.playlist-now {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.playlist-now button {
+  flex-shrink: 0;
+}
+
+#playlistStatus {
+  overflow-wrap: anywhere;
+}
+
+#playlistRules {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 8px 0 12px;
+  padding: 0;
+  max-height: min(350px, 50dvh);
+  overflow-y: auto;
+}
+
+#playlistRules:empty {
+  display: none;
+}
+
+#playlistRules li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 4px;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--fill-alt);
+  padding: 5px 9px;
+}
+
+#playlistRules li[aria-current] {
+  border-color: var(--accent-60);
+  background: var(--accent-10);
+}
+
+#playlistRules button {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  outline-offset: -2px;
+}
+
+#playlistRules button:hover:not(:disabled) {
+  background: var(--fill-1);
+}
+
+#playlistRules .icon-button {
+  width: 28px;
+  min-width: 28px;
+  min-height: 30px;
+}
+
+.playlist-edit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  text-align: left;
+  padding: 6px;
+  gap: 0;
+}
+
+.playlist-name {
+  display: flex;
+  min-width: 0;
+  gap: 8px;
+  align-items: center;
+}
+
+.playlist-name span {
+  flex: none;
+  padding: 1px 7px;
+  background: var(--fill-1);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.playlist-name strong,
+.playlist-edit .setting-note {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.playlist-edit .setting-note {
+  font-weight: 500;
+}
+
+.playlist-dialog {
+  scroll-padding-bottom: 72px;
+}
+
+.playlist-dialog form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.playlist-dialog label,
+.playlist-dialog input {
+  min-width: 0;
+}
+
+.playlist-dialog label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.playlist-pair,
+.playlist-criteria {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.playlist-time {
+  display: grid;
+  gap: 6px;
+}
+
+.playlist-time > div:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#playlistRange {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 6px;
+  align-items: center;
+}
+
+#playlistRange input {
+  padding-inline: 6px;
+}
+
+#playlistRange input:disabled {
+  opacity: 0.5;
+  background: var(--fill-1);
+}
+
+#playlistTimeHint.is-error {
+  color: var(--danger);
+}
+
+.playlist-fill,
+.playlist-order {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+#playlistFilters:not([hidden]) {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.playlist-dialog .playlist-order .setting-note {
+  grid-column: 1 / -1;
+}
+
+.playlist-dialog input[type="checkbox"] {
+  margin: 0;
+}
+
+.playlist-dialog .playlist-pair > label {
+  height: 100%;
+  grid-template-rows: 1fr auto;
+  align-items: end;
+}
+
+.playlist-dialog :is(.custom-select-trigger, input:not([type="checkbox"])) {
+  height: 36px;
+}
+
+#playlistFilters p {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.tag-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.tag-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 112px;
+  overflow-y: auto;
+  padding: 3px;
+  margin: -3px;
+}
+
+.tag-chips:empty {
+  display: none;
+}
+
+.tag-chips button {
+  min-height: 27px;
+  padding: 4px 9px;
+  gap: 5px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+
+.tag-selected button {
+  color: color-mix(in oklab, var(--accent), var(--text-1) 30%);
+  border-color: var(--accent-40);
+  background: var(--accent-10);
+}
+
+.playlist-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px;
+  background: var(--fill-1);
+  border-radius: var(--radius);
+  font-size: 14px;
+}
+
+.playlist-preview p {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+#playlistThumbnails {
+  display: flex;
+  gap: 4px;
+}
+
+#playlistThumbnails span {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  background: var(--accent-20);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  font-weight: 700;
+}
+
+#playlistThumbnails img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.playlist-dialog .report-actions {
+  position: sticky;
+  bottom: -20px;
+  z-index: 1;
+  margin: -4px -4px -10px;
+  padding: 8px 4px 10px;
+  background: var(--elevated-solid);
+}
+
+@media (max-height: 800px) {
+  #playlistDialog form {
+    gap: 9px;
+  }
+
+  #playlistFilters:not([hidden]),
+  #playlistDialog .tag-picker {
+    gap: 6px;
+  }
+
+  #playlistDialog .playlist-order,
+  #playlistDialog .playlist-fill {
+    padding-top: 8px;
+  }
+
+  #playlistDialog .playlist-preview {
+    padding-block: 8px;
+  }
+}
+
+#playlistDelete {
+  margin-right: auto;
+}
+
+@media (max-width: 580px) {
+  .playlist-actions button span {
+    display: none;
+  }
+
+  .playlist-actions button {
+    width: 34px;
+    padding: 0;
+  }
+
+  #playlistDialog .playlist-pair,
+  .playlist-criteria {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  #smartPlaylists .setting-row {
+    grid-template-columns: minmax(0, 1fr) minmax(100px, 45%);
+  }
 }
 
 .assets-directory {
@@ -2542,7 +3379,7 @@ h2 {
   gap: 6px;
 }
 
-.report-dialog label span {
+.report-dialog label > span {
   font-size: 13px;
   font-weight: 700;
 }
@@ -2604,12 +3441,15 @@ h2 {
 
 .application-rules-control {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
   gap: 8px;
   width: 100%;
 }
 
 .application-rule-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -2621,8 +3461,9 @@ h2 {
 }
 
 .application-rule-row input,
-.application-rule-row select {
+.application-rule-row .custom-select {
   width: 100%;
+  min-width: 0;
 }
 
 .application-rule-remove {
@@ -2636,10 +3477,28 @@ h2 {
   justify-self: stretch;
 }
 
+@container (max-width: 445px) {
+  .application-rule-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) 34px;
+  }
+
+  .application-rule-row input {
+    grid-column: 1 / 3;
+  }
+
+  .application-rule-remove {
+    grid-area: 1 / 3;
+  }
+
+  .application-rule-row .custom-select:nth-last-child(2) {
+    grid-column: 2 / -1;
+  }
+}
+
 .setting-row,
 .reset-defaults,
 .upscale-setting .upscale-field {
-  grid-template-columns: minmax(0, 1fr) minmax(140px, 44%);
+  grid-template-columns: minmax(0, 1fr) minmax(140px, min(44%, 310px));
 }
 
 /* State details (developer section) */
@@ -2876,27 +3735,16 @@ pre {
 }
 
 .display-monitor-menu-list {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
-  display: none;
-  min-width: 166px;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--elevated-solid);
-  box-shadow: var(--shadow-3);
-}
-
-.display-monitor-menu.is-open .display-monitor-menu-list {
-  display: grid;
+  padding: 4px;
+  min-width: min(166px, var(--popup-width));
+  max-width: var(--popup-width);
 }
 
 .display-monitor-menu-item {
   justify-content: flex-start;
   min-height: 36px;
   width: 100%;
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-1);
   padding: 8px 12px;
@@ -2943,10 +3791,6 @@ pre {
 
 /* ----- Responsive: Medium (< 1080px) ----- */
 @media (max-width: 1080px) {
-  .settings-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .browse-layout.is-inspector-open {
     grid-template-columns: 1fr;
   }
@@ -2996,6 +3840,29 @@ pre {
   }
 }
 
+@media (max-width: 860px) {
+  #settingsView.view.is-active {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #settingsNav {
+    display: none;
+  }
+
+  .topbar.is-settings .custom-select:has(#settingsCategory) {
+    display: block;
+    width: min(100%, 280px);
+  }
+
+  .settings-section {
+    padding: 16px 14px;
+  }
+
+  .settings-section h2 {
+    font-size: 15px;
+  }
+}
+
 /* ----- Responsive: Small (< 760px) ----- */
 @media (max-width: 760px) {
   .is-workshop .project-column {
@@ -3010,18 +3877,6 @@ pre {
   .is-workshop #workshopSummary:not(:empty) {
     flex-basis: 100%;
     max-height: none;
-  }
-
-  .is-workshop .topbar-right {
-    grid-template-columns: auto minmax(120px, 1fr) repeat(4, 36px) minmax(64px, 0.6fr);
-  }
-
-  .is-workshop-item.is-workshop .topbar-right {
-    grid-template-columns: repeat(4, 36px) 1fr;
-  }
-
-  .is-workshop .topbar-right .custom-select:has(#workshopSort) {
-    width: 100%;
   }
 
   body {
@@ -3042,15 +3897,13 @@ pre {
 
   .browse-layout,
   .project-column,
-  .inspector,
-  #settingsView.view.is-active {
+  .inspector {
     min-height: var(--compact-panel-height);
   }
 
   .project-column,
   .inspector,
-  .inspector-properties,
-  #settingsView.view.is-active {
+  .inspector-properties {
     overflow: visible;
   }
 
@@ -3064,52 +3917,74 @@ pre {
     max-height: none;
   }
 
+  .app-shell:has(.topbar.is-settings) {
+    height: 100dvh;
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  /* Keep the common actions in the first row. The category picker occupies
+   * the same second row as search, filters and sorting in the library. */
   .topbar {
+    --bar-button-size: 36px;
+    --bar-language-width: 80px;
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) repeat(4, var(--bar-button-size)) var(--bar-language-width);
     height: auto;
-    min-height: 52px;
-    gap: 10px;
+    gap: 10px 6px;
     padding: 8px 12px;
   }
 
-  .topbar-left {
-    justify-content: flex-start;
+  .topbar-right {
+    display: contents;
+  }
+
+  .topbar.is-settings .topbar-left {
+    grid-column: 1 / 4;
   }
 
   .topbar-center {
-    display: block;
-    min-width: 0;
+    grid-column: 1 / 4;
+    grid-row: 2;
+  }
+
+  .is-workshop-item .topbar-center,
+  .topbar.is-settings .custom-select:has(#settingsCategory) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
   }
 
   .topbar-search {
     max-width: none;
   }
 
-  .topbar-right {
-    display: grid;
-    grid-template-columns: minmax(76px, 1fr) minmax(84px, 1fr) repeat(4, 36px) minmax(58px, 0.8fr);
-    gap: 6px;
-    align-items: center;
-    justify-content: stretch;
-    min-width: 0;
-  }
-
   .topbar-filter,
-  .language-field,
-  .topbar-right .custom-select {
-    min-width: 0;
+  #workshopFilterToggle {
+    grid-column: 4;
+    grid-row: 2;
+  }
+
+  .topbar .custom-select:has(#projectSort, #workshopSort) {
+    grid-column: 5 / 7;
+    grid-row: 2;
     width: 100%;
   }
 
-  #projectSort,
-  #projectSort + .custom-select,
-  .custom-select:has(#projectSort) {
-    width: 100%;
+  .topbar .icon-button,
+  .topbar-filter > .secondary-button,
+  #workshopFilterToggle {
+    min-width: var(--bar-button-size);
+    width: var(--bar-button-size);
+    padding: 0;
   }
 
-  .topbar-right .icon-button {
-    width: 36px;
+  .topbar-filter > .secondary-button span,
+  #workshopFilterToggle span {
+    display: none;
+  }
+
+  .language-field {
+    width: 100%;
   }
 
   .project-grid {
@@ -3131,10 +4006,7 @@ pre {
     min-width: 440px;
   }
 
-  .property-row,
-  .setting-row,
-  .reset-defaults,
-  .upscale-setting .upscale-field {
+  .property-row {
     grid-template-columns: 1fr;
   }
 
@@ -3152,23 +4024,20 @@ pre {
     width: 100%;
   }
 
-  .application-rule-row {
-    grid-template-columns: minmax(0, 1fr) 34px;
-  }
-
-  .application-rule-row input,
-  .application-rule-row select {
-    grid-column: 1 / -1;
-  }
-
-  .application-rule-remove {
-    grid-column: 2;
-    justify-self: end;
-  }
 }
 
 /* ----- Responsive: Extra small ----- */
 @media (max-width: 580px) {
+  .setting-row,
+  .reset-defaults,
+  .upscale-setting .upscale-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .setting-row:has(.setting-control > input[type="checkbox"]) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
   .display-layout {
     min-width: 284px;
   }
@@ -3182,21 +4051,9 @@ pre {
     grid-template-columns: minmax(0, 320px);
   }
 
-  #libraryAdd {
+  #libraryAdd,
+  #playlistAdd {
     padding-inline: 8px;
-  }
-
-  .app-shell.is-workshop .topbar-right {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .app-shell.is-workshop .topbar-right .custom-select:has(#workshopSort) {
-    flex: 1 0 calc(100% - 112px);
-  }
-
-  .app-shell.is-workshop .language-field {
-    flex: 1;
   }
 
   .project-column-header {
@@ -3209,6 +4066,10 @@ pre {
 }
 
 @media (max-width: 460px) {
+  .playlist-dialog .report-actions {
+    bottom: -14px;
+  }
+
   #workshopPages > :not([aria-current]) {
     display: none;
   }
@@ -3235,20 +4096,22 @@ pre {
 
   .topbar {
     padding: 8px 10px;
+    --bar-button-size: 34px;
+    --bar-language-width: 66px;
+    column-gap: 5px;
   }
 
-  .topbar-right {
-    grid-template-columns: minmax(66px, 1fr) minmax(70px, 1fr) repeat(4, 36px) minmax(54px, 0.78fr);
-    gap: 4px;
+  .topbar-left {
+    gap: 5px;
   }
 
-  .topbar-filter > .secondary-button {
-    gap: 6px;
-    padding: 0 7px;
+  .topbar .custom-select:has(#projectSort) .custom-select-trigger::before {
+    display: none;
   }
 
-  .language-field {
-    width: 100%;
+  .topbar .custom-select-trigger {
+    padding-inline: 8px;
+    gap: 3px;
   }
 
   h1 {
@@ -3283,11 +4146,18 @@ pre {
   }
 }
 
+@media (max-width: 400px) {
+  .settings-title {
+    display: none;
+  }
+}
+
 /* ===================================================
    Custom Select Dropdown
    =================================================== */
 .custom-select {
   position: relative;
+  min-width: 0;
   width: 100%;
   user-select: none;
 }
@@ -3315,9 +4185,16 @@ pre {
   border-color: var(--border-strong);
 }
 
-.custom-select.is-open .custom-select-trigger {
+.custom-select.is-open .custom-select-trigger,
+.custom-select-trigger:focus-visible {
   border-color: var(--accent-60);
   box-shadow: 0 0 0 3px var(--accent-20);
+  outline: none;
+}
+
+.custom-select-trigger[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .custom-select-trigger-text {
@@ -3342,58 +4219,49 @@ pre {
 }
 
 .custom-select-dropdown {
-  position: absolute;
-  inset: auto 0;
-  top: calc(100% + 6px);
-  z-index: 100;
+  padding: 4px;
+  width: max-content;
+  min-width: min(var(--anchor-width), var(--popup-width));
+  max-width: min(max(360px, var(--anchor-width)), var(--popup-width));
   max-height: 240px;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--elevated-solid);
-  box-shadow: var(--shadow-3);
-  opacity: 0;
-  transform: translateY(-4px) scale(0.96);
-  pointer-events: none;
-  transition:
-    opacity 200ms ease,
-    transform 200ms ease;
+  text-align: left;
+  font-weight: 400;
+  transform-origin: top;
 }
 
-.custom-select.is-open .custom-select-dropdown {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  pointer-events: auto;
+.custom-select-dropdown.opens-above {
+  transform-origin: bottom;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .custom-select-dropdown:not([hidden]) {
+    animation: select-open 140ms ease-out;
+  }
+}
+
+@keyframes select-open {
+  from { opacity: 0; transform: scale(0.97); }
 }
 
 .custom-select-option {
   display: flex;
   align-items: center;
   min-height: 34px;
-  padding: 6px 12px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
   font-size: 13px;
   cursor: pointer;
   transition: background 150ms ease;
 }
 
-.custom-select-option:first-child {
-  border-radius: var(--radius) var(--radius) 0 0;
-}
-
-.custom-select-option:last-child {
-  border-radius: 0 0 var(--radius) var(--radius);
-}
-
-.custom-select-option:hover {
+.custom-select-option:hover,
+.custom-select-option.is-active {
   background: var(--accent-10);
 }
 
 .custom-select-option.is-selected {
   background: var(--accent-20);
-  color: var(--accent);
+  color: color-mix(in oklab, var(--accent), var(--text-1) 30%);
   font-weight: 700;
-}
-
-.custom-select-option.is-active {
-  background: var(--accent-10);
 }

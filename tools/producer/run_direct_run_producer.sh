@@ -42,6 +42,7 @@ done
 mkdir -p "$(dirname "${SOCKET}")"
 
 export VIVID_DISPLAY_SOCKET="${SOCKET}"
+export VIVID_WEBUI_ROOT="${VIVID_WEBUI_ROOT:-${VIVID_WEBUI_SOURCE_DIR}}"
 export G_MESSAGES_DEBUG="${G_MESSAGES_DEBUG:-all}"
 export GST_DEBUG="${GST_DEBUG:-2}"
 exec "${PRODUCER_BIN}" \

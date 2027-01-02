@@ -62,6 +62,7 @@ J = {
     "CONTROL_ENVELOPE": {
         "code": "code",
         "configSaved": "configSaved",
+        "ifPlaylistSerial": "ifPlaylistSerial",
         "message": "message",
         "ok": "ok",
         "requestId": "requestId",

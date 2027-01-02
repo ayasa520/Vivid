@@ -20,6 +20,7 @@ ERROR_NAMES = {
     304: "CONTROL_NO_FRAME",
     305: "CONTROL_SCREENSHOT_BUSY",
     306: "CONTROL_SCREENSHOT_FAILED",
+    307: "CONTROL_PLAYLIST_CHANGED",
 }
 
 ERROR_DOMAINS = {
@@ -42,6 +43,7 @@ ERROR_DOMAINS = {
     304: "control",
     305: "control",
     306: "control",
+    307: "control",
 }
 
 ERROR_TERMINAL = {
@@ -64,6 +66,7 @@ ERROR_TERMINAL = {
     304: False,
     305: False,
     306: False,
+    307: False,
 }
 
 BIND_FAILED_REASON_NAMES = {

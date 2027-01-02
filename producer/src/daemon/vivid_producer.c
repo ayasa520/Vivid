@@ -11,6 +11,7 @@
 #include "vivid_frame_clock.h"
 #include "vivid_frame_delivery.h"
 #include "vivid_json.h"
+#include "vivid_playlist.h"
 #include "vivid_producer_config.h"
 #include "vivid_route_table.h"
 #include "vivid_screenshot.h"
@@ -76,6 +77,7 @@ typedef struct
 {
     Client* client;
     guint64 request_id;
+    guint16 opcode;
 } PendingSetState;
 
 typedef struct
@@ -142,6 +144,8 @@ struct _Producer
     GPtrArray* clients;
     GMainLoop* loop;
     VividProducerConfig config;
+    VividPlaylist* playlist;
+    guint playlist_timer;
     VividRendererRegistry* renderer_registry;
     VividProducerRenderer* renderer;
     const gchar* missing_nvidia_extension;
@@ -190,6 +194,7 @@ static void producer_sync_route_frame_sources(Producer* producer);
 static void producer_evaluate_pending_set_state(Producer* producer);
 static void producer_maybe_finish_shutdown(Producer* producer);
 static Output* producer_primary_output(Producer* producer);
+static gboolean producer_clone_route_waiting_for_primary(Producer* producer);
 static Output* producer_output_for_display_key(Producer* producer, const gchar* display_key);
 static gboolean send_set_config(Client* client, const Output* output);
 static gchar* gpu_uuid_to_hex(const guint8 uuid[VIVID_GPU_DEVICE_UUID_BYTES]);
@@ -854,6 +859,39 @@ build_outputs_json_array(Producer* producer)
     return array;
 }
 
+static gchar*
+playlist_local_time(void)
+{
+    /* A suspend, daylight saving or time zone change can move wall time
+     * independently of the monotonic playback interval. */
+    g_autoptr(GDateTime) local = g_date_time_new_now_local();
+    return g_date_time_format(local, "%H:%M");
+}
+
+static GPtrArray*
+producer_playlist_keys(Producer* producer, gboolean playing_only)
+{
+    GPtrArray* keys = g_ptr_array_new();
+    if (!producer->config.change_wallpaper)
+        return keys;
+    if (producer_uses_clone_routes(producer)) {
+        const Output* primary = producer_primary_output(producer);
+        if (primary && !producer_clone_route_waiting_for_primary(producer))
+            g_ptr_array_add(keys, primary->display_key);
+        return keys;
+    }
+    for (guint i = 0; i < producer->clients->len; ++i) {
+        Client* client = g_ptr_array_index(producer->clients, i);
+        for (guint j = 0; j < client->outputs->len; ++j) {
+            Output* output = g_ptr_array_index(client->outputs, j);
+            if (playing_only && output->route && output->route->policy_paused)
+                continue;
+            g_ptr_array_add(keys, output->display_key);
+        }
+    }
+    return keys;
+}
+
 static void
 add_renderer_status(Producer* producer, JsonObject* object)
 {
@@ -910,6 +948,10 @@ add_renderer_status(Producer* producer, JsonObject* object)
     json_object_set_array_member(object, "renderer-errors", errors);
     json_object_set_object_member(object, "renderer-error-targets", error_targets);
     json_object_set_object_member(object, "renderer-upscaling", upscales);
+    g_autoptr(GPtrArray) keys = producer_playlist_keys(producer, FALSE);
+    g_autofree gchar* clock = keys->len ? playlist_local_time() : NULL;
+    json_object_set_object_member(object, "playlist",
+        vivid_playlist_status(producer->playlist, &producer->config, keys, clock));
 }
 
 static gchar*
@@ -1442,10 +1484,10 @@ producer_supersede_pending_set_state(Producer* producer)
 
     producer->pending_set_state.client = NULL;
     send_control_error(pending.client,
-                       VIVID_DISPLAY_CONTROL_SET_STATE,
+                       pending.opcode,
                        VIVID_DISPLAY_ERR_CONTROL_SUPERSEDED,
                        pending.request_id,
-                       "renderer startup was superseded by a newer SET_STATE request");
+                       "renderer startup was superseded by a newer request");
 }
 
 static void
@@ -1481,7 +1523,7 @@ producer_evaluate_pending_set_state(Producer* producer)
                   pending.request_id,
                   startup_error ? startup_error : "unknown renderer startup error");
         send_control_error(pending.client,
-                           VIVID_DISPLAY_CONTROL_SET_STATE,
+                           pending.opcode,
                            VIVID_DISPLAY_ERR_CONTROL_RENDERER_START_FAILED,
                            pending.request_id,
                            startup_error ? startup_error
@@ -1492,7 +1534,7 @@ producer_evaluate_pending_set_state(Producer* producer)
     g_message("VividProducer: control request=%" G_GUINT64_FORMAT
               " completed after all required renderer workers became ACTIVE",
               pending.request_id);
-    send_control_ack(pending.client, VIVID_DISPLAY_CONTROL_SET_STATE, TRUE, pending.request_id);
+    send_control_ack(pending.client, pending.opcode, TRUE, pending.request_id);
 }
 
 static gboolean G_GNUC_PRINTF(4, 5)
@@ -2358,6 +2400,7 @@ output_free(Output* output)
     vivid_route_detach(output);
     output_release_buffers(output);
     vivid_frame_queue_forget_output(output->client->producer->frame_queue, output->output_id);
+    vivid_playlist_forget_display(output->client->producer->playlist, output->display_key);
     g_free(output->desktop);
     g_free(output->display_key);
     g_free(output->reported_display_key);
@@ -4584,6 +4627,110 @@ handle_screenshot(Client* client, JsonObject* payload, guint64 request_id)
     return TRUE;
 }
 
+static void
+producer_commit_config(Producer* producer, VividConfigChanges changes, JsonObject* patch)
+{
+    vivid_producer_config_schedule_save(&producer->config);
+    producer_relayout_outputs(producer);
+    const gboolean resume = patch ? producer_reapply_window_policy(producer, patch)
+                                   : changes.rebind_outputs && producer_update_window_policy(producer).resume;
+    producer_apply_config_to_renderers(producer);
+    if (changes.render_device_changed) {
+        /* Images from the retiring device need not be importable by its
+         * replacement, even when both drivers report the same modifier. */
+        for (guint i = 0; i < producer->routes->len; ++i) {
+            RenderRoute* route = g_ptr_array_index(producer->routes, i);
+            route->switch_requested = FALSE;
+            vivid_transition_cancel(route);
+        }
+    }
+    /* The diagnostic GBM allocator borrows its original descriptor. Normal
+     * wallpaper buffers belong to the workers, so the release queue can
+     * follow the selected GPU without keeping the previous one open. */
+    if (changes.render_device_changed && !producer->gbm_device)
+        producer_open_frame_queue(producer);
+    producer_sync_frame_rate_from_config(producer, "control");
+    producer_apply_playback_policy(producer);
+
+    /* Consumer capabilities describe the display GPU. The producer GPU is
+     * part of each buffer generation, so a switch needs the same unbind and
+     * renegotiation as a project change. Reconnecting here would tear down
+     * the worker that just delivered the first frame on the new device. */
+    if (changes.rebind_outputs || changes.render_device_changed || resume)
+        producer_rebind_all_outputs(producer);
+}
+
+static gboolean
+producer_step_playlist(Producer* producer, const Output* target)
+{
+    const gint64 now_usec = g_get_monotonic_time();
+    /* Opening settings can trigger a focus-based pause. Refresh the shared
+     * library once per tick even if all renderers are suspended. A pending
+     * controller selection still owns its first frame, and paused outputs
+     * retain their current wallpaper and playback cursor. */
+    vivid_playlist_refresh(producer->playlist, &producer->config, now_usec);
+    if (!target && (producer->pending_set_state.client || !producer->user_playing ||
+                    producer->policy_paused || producer->policy_stopped))
+        return FALSE;
+
+    g_autofree gchar* clock = playlist_local_time();
+    if (target && !producer_uses_clone_routes(producer))
+        return vivid_playlist_step(producer->playlist, &producer->config, target->display_key,
+                                   now_usec, clock, TRUE);
+
+    g_autoptr(GPtrArray) keys = producer_playlist_keys(producer, target == NULL);
+    gboolean changed = FALSE;
+    for (guint i = 0; i < keys->len; ++i) {
+        const gchar* key = g_ptr_array_index(keys, i);
+        changed |= vivid_playlist_step(producer->playlist, &producer->config,
+                                       key, now_usec, clock, target != NULL);
+    }
+    return changed;
+}
+
+static gboolean
+producer_playlist_tick(gpointer data)
+{
+    Producer* producer = data;
+    if (!producer->shutdown_requested && producer_registered_output_count(producer) &&
+        producer_step_playlist(producer, NULL)) {
+        producer_clear_renderer_startup_errors(producer);
+        producer_commit_config(producer, (VividConfigChanges){ .rebind_outputs = TRUE }, NULL);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+producer_sync_playlist(Producer* producer)
+{
+    if (!producer->config.change_wallpaper)
+        g_clear_handle_id(&producer->playlist_timer, g_source_remove);
+    else if (!producer->playlist_timer)
+        producer->playlist_timer = g_timeout_add_seconds(1, producer_playlist_tick, producer);
+}
+
+static gboolean
+playlist_only_patch(JsonObject* payload)
+{
+    JsonObjectIter iter;
+    const gchar* name;
+    gboolean has_setting = FALSE;
+    json_object_iter_init(&iter, payload);
+    while (json_object_iter_next(&iter, &name, NULL)) {
+        if (g_str_equal(name, "requestId"))
+            continue;
+        if (!g_str_equal(name, "change-wallpaper") &&
+            !g_str_equal(name, "change-wallpaper-mode") &&
+            !g_str_equal(name, "change-wallpaper-interval") &&
+            !g_str_equal(name, "wallpaper-metadata") &&
+            !g_str_equal(name, "smart-playlists") &&
+            !g_str_equal(name, "project-browser-filter-state"))
+            return FALSE;
+        has_setting = TRUE;
+    }
+    return has_setting;
+}
+
 static gboolean
 handle_control(Client* client, const guint8* body, gsize body_len)
 {
@@ -4657,13 +4804,41 @@ handle_control(Client* client, const guint8* body, gsize body_len)
         return TRUE;
     }
 
-    VividConfigChanges changes;
+    const gchar* expected = VIVID_JSON_CONTROL_ENVELOPE_IF_PLAYLIST_SERIAL;
+    if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE && json_object_has_member(payload, expected)) {
+        /* A controller may be replacing the complete per-output table to edit
+         * just one wallpaper. Reject a stale table before applying any part of
+         * the patch, so the edit can be replayed on the latest selection. */
+        guint64 serial;
+        if (!vivid_json_read_uint64(json_object_get_member(payload, expected), &serial) ||
+            serial != vivid_playlist_serial(client->producer->playlist))
+            return send_control_error(client, header.opcode, VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED,
+                                      request_id, "Playlist selection changed");
+        json_object_remove_member(payload, expected);
+    }
+    VividConfigChanges changes = {0};
     g_autoptr(GError) apply_error = NULL;
-    if (!vivid_producer_config_apply_control(&client->producer->config,
-                                             header.opcode,
-                                             payload,
-                                             &changes,
-                                             &apply_error)) {
+    const gboolean next = header.opcode == VIVID_DISPLAY_CONTROL_NEXT_WALLPAPER;
+    if (next) {
+        const gchar* key = vivid_json_get_string(payload, "displayKey", NULL);
+        if (json_object_has_member(payload, "displayKey") && (!key || !*key))
+            return send_control_error(client, header.opcode, VIVID_DISPLAY_ERR_CONTROL_INVALID,
+                                      request_id, "Expected a nonempty displayKey");
+        Output* output = key ? producer_output_for_display_key(client->producer, key)
+                             : producer_primary_output(client->producer);
+        if (!output)
+            return send_control_error(client, header.opcode, VIVID_DISPLAY_ERR_OUTPUT_REJECTED,
+                                      request_id, "Display is not connected");
+        if (!producer_step_playlist(client->producer, output)) {
+            send_control_ack(client, header.opcode, FALSE, request_id);
+            return TRUE;
+        }
+        changes.rebind_outputs = TRUE;
+    } else if (!vivid_producer_config_apply_control(&client->producer->config,
+                                                    header.opcode,
+                                                    payload,
+                                                    &changes,
+                                                    &apply_error)) {
         send_control_error(client,
                            header.opcode,
                            VIVID_DISPLAY_ERR_CONTROL_INVALID,
@@ -4675,49 +4850,34 @@ handle_control(Client* client, const guint8* body, gsize body_len)
     }
 
     if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE) {
+        vivid_playlist_configure(client->producer->playlist, &client->producer->config, payload);
+        producer_sync_playlist(client->producer);
+        /* Library edits are independent of the current renderer. In
+         * particular, a favorite click must not cancel a first-frame
+         * acknowledgment or clear an existing renderer error. */
+        if (playlist_only_patch(payload)) {
+            vivid_producer_config_schedule_save(&client->producer->config);
+            send_control_ack(client, header.opcode, TRUE, request_id);
+            return TRUE;
+        }
+    }
+    if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE || next) {
         producer_supersede_pending_set_state(client->producer);
         producer_clear_renderer_startup_errors(client->producer);
     }
 
-    vivid_producer_config_schedule_save(&client->producer->config);
-    producer_relayout_outputs(client->producer);
-    const gboolean resume = header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE &&
-        producer_reapply_window_policy(client->producer, payload);
-    producer_apply_config_to_renderers(client->producer);
-    if (changes.render_device_changed) {
-        /* Images from the retiring device need not be importable by its
-         * replacement, even when both drivers report the same modifier. */
-        for (guint i = 0; i < client->producer->routes->len; ++i) {
-            RenderRoute* route = g_ptr_array_index(client->producer->routes, i);
-            route->switch_requested = FALSE;
-            vivid_transition_cancel(route);
-        }
-    }
-    /* The diagnostic GBM allocator borrows its original descriptor. Normal
-     * wallpaper buffers belong to the workers, so the release queue can
-     * follow the selected GPU without keeping the previous one open. */
-    if (changes.render_device_changed && !client->producer->gbm_device)
-        producer_open_frame_queue(client->producer);
-    producer_sync_frame_rate_from_config(client->producer, "control");
-    producer_apply_playback_policy(client->producer);
-
-    /* Consumer capabilities describe the display GPU. The producer GPU is
-     * part of each buffer generation, so a switch needs the same unbind and
-     * renegotiation as a project change. Reconnecting here would tear down
-     * the worker that just delivered the first frame on the new device. */
-    if (changes.rebind_outputs || changes.render_device_changed || resume)
-        producer_rebind_all_outputs(client->producer);
-
+    producer_commit_config(client->producer, changes,
+                           header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE ? payload : NULL);
     g_message("VividProducer: control opcode=%u save=scheduled", header.opcode);
 
-    if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE) {
+    if (header.opcode == VIVID_DISPLAY_CONTROL_SET_STATE || next) {
         /*
          * SET_STATE can replace the renderer process identity. A successful
          * config parse only records intent; the operation is complete after
          * every required route has accepted a first frame and entered ACTIVE.
          * Startup failures are reported through the same pending transaction.
          */
-        client->producer->pending_set_state = (PendingSetState) { client, request_id };
+        client->producer->pending_set_state = (PendingSetState) { client, request_id, header.opcode };
         producer_evaluate_pending_set_state(client->producer);
     } else {
         send_control_ack(client, header.opcode, TRUE, request_id);
@@ -6060,6 +6220,8 @@ main(int argc, char** argv)
     producer_apply_config_to_renderers(&producer);
 
     producer.loop = g_main_loop_new(NULL, FALSE);
+    producer.playlist = vivid_playlist_new();
+    producer_sync_playlist(&producer);
 
     const gboolean started = producer_open_frame_queue(&producer) && producer_start(&producer);
     if (started) {
@@ -6068,7 +6230,9 @@ main(int argc, char** argv)
         g_main_loop_run(producer.loop);
     }
 
+    g_clear_handle_id(&producer.playlist_timer, g_source_remove);
     producer_stop(&producer);
+    vivid_playlist_free(producer.playlist);
     while (producer.screenshot)
         g_main_context_iteration(NULL, TRUE);
     vivid_transition_drain();

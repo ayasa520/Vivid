@@ -28,6 +28,8 @@ static const VividConfigSchemaEntry vivid_set_state_schema[] = {
     {"change-wallpaper", "changeWallpaper", VIVID_CONFIG_SCHEMA_BOOL},
     {"change-wallpaper-directory-path", "changeWallpaperDirectoryPath", VIVID_CONFIG_SCHEMA_STRING},
     {"wallpaper-sources", "wallpaperSources", VIVID_CONFIG_SCHEMA_ARRAY},
+    {"wallpaper-metadata", "wallpaperMetadata", VIVID_CONFIG_SCHEMA_OBJECT},
+    {"smart-playlists", "smartPlaylists", VIVID_CONFIG_SCHEMA_ARRAY},
     {"change-wallpaper-interval", "changeWallpaperInterval", VIVID_CONFIG_SCHEMA_INT},
     {"change-wallpaper-mode", "changeWallpaperMode", VIVID_CONFIG_SCHEMA_INT},
     {"wallpaper-transition", "wallpaperTransition", VIVID_CONFIG_SCHEMA_INT},

@@ -25,8 +25,9 @@ from vivid_workshop import (
 )
 from vivid_protocol_codec import pack_control_header
 from vivid_protocol_config_keys import (
-    CHANGE_WALLPAPER_DIRECTORY_PATH, CONTENT_FIT, MUTE, PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE,
-    SCENE_VIDEO_UPSCALE, VIDEO_UPSCALE, VOLUME, WALLPAPER_SOURCES,
+    CHANGE_WALLPAPER, CHANGE_WALLPAPER_DIRECTORY_PATH, CHANGE_WALLPAPER_INTERVAL, CHANGE_WALLPAPER_MODE,
+    CONTENT_FIT, MUTE, PER_OUTPUT_PROJECTS, SCENE_IMAGE_UPSCALE,
+    SCENE_VIDEO_UPSCALE, SMART_PLAYLISTS, VIDEO_UPSCALE, VOLUME, WALLPAPER_METADATA, WALLPAPER_SOURCES,
 )
 from vivid_protocol_json_fields import J
 from vivid_protocol_meta import error_name
@@ -36,6 +37,7 @@ from vivid_protocol_constants import (
     VIVID_DISPLAY_CONTROL_GET_SCREENSHOT as CONTROL_GET_SCREENSHOT,
     VIVID_DISPLAY_CONTROL_GET_STATE as CONTROL_GET_STATE,
     VIVID_DISPLAY_CONTROL_HEADER_BYTES as CONTROL_HEADER_BYTES,
+    VIVID_DISPLAY_CONTROL_NEXT_WALLPAPER as CONTROL_NEXT_WALLPAPER,
     VIVID_DISPLAY_CONTROL_SCREENSHOT as CONTROL_SCREENSHOT,
     VIVID_DISPLAY_CONTROL_SET_CONTENT_FIT as CONTROL_SET_CONTENT_FIT,
     VIVID_DISPLAY_CONTROL_SET_MUTED as CONTROL_SET_MUTED,
@@ -46,6 +48,7 @@ from vivid_protocol_constants import (
     VIVID_DISPLAY_CODEC_MAX_BODY_BYTES as MAX_BODY_BYTES,
     VIVID_DISPLAY_ERR_CONTROL_INVALID as ERR_CONTROL_INVALID,
     VIVID_DISPLAY_ERR_CONTROL_NO_FRAME as ERR_CONTROL_NO_FRAME,
+    VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED as ERR_CONTROL_PLAYLIST_CHANGED,
     VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY as ERR_CONTROL_SCREENSHOT_BUSY,
     VIVID_DISPLAY_ERR_OUTPUT_REJECTED as ERR_OUTPUT_REJECTED,
     VIVID_DISPLAY_FRAME_HEADER_BYTES as FRAME_HEADER_BYTES,
@@ -60,6 +63,7 @@ from vivid_protocol_constants import (
 
 CONTROL_ACTIONS = {
     "getState": CONTROL_GET_STATE,
+    "nextWallpaper": CONTROL_NEXT_WALLPAPER,
     "setMuted": CONTROL_SET_MUTED,
     "setVolume": CONTROL_SET_VOLUME,
     "setContentFit": CONTROL_SET_CONTENT_FIT,
@@ -229,6 +233,10 @@ def controller_connection(socket_path):
         yield sock, welcome
 
 
+class PlaylistChanged(RuntimeError):
+    pass
+
+
 def producer_control(socket_path, control_opcode, payload=None, *, on_applied=None):
     payload = dict(payload or {})
     request_id = int(payload.get(J["CONTROL_ENVELOPE"]["requestId"], 0) or 0)
@@ -239,7 +247,7 @@ def producer_control(socket_path, control_opcode, payload=None, *, on_applied=No
     with controller_connection(socket_path) as (sock, _welcome):
         sock.sendall(encode_control_frame(control_opcode, payload))
         snapshot_id = None
-        if control_opcode == CONTROL_SET_STATE:
+        if control_opcode in (CONTROL_SET_STATE, CONTROL_NEXT_WALLPAPER):
             # The producer waits for every renderer's first frame before replying.
             # Allow the three 60 s startup stages plus worker shutdown and HELLO.
             sock.settimeout(3 * 60 + 20)
@@ -270,6 +278,11 @@ def producer_control(socket_path, control_opcode, payload=None, *, on_applied=No
             if response_id not in (0, request_id):
                 continue
             if control["opcode"] == CONTROL_ERROR:
+                code = response_payload.get(J["CONTROL_ENVELOPE"]["code"])
+                if code == ERR_CONTROL_PLAYLIST_CHANGED:
+                    raise PlaylistChanged(producer_control_error_text(control))
+                if code == ERR_CONTROL_INVALID and (SMART_PLAYLISTS in payload or WALLPAPER_METADATA in payload):
+                    raise ValueError(producer_control_error_text(control))
                 raise RuntimeError(producer_control_error_text(control))
             return control
 
@@ -534,7 +547,64 @@ def wallpaper_select_patch(state, display_key, project_path, project_type, prope
     return patch
 
 
+def wallpaper_metadata_patch(config, request):
+    config_id = request.get("configId")
+    if (not isinstance(config_id, str) or not config_id.startswith(("workshop:", "path:"))
+            or not config_id.partition(":")[2] or "\0" in config_id):
+        raise ValueError("Invalid wallpaper ID")
+    if "tags" not in request and "favorite" not in request:
+        raise ValueError("Missing favorite or tags")
+    metadata = json_object(config.get(WALLPAPER_METADATA)).copy()
+    entry = json_object(metadata.get(config_id)).copy()
+    if "favorite" in request:
+        if type(request["favorite"]) is not bool:
+            raise ValueError("Expected a favorite flag")
+        if request["favorite"]:
+            entry["favorite"] = True
+        else:
+            entry.pop("favorite", None)
+    if "tags" in request:
+        tags = request["tags"]
+        if not isinstance(tags, list) or not all(isinstance(tag, str) and tag.strip() and "\0" not in tag for tag in tags):
+            raise ValueError("Expected a list of tags")
+        if tags:
+            unique = {}
+            for tag in tags:
+                unique.setdefault(tag.strip().lower(), tag.strip())
+            entry["tags"] = list(unique.values())
+        else:
+            entry.pop("tags", None)
+    if entry:
+        metadata[config_id] = entry
+    else:
+        metadata.pop(config_id, None)
+    return {WALLPAPER_METADATA: metadata}
+
+
 def wallpaper_update_patch(action, request, state):
+    if action in ("metadata", "playlists"):
+        config = global_config_from_state(state)
+        if action == "metadata":
+            patch = wallpaper_metadata_patch(config, request)
+        else:
+            if not isinstance(request.get("playlists"), list):
+                raise ValueError("Expected a list of smart playlists")
+            if "previous" in request and request["previous"] != config.get(SMART_PLAYLISTS, []):
+                raise PlaylistChanged("Playlists were changed by another controller")
+            patch = {SMART_PLAYLISTS: request["playlists"]}
+            if CHANGE_WALLPAPER in request:
+                if type(request[CHANGE_WALLPAPER]) is not bool:
+                    raise ValueError("Expected a playback flag")
+                patch[CHANGE_WALLPAPER] = request[CHANGE_WALLPAPER]
+            for key, low, high in ((CHANGE_WALLPAPER_MODE, 0, 2), (CHANGE_WALLPAPER_INTERVAL, 1, 1440)):
+                if key in request:
+                    if type(request[key]) is not int or not low <= request[key] <= high:
+                        raise ValueError(f"Invalid {key}")
+                    patch[key] = request[key]
+        snapshot = json.dumps({**state, "global": {**config, **patch}}, ensure_ascii=False, separators=(",", ":"))
+        if len(snapshot.encode("utf-8")) + CONTROL_HEADER_BYTES > MAX_BODY_BYTES:
+            raise OverflowError("The playlist settings exceed the producer state limit")
+        return patch
     if action == "sources":
         config = global_config_from_state(state)
         patch = wallpaper_sources_patch(config, request)
@@ -940,33 +1010,41 @@ def modified_time(path):
         return 0
 
 
-def project_metadata(path, manifest, project_type, entry, entry_path, preview_path):
+def project_summary(path, manifest, project_type):
     project_path = str(path)
     title = manifest.get("title").strip() if isinstance(manifest.get("title"), str) else ""
     return {
         "path": project_path,
         "basename": path.name,
         "title": title or path.name,
-        "description": manifest.get("description") if isinstance(manifest.get("description"), str) else "",
         "tags": normalize_project_tags(manifest),
         "contentrating": normalize_project_content_rating(manifest.get("contentrating")),
         "workshopId": manifest.get("workshopid"),
         "type": project_type,
+        "configId": resolve_project_config_id(project_path, manifest),
+    }
+
+
+def project_metadata(path, manifest, project_type, entry, entry_path, preview_path):
+    return {
+        **project_summary(path, manifest, project_type),
+        "description": manifest.get("description") if isinstance(manifest.get("description"), str) else "",
         "entry": entry,
         "entryPath": entry_path,
         "preview": manifest.get("preview") if isinstance(manifest.get("preview"), str) else None,
         "previewPath": preview_path,
-        "configId": resolve_project_config_id(project_path, manifest),
         "sceneProperties": normalize_scene_properties(manifest, project_type),
         "updatedTime": int(modified_time(path)),
     }
 
 
-def load_project(path):
+def load_project(path, *, summary=False):
     path = pathlib.Path(path)
     if not path.is_dir():
         if not is_local_video(path):
             return None
+        if summary:
+            return project_summary(path, {"title": path.stem}, "video")
         # The renderer accepts a regular file as the project path. Keep that
         # identity for per-display settings, even for videos in the same folder.
         preview = next((image for ext in THUMBNAIL_EXTENSIONS
@@ -988,6 +1066,8 @@ def load_project(path):
     if not entry_path and (entry or project_type == "scene"):
         return None
 
+    if summary:
+        return project_summary(path, manifest, project_type)
     return project_metadata(path, manifest, project_type, entry, entry_path,
                             resolve_preview_file(path, manifest))
 
@@ -1016,7 +1096,7 @@ def installed_workshop_items(sources, ids):
     return [item for item in ids if item in found]
 
 
-def projects_from_roots(roots):
+def projects_from_roots(roots, *, summary=False):
     projects = []
     seen = set()
     for root in roots:
@@ -1035,7 +1115,7 @@ def projects_from_roots(roots):
             key = os.path.realpath(child)
             if key in seen:
                 continue
-            project = load_project(child)
+            project = load_project(child, summary=summary)
             if project:
                 seen.add(key)
                 projects.append(project)
@@ -1297,9 +1377,12 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 control = producer_control(self.server.socket_path, CONTROL_GET_STATE,
                                            {J["CONTROL_ENVELOPE"]["statusOnly"]: True})
                 state = response_payload(control)
-                self._send_json(200, {"ok": True, "errors": state.get("renderer-errors", []),
-                                      "errorTargets": state.get("renderer-error-targets", {}),
-                                      "upscaling": state.get("renderer-upscaling", {})})
+                status = {"ok": True, "errors": state.get("renderer-errors", []),
+                          "errorTargets": state.get("renderer-error-targets", {}),
+                          "upscaling": state.get("renderer-upscaling", {})}
+                if "playlist" in state:
+                    status["playlist"] = state["playlist"]
+                self._send_json(200, status)
             except Exception as error:
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
@@ -1445,7 +1528,8 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
 
-        if request_path in ("/api/wallpaper/sources", "/api/wallpaper/select", "/api/wallpaper/properties",
+        if request_path in ("/api/wallpaper/metadata", "/api/wallpaper/playlists",
+                            "/api/wallpaper/sources", "/api/wallpaper/select", "/api/wallpaper/properties",
                             "/api/wallpaper/remove", "/api/wallpaper/mute", "/api/wallpaper/playback",
                             "/api/wallpaper/upscale"):
             try:
@@ -1458,15 +1542,31 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 # waiting for a slow HTTP client or an unrelated first frame.
                 with ExitStack() as update:
                     update.enter_context(self._wallpaper_lock)
-                    _control, state = self._producer_state()
-                    patch = wallpaper_update_patch(action, request, state)
-                    if patch:
-                        control = producer_control(self.server.socket_path, CONTROL_SET_STATE, patch,
-                                                   on_applied=update.close)
+                    for attempt in range(2):
+                        _control, state = self._producer_state()
+                        patch = wallpaper_update_patch(action, request, state)
+                        if not patch:
+                            result = {"unchanged": True}
+                            break
+                        serial = json_object(state.get("playlist")).get("serial")
+                        if PER_OUTPUT_PROJECTS in patch and serial is not None:
+                            patch[J["CONTROL_ENVELOPE"]["ifPlaylistSerial"]] = serial
+                        try:
+                            control = producer_control(self.server.socket_path, CONTROL_SET_STATE, patch,
+                                                       on_applied=update.close)
+                        except PlaylistChanged:
+                            # Only this precondition error guarantees that the
+                            # entire patch was rejected before application.
+                            if attempt:
+                                raise
+                            continue
                         result = {"control": control}
-                    else:
-                        result = {"unchanged": True}
+                        if action == "metadata":
+                            result["metadata"] = patch[WALLPAPER_METADATA].get(request["configId"], {})
+                        break
                 self._send_json(200, {"ok": True, **result})
+            except PlaylistChanged as error:
+                self._send_json(409, {"ok": False, "error": str(error)})
             except OverflowError as error:
                 self._send_json(413, {"ok": False, "error": str(error)})
             except ValueError as error:

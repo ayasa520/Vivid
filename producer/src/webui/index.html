@@ -31,6 +31,7 @@
         </button>
         <span class="brand">Vivid</span>
         <span id="statusText" class="status-dot" data-state="neutral" data-i18n="status.disconnected" title="Disconnected"></span>
+        <span class="settings-title" data-i18n="tab.settings">Settings</span>
       </div>
       <div class="topbar-center">
         <div class="topbar-search library-only">
@@ -44,13 +45,14 @@
           </button>
         </form>
       </div>
+      <select id="settingsCategory" data-i18n-aria-label="tab.settings" hidden></select>
       <div class="topbar-right">
         <div class="topbar-filter">
-          <button id="filterDropdownButton" class="secondary-button" type="button">
+          <button id="filterDropdownButton" data-i18n-aria-label="label.filter" class="secondary-button" type="button" aria-controls="filterDropdown">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/></svg>
             <span data-i18n="label.filter">Filter</span>
           </button>
-          <div id="filterDropdown" class="filter-dropdown">
+          <div id="filterDropdown" class="filter-dropdown" hidden>
             <div class="filter-dropdown-section">
               <div class="filter-dropdown-label" data-i18n="filter.type">Type</div>
               <div class="filter-row" aria-label="Wallpaper filters" data-i18n-aria-label="aria.wallpaperFilters">
@@ -62,7 +64,7 @@
             <div id="dynamicFilters" aria-label="Wallpaper metadata filters" data-i18n-aria-label="aria.metadataFilters"></div>
           </div>
         </div>
-        <select id="projectSort" aria-label="Sort">
+        <select id="projectSort" aria-label="Sort" data-i18n-aria-label="label.sort">
           <option value="name" data-i18n="sort.name">Name</option>
           <option value="updated-time" data-i18n="sort.updated">Updated</option>
           <option value="type" data-i18n="sort.type">Type</option>
@@ -124,10 +126,55 @@
               <button id="workshopTab" class="tab" type="button" aria-pressed="false" aria-controls="workshopPane" data-i18n="workshop.title">Workshop</button>
             </div>
             <span id="projectCount" class="count-label" data-i18n="count.wallpapers">0</span>
+            <div class="library-only playlist-actions">
+              <button id="favoritesToggle" data-i18n-title="playlist.favorites" data-i18n-aria-label="playlist.favorites" class="secondary-button" type="button" aria-pressed="false" aria-controls="projectGrid">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0l-1 1-1-1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z"/></svg>
+                <span data-i18n="playlist.favorites">Favorites</span>
+              </button>
+            </div>
             <div id="workshopSummary" class="workshop-only"></div>
           </div>
-          <section id="projectGrid" class="project-grid" aria-label="Wallpaper grid" data-i18n-aria-label="aria.wallpaperGrid"></section>
-          <p id="projectEmpty" class="empty-state" data-i18n="empty.setLibrary">Add a Steam library, local folder or video file in Settings.</p>
+          <div class="library-only library-scroll">
+            <section id="projectGrid" class="project-grid" aria-label="Wallpaper grid" data-i18n-aria-label="aria.wallpaperGrid"></section>
+            <p id="projectEmpty" class="empty-state" data-i18n="empty.setLibrary">Add a Steam library, local folder or video file in Settings.</p>
+          </div>
+          <section id="playlistBar" class="library-only" data-i18n-aria-label="playlist.queue">
+            <div class="playlist-toolbar">
+              <div class="playlist-picker">
+                <button type="button" class="custom-select-trigger secondary-button" aria-haspopup="listbox">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 12h9M3 19h7M16 11v10l6-5Z"/></svg>
+                  <span class="custom-select-trigger-text"></span>
+                  <span id="playlistCount" aria-live="polite"></span>
+                </button>
+                <select id="playlistPicker" data-placement="above" data-i18n-aria-label="playlist.switch" hidden></select>
+              </div>
+              <button id="playlistCreate" class="secondary-button" type="button" aria-haspopup="dialog" data-i18n-title="playlist.add" data-i18n-aria-label="playlist.add">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                <span data-i18n="playlist.new">New</span>
+              </button>
+              <button id="playlistConfigure" class="secondary-button" type="button" aria-haspopup="dialog" data-i18n-title="playlist.edit" data-i18n-aria-label="playlist.edit">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m5 0h3M4 17h3m5 0h8"/><circle cx="14.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></svg>
+                <span data-i18n="playlist.configure">Configure</span>
+              </button>
+              <span id="playlistNotice" role="status"></span>
+              <div class="playlist-transport">
+                <button id="playlistPlay" class="secondary-button" type="button" aria-pressed="false">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l13-8Z"/></svg>
+                  <span></span>
+                </button>
+                <button type="button" class="secondary-button icon-button playlist-next" data-i18n-title="playlist.next" data-i18n-aria-label="playlist.next">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l10-7ZM19 5v14"/></svg>
+                </button>
+                <button id="playlistClear" class="secondary-button icon-button" type="button" data-i18n-title="playlist.clear" data-i18n-aria-label="playlist.clear">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>
+                </button>
+                <button id="playlistExpand" class="icon-button" type="button" aria-controls="playlistStrip" aria-expanded="false" disabled>
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+              </div>
+            </div>
+            <ol id="playlistStrip" data-i18n-aria-label="playlist.queue" hidden></ol>
+          </section>
           <section id="workshopPane" class="workshop-only" data-i18n-aria-label="workshop.title">
             <aside id="workshopFilters" data-i18n-aria-label="aria.wallpaperFilters" hidden>
               <div class="workshop-filter-header">
@@ -195,8 +242,9 @@
     </section>
 
     <section id="settingsView" class="view" aria-label="Producer settings" data-i18n-aria-label="aria.producerSettings">
-      <form id="settingsForm" class="settings-grid">
-        <fieldset id="wallpaperLibrary" class="settings-section library-section" aria-labelledby="libraryTitle">
+      <nav id="settingsNav" data-i18n-aria-label="tab.settings"></nav>
+      <form id="settingsForm">
+        <fieldset id="wallpaperLibrary" class="settings-section library-section" data-page="library" aria-labelledby="libraryTitle">
           <header class="library-heading">
             <h2 id="libraryTitle" data-i18n="library.title">Wallpaper Library</h2>
             <div class="library-add">
@@ -259,15 +307,34 @@
             </li>
           </template>
         </fieldset>
-        <section class="settings-section">
+        <section id="smartPlaylists" class="settings-section library-section" data-page="library" aria-labelledby="playlistTitle">
+          <header class="library-heading">
+            <h2 id="playlistTitle" data-i18n="playlist.title">Smart playlists</h2>
+            <button type="button" id="playlistAdd" class="secondary-button" aria-haspopup="dialog">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span data-i18n="playlist.add">New playlist</span>
+            </button>
+          </header>
+          <div class="setting-list" data-section="playlist"></div>
+          <div class="playlist-now">
+            <span id="playlistStatus" role="status"></span>
+            <button type="button" class="secondary-button playlist-next" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l10-7ZM19 5v14"/></svg>
+              <span data-i18n="playlist.next">Next wallpaper</span>
+            </button>
+          </div>
+          <ol id="playlistRules"></ol>
+          <p id="playlistHelp" class="setting-note"></p>
+        </section>
+        <section class="settings-section" data-page="general" hidden>
           <h2 data-i18n="section.general">General Settings</h2>
           <div class="setting-list" data-section="general"></div>
         </section>
-        <section class="settings-section">
+        <section class="settings-section" data-page="web" hidden>
           <h2 data-i18n="section.web">Web Settings</h2>
           <div class="setting-list" data-section="web"></div>
         </section>
-        <section class="settings-section scene-section">
+        <section class="settings-section" data-page="scene" hidden>
           <h2 data-i18n="section.scene">Scene Settings</h2>
           <div class="setting-list" data-section="scene"></div>
           <div class="assets-directory">
@@ -285,17 +352,17 @@
             </div>
           </div>
         </section>
-        <section class="settings-section">
+        <section class="settings-section" data-page="playback" hidden>
           <h2 data-i18n="section.playback">Playback</h2>
           <div class="setting-list" data-section="playback">
             <h3 class="upscale-title" data-i18n="upscale.title">Super resolution</h3>
           </div>
         </section>
-        <section class="settings-section">
+        <section class="settings-section" data-page="experimental" hidden>
           <h2 data-i18n="section.experimental">Experimental</h2>
           <div class="setting-list" data-section="experimental"></div>
         </section>
-        <section class="settings-section">
+        <section class="settings-section" data-page="developer" hidden>
           <h2 data-i18n="section.developer">Developer</h2>
           <div class="setting-list" data-section="developer"></div>
           <details class="state-details">
@@ -352,6 +419,113 @@
     </section>
   </main>
 
+  <div id="projectMenu" role="menu" hidden></div>
+
+  <dialog id="playlistDialog" class="report-dialog playlist-dialog" aria-labelledby="playlistDialogTitle">
+    <form autocomplete="off">
+      <header class="report-header">
+        <h2 id="playlistDialogTitle"></h2>
+        <button type="button" class="icon-button" data-i18n-aria-label="action.close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="playlist-pair">
+        <label>
+          <span data-i18n="playlist.name">Playlist name</span>
+          <input name="title" type="text" required autofocus maxlength="100" data-i18n-placeholder="playlist.nameHint">
+        </label>
+        <label>
+          <span data-i18n="playlist.display">Display</span>
+          <select name="display"></select>
+        </label>
+      </div>
+      <div class="playlist-pair">
+        <label>
+          <span data-i18n="playlist.appearance">Desktop appearance</span>
+          <select name="appearance">
+            <option value="any" data-i18n="playlist.any">Any</option>
+            <option value="light" data-i18n="playlist.light">Light</option>
+            <option value="dark" data-i18n="playlist.dark">Dark</option>
+          </select>
+        </label>
+        <div class="playlist-time">
+          <div>
+            <label><input name="scheduled" type="checkbox"><span data-i18n="playlist.schedule">Limit to a time range</span></label>
+            <span id="playlistTimeHint" class="setting-note"></span>
+          </div>
+          <div id="playlistRange">
+            <input name="start" type="time" value="08:00" required data-i18n-aria-label="playlist.from">
+            <span aria-hidden="true">–</span>
+            <input name="end" type="time" value="18:00" required data-i18n-aria-label="playlist.until">
+          </div>
+        </div>
+      </div>
+      <div class="playlist-fill">
+        <label><input name="autofill" type="checkbox"><span data-i18n="playlist.autofill">Add matching wallpapers automatically</span></label>
+        <div id="playlistFilters" hidden>
+          <div class="playlist-criteria">
+            <label><input name="favorites" type="checkbox"><span data-i18n="playlist.onlyFavorites">Favorites only</span></label>
+            <select name="match" data-i18n-aria-label="playlist.tagMode">
+              <option value="any" data-i18n="playlist.matchAny">Match any tag</option>
+              <option value="all" data-i18n="playlist.matchAll">Match all tags</option>
+            </select>
+          </div>
+          <div class="tag-picker"></div>
+          <p data-i18n="playlist.fillHint"></p>
+          <button id="playlistRestore" type="button" class="secondary-button" hidden></button>
+        </div>
+      </div>
+      <div class="playlist-pair playlist-order">
+        <label>
+          <span data-i18n="playlist.mode">Playback order</span>
+          <select name="mode">
+            <option value="0" data-i18n="settingOption.change-wallpaper-mode.0">Sequential</option>
+            <option value="1" data-i18n="settingOption.change-wallpaper-mode.1">Reverse</option>
+            <option value="2" data-i18n="settingOption.change-wallpaper-mode.2">Random</option>
+          </select>
+        </label>
+        <label>
+          <span data-i18n="playlist.interval">Interval (minutes)</span>
+          <input type="number" name="interval" min="1" max="1440" step="1" required>
+        </label>
+        <span class="setting-note" data-i18n="playlist.shared">Applies to all playlists</span>
+      </div>
+      <div class="playlist-preview">
+        <div>
+          <strong id="playlistMatches" role="status"></strong>
+          <p data-i18n="playlist.ratingHint"></p>
+        </div>
+        <div id="playlistThumbnails"></div>
+      </div>
+      <footer class="report-actions">
+        <button id="playlistDelete" type="button" class="danger-button" data-i18n="playlist.delete">Delete</button>
+        <button type="button" class="secondary-button" data-i18n="action.cancel">Cancel</button>
+        <button type="submit" class="primary-button" data-i18n="playlist.save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="tagsDialog" class="report-dialog playlist-dialog" aria-labelledby="tagsDialogTitle">
+    <form autocomplete="off">
+      <header class="report-header">
+        <div>
+          <h2 id="tagsDialogTitle" data-i18n="playlist.editTags">Edit tags</h2>
+          <p id="tagsProject"></p>
+        </div>
+        <button type="button" class="icon-button" data-i18n-aria-label="action.close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <p id="tagsOriginal"></p>
+      <div class="tag-picker"></div>
+      <p data-i18n="playlist.personalHint"></p>
+      <footer class="report-actions">
+        <button type="button" class="secondary-button" data-i18n="action.cancel">Cancel</button>
+        <button type="submit" class="primary-button" data-i18n="playlist.save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
   <dialog id="libraryDialog" class="report-dialog" aria-labelledby="libraryDialogTitle" closedby="any">
     <form autocomplete="off">
       <header class="report-header">
@@ -362,7 +536,7 @@
       </header>
       <label>
         <span data-i18n="library.sourceType">Source type</span>
-        <select name="sourceType" data-native>
+        <select name="sourceType">
           <option value="steam" data-i18n="library.steam">Steam library</option>
           <option value="folder" data-i18n="library.folder">Local folder</option>
           <option value="video" data-i18n="library.video">Local video file</option>
@@ -404,6 +578,15 @@
       <a id="workshopSteam" class="primary-button" rel="noreferrer" data-i18n="workshop.subscribe">Subscribe in Steam</a>
       <button id="workshopApply" class="primary-button" type="button" data-i18n="workshop.apply" hidden>Apply</button>
     </div>
+  </dialog>
+
+  <dialog id="confirmDialog" class="report-dialog" role="alertdialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage" closedby="any">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmMessage"></p>
+    <form method="dialog" class="report-actions">
+      <button class="secondary-button" value="cancel" data-i18n="action.cancel" autofocus>Cancel</button>
+      <button class="danger-button" value="confirm"></button>
+    </form>
   </dialog>
 
   <dialog id="errorDialog" class="error-dialog" aria-labelledby="errorTitle" aria-describedby="errorHint errorDetails">

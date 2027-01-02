@@ -20,6 +20,7 @@ set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_frame_clock.c
   vivid_frame_delivery.c
   vivid_wallpaper_transition.c
+  vivid_playlist.c
   vivid_json.c
   vivid_window_facts.c
   vivid_route_table.c
@@ -113,6 +114,8 @@ target_include_directories(vivid-producer PRIVATE
   ${VIVID_PRODUCER_DAEMON_PKG_INCLUDE_DIRS}
 )
 target_compile_options(vivid-producer PRIVATE ${VIVID_PRODUCER_DAEMON_CFLAGS})
+target_compile_definitions(vivid-producer PRIVATE
+  VIVID_WEBUI_DIR="${CMAKE_INSTALL_FULL_DATADIR}/vivid-producer/webui")
 target_link_libraries(vivid-producer PRIVATE vivid_transition_gpu ${VIVID_PRODUCER_DAEMON_LIBS})
 
 set(VIVID_REPO_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
@@ -197,6 +200,14 @@ if(BUILD_TESTING)
     tests/vivid_producer_config_test.c vivid_producer_config.c vivid_json.c)
   target_link_libraries(vivid_producer_config_test PRIVATE PkgConfig::JSON_GLIB m)
   add_test(NAME vivid_producer_config COMMAND vivid_producer_config_test)
+
+  add_executable(vivid_playlist_test
+    tests/vivid_playlist_test.c vivid_playlist.c vivid_producer_config.c vivid_json.c)
+  target_compile_definitions(vivid_playlist_test PRIVATE VIVID_WEBUI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../webui")
+  target_link_libraries(vivid_playlist_test PRIVATE PkgConfig::JSON_GLIB PkgConfig::GIO m)
+  add_test(NAME vivid_playlist COMMAND vivid_playlist_test)
+  set_tests_properties(vivid_playlist PROPERTIES TIMEOUT 15
+    ENVIRONMENT "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent;VIVID_WEBUI_ROOT=;VIVID_PYTHON=;PYTHONDONTWRITEBYTECODE=1")
 
   add_executable(vivid_gpu_devices_test
     tests/vivid_gpu_devices_test.c

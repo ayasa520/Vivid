@@ -172,6 +172,7 @@ members = [
   { name = "CONTROL_NO_FRAME", value = 304 },
   { name = "CONTROL_SCREENSHOT_BUSY", value = 305 },
   { name = "CONTROL_SCREENSHOT_FAILED", value = 306 },
+  { name = "CONTROL_PLAYLIST_CHANGED", value = 307, doc = "A playlist advanced after the controller read its per-output table. Read the new snapshot before retrying the edit." },
 ]
 
 [errors]
@@ -265,6 +266,7 @@ members = [
   { name = "SET_STATE", value = 13 },
   { name = "GET_SCREENSHOT", value = 14, doc = "Optional displayKey selects an output. Omit it for the primary display." },
   { name = "SCREENSHOT", value = 15, doc = "Reply with requestId, displayKey, width, height and one sealed PNG file descriptor." },
+  { name = "NEXT_WALLPAPER", value = 16, doc = "Advance the active smart playlist on displayKey, or the primary display if omitted. Clone mode advances its shared primary route." },
 ]
 
 [enums.button-state]
@@ -474,6 +476,7 @@ message = "message"
 requestOpcode = "requestOpcode"
 configSaved = "configSaved"
 statusOnly = "statusOnly"
+ifPlaylistSerial = "ifPlaylistSerial"
 
 [json-fields.SCREENSHOT]
 displayKey = "displayKey"
@@ -506,6 +509,16 @@ type = "string"
 [[config-keys.members]]
 kebab = "wallpaper-sources"
 camel = "wallpaperSources"
+type = "array"
+
+[[config-keys.members]]
+kebab = "wallpaper-metadata"
+camel = "wallpaperMetadata"
+type = "object"
+
+[[config-keys.members]]
+kebab = "smart-playlists"
+camel = "smartPlaylists"
 type = "array"
 
 [[config-keys.members]]

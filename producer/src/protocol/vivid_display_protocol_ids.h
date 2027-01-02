@@ -91,6 +91,7 @@ typedef enum
     VIVID_DISPLAY_ERR_CONTROL_NO_FRAME = 304,
     VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY = 305,
     VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED = 306,
+    VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED = 307, /* A playlist advanced after the controller read its per-output table. Read the new snapshot before retrying the edit. */
 } VividDisplayErrorCode;
 
 typedef enum
@@ -167,6 +168,7 @@ typedef enum
     VIVID_DISPLAY_CONTROL_SET_STATE = 13,
     VIVID_DISPLAY_CONTROL_GET_SCREENSHOT = 14, /* Optional displayKey selects an output. Omit it for the primary display. */
     VIVID_DISPLAY_CONTROL_SCREENSHOT = 15, /* Reply with requestId, displayKey, width, height and one sealed PNG file descriptor. */
+    VIVID_DISPLAY_CONTROL_NEXT_WALLPAPER = 16, /* Advance the active smart playlist on displayKey, or the primary display if omitted. Clone mode advances its shared primary route. */
 } VividDisplayControlOpcode;
 
 typedef enum
@@ -444,6 +446,7 @@ static inline const char* vivid_display_error_name(int code)
     case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "CONTROL_NO_FRAME";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "CONTROL_SCREENSHOT_BUSY";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "CONTROL_SCREENSHOT_FAILED";
+    case VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED: return "CONTROL_PLAYLIST_CHANGED";
     default: return NULL;
     }
 }
@@ -481,6 +484,7 @@ static inline const char* vivid_display_error_domain(int code)
     case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "control";
+    case VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED: return "control";
     default: return "unknown";
     }
 }

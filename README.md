@@ -197,7 +197,7 @@ When you start the producer with no wallpaper sources configured, Vivid opens
 the controller in your default browser. If any source is configured, even an
 offline one, you can [open the controller manually](http://127.0.0.1:8765/).
 
-Open **Settings → Wallpaper Library** and choose **Add source**. The list
+Open **Settings → Library & playlists** and choose **Add source**. The list
 shows sources in the order you added them.
 
 - **Steam library** opens a folder picker for Steam libraries. Choose the folder
@@ -214,6 +214,42 @@ access. Changes are saved immediately. Browse combines the sources and
 lists each project path once. The × next to a path removes it from the
 library and keeps the files and wallpaper settings.
 
+## Playlists
+
+Click **+** on a wallpaper, right-click it and choose **Add to playlist**, or
+drag it to the bottom bar. Vivid creates and saves the first list for you.
+Click **Play** to start rotation. Playback continues after you close the controller.
+
+- Click the checkmark or the **×** on a thumbnail to remove a wallpaper.
+  Drag manually added thumbnails to reorder them. Click a thumbnail to apply it.
+- Click the heart to mark a favorite and **Favorites** to browse your favorites.
+  Right-click or use **…** to edit personal tags. Vivid stores favorites, tags
+  and lists in its settings and leaves wallpaper files unchanged.
+- Choose **New** to create another playlist. Click the playlist name to switch
+  lists, then **Configure** to edit the name, display, desktop appearance and
+  time range. Playback order and interval apply to all playlists.
+- Use the arrow at the far right of the bar to show or hide thumbnails. Your
+  browser remembers this choice when you add wallpapers or switch lists.
+
+Enable **Automatically add matching wallpapers** to filter by favorites, author
+tags or personal tags. For example, choose **Favorites only**, the **Landscape**
+tag, **Dark** and 18:30–08:00 for an overnight selection of favorite landscapes.
+Manual choices come first, followed by matching wallpapers in title order.
+Each wallpaper appears once. You can restore removed matches in **Configure**.
+Rotation skips hidden content ratings and unavailable items. Searches, type
+filters and the Favorites view affect browsing only.
+
+Open **Settings → Library & playlists** to enable, disable and reorder lists
+under **Smart playlists**.
+Each display plays the first eligible list with available wallpapers. Cloned
+displays follow the primary display. New time, appearance or display rules go
+above unrestricted lists. While playback is paused, Settings still highlights
+the matching list. Automatic switching resumes with playback.
+When no list matches, the current wallpaper stays on screen. Times use the
+local clock, including the start and excluding the end.
+Vivid follows the desktop portal's color preference and uses light mode when
+unspecified. A manual selection starts a fresh playback interval.
+
 ## Steam Workshop
 
 Choose **Workshop** next to **Wallpaper Library**. Enter a keyword, item ID or
@@ -227,7 +263,7 @@ and Audio responsive. Choose a popularity period or sort by rating, publication
 date, last update or subscriptions. The filters apply across pages. An item ID
 or link opens an exact search without changing your filters.
 
-1. Add the Steam library containing Wallpaper Engine in **Settings → Wallpaper Library**.
+1. Add the Steam library containing Wallpaper Engine in **Settings → Library & playlists**.
 2. Choose **Subscribe in Steam**, allow the browser to open Steam, then click
    **Subscribe** on the item page in the client. If you're already signed in to Steam,
    you can usually skip browser sign-in. Use **Open in browser** if your system

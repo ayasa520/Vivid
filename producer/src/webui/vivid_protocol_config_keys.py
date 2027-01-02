@@ -16,6 +16,12 @@ CHANGE_WALLPAPER_DIRECTORY_PATH_CAMEL = "changeWallpaperDirectoryPath"
 WALLPAPER_SOURCES = "wallpaper-sources"
 WALLPAPER_SOURCES_CAMEL = "wallpaperSources"
 
+WALLPAPER_METADATA = "wallpaper-metadata"
+WALLPAPER_METADATA_CAMEL = "wallpaperMetadata"
+
+SMART_PLAYLISTS = "smart-playlists"
+SMART_PLAYLISTS_CAMEL = "smartPlaylists"
+
 CHANGE_WALLPAPER_INTERVAL = "change-wallpaper-interval"
 CHANGE_WALLPAPER_INTERVAL_CAMEL = "changeWallpaperInterval"
 

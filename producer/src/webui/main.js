@@ -1,5 +1,8 @@
+import {confirmAction, createPopup, enhanceAllSelects, enhanceSelect, setSelectValue, syncSelect} from './vivid-controls.mjs';
 import {createUpscaleEditor, upscaleOptionLabel, upscaleStatusText, upscaleStrings} from './upscale.mjs';
 import {createWallpaperLibrary} from './wallpaper-library.mjs';
+import {applyProjectMetadata, iconButton, projectActions} from './playlist-library.mjs';
+import {createSmartPlaylists, playlistStrings} from './smart-playlists.mjs';
 import {reportDraft, reportEmail, wallpaperDiagnostics, workshopId} from './wallpaper-report.mjs';
 import {createWorkshop, workshopStrings} from './workshop.mjs';
 
@@ -32,6 +35,7 @@ const dom = {
   filterDropdownButton: document.querySelector('#filterDropdownButton'),
   filterDropdown: document.querySelector('#filterDropdown'),
   projectCount: document.querySelector('#projectCount'),
+  favoritesToggle: document.querySelector('#favoritesToggle'),
   projectColumn: document.querySelector('.project-column'),
   projectGrid: document.querySelector('#projectGrid'),
   projectEmpty: document.querySelector('#projectEmpty'),
@@ -68,6 +72,8 @@ const dom = {
   reportMail: document.querySelector('#reportMail'),
   reportGithub: document.querySelector('#reportGithub'),
   reportClose: document.querySelector('#reportClose'),
+  settingsNav: document.querySelector('#settingsNav'),
+  settingsCategory: document.querySelector('#settingsCategory'),
   settingsForm: document.querySelector('#settingsForm'),
   stateDetails: document.querySelector('.state-details'),
   stateOutput: document.querySelector('#stateOutput'),
@@ -104,6 +110,7 @@ const app = {
   rendererErrors: new Map(),
   errorReports: [],
   statusRequestPending: false,
+  playlistTimer: 0,
   statusError: '',
   locale: 'en',
   themeMode: 'system',
@@ -126,6 +133,7 @@ const slowWorkLogThresholdMs = 50;
  */
 const TRANSLATIONS = {
   en: {
+    ...playlistStrings.en,
     ...upscaleStrings.en,
     ...workshopStrings.en,
     'action.backToBrowse': 'Back to browse',
@@ -140,6 +148,8 @@ const TRANSLATIONS = {
     'action.previewTransition': 'Preview wallpaper transition',
     'action.refresh': 'Refresh',
     'action.addRule': 'Add rule',
+    'rule.condition': 'Application condition',
+    'rule.playback': 'Playback action',
     'action.removeRule': 'Remove rule',
     'action.restoreDefaults': 'Restore Defaults',
     'action.showProperties': 'Show properties',
@@ -151,7 +161,7 @@ const TRANSLATIONS = {
     'aria.wallpaperGrid': 'Wallpaper grid',
     'aria.wallpaperProperties': 'Wallpaper properties',
     'count.wallpapers': '{count} wallpaper{plural}',
-    'confirm.restoreDefaults': 'Restore all global settings and wallpaper-specific settings to defaults?',
+    'confirm.restoreDefaults': 'Reset all settings and remove your playlists, favorites and personal tags?',
     'display.canvas': 'Displays',
     'display.empty': 'No connected displays reported by the producer.',
     'display.menu': 'Display actions',
@@ -212,7 +222,8 @@ const TRANSLATIONS = {
     'report.longBoth': 'These links can only fill in the title. Copy the report first and paste it into the draft.',
     'report.mail': 'Draft email',
     'report.github': 'New GitHub issue',
-    'reset.defaultsDescription': 'Restore all global settings and wallpaper-specific settings to their defaults.',
+    'reset.defaultsDescription': 'Reset global and wallpaper settings, including playlists, favorites and personal tags.',
+    'section.library': 'Library & playlists',
     'section.playback': 'Playback',
     'section.developer': 'Developer',
     'section.experimental': 'Experimental',
@@ -332,7 +343,7 @@ const TRANSLATIONS = {
     'setting.playback-on-maximize-or-fullscreen.name': 'Other application maximized or fullscreen:',
     'setting.volume.name': 'Volume Level',
     'settingOption.change-wallpaper-mode.0': 'Sequential',
-    'settingOption.change-wallpaper-mode.1': 'Inverse Sequential',
+    'settingOption.change-wallpaper-mode.1': 'Reverse',
     'settingOption.change-wallpaper-mode.2': 'Random',
     'settingOption.wallpaper-transition.0': 'Off',
     'settingOption.wallpaper-transition.1': 'Crossfade',
@@ -400,6 +411,7 @@ const TRANSLATIONS = {
     'property.unsupported': 'Unsupported',
   },
   'zh-CN': {
+    ...playlistStrings['zh-CN'],
     ...upscaleStrings['zh-CN'],
     ...workshopStrings['zh-CN'],
     'action.backToBrowse': '返回浏览',
@@ -414,6 +426,8 @@ const TRANSLATIONS = {
     'action.previewTransition': '预览壁纸切换动画',
     'action.refresh': '刷新',
     'action.addRule': '添加规则',
+    'rule.condition': '应用程序条件',
+    'rule.playback': '播放动作',
     'action.removeRule': '删除规则',
     'action.restoreDefaults': '恢复默认设置',
     'action.showProperties': '显示属性',
@@ -425,7 +439,7 @@ const TRANSLATIONS = {
     'aria.wallpaperGrid': '壁纸网格',
     'aria.wallpaperProperties': '壁纸属性',
     'count.wallpapers': '{count} 个壁纸',
-    'confirm.restoreDefaults': '确定要恢复所有全局设置和壁纸特有设置为默认值吗？',
+    'confirm.restoreDefaults': '确定要恢复默认设置并清空播放列表、收藏和自定义标签吗？',
     'display.canvas': '显示器列表',
     'display.empty': 'producer 没有上报已连接显示器。',
     'display.menu': '显示器操作',
@@ -486,7 +500,8 @@ const TRANSLATIONS = {
     'report.longBoth': '正文较长，两个渠道都只能预填标题。请先复制报告，再粘贴到草稿中。',
     'report.mail': '写邮件',
     'report.github': '新建 GitHub Issue',
-    'reset.defaultsDescription': '恢复所有全局设置和壁纸特有设置为默认值。',
+    'reset.defaultsDescription': '重置全局和壁纸设置，同时清空播放列表、收藏和自定义标签。',
+    'section.library': '壁纸库与播放列表',
     'section.playback': '回放',
     'section.developer': '开发者',
     'section.experimental': '实验性',
@@ -606,7 +621,7 @@ const TRANSLATIONS = {
     'setting.playback-on-maximize-or-fullscreen.name': '其他应用程序最大化或全屏时：',
     'setting.volume.name': '音量',
     'settingOption.change-wallpaper-mode.0': '顺序',
-    'settingOption.change-wallpaper-mode.1': '反向顺序',
+    'settingOption.change-wallpaper-mode.1': '倒序',
     'settingOption.change-wallpaper-mode.2': '随机',
     'settingOption.wallpaper-transition.0': '关闭',
     'settingOption.wallpaper-transition.1': '淡入淡出',
@@ -919,6 +934,8 @@ async function checkRendererStatus() {
     if (selection === app.selectionRequest) {
       app.state['renderer-upscaling'] = response.upscaling ?? {};
       updateUpscaleStatus();
+      if (response.playlist)
+        await syncPlaylistStatus(response.playlist, selection);
     }
     app.statusError = '';
   } catch (error) {
@@ -1260,21 +1277,22 @@ const SETTINGS = [
     defaultValue: 600,
     debounce: 150,
   },
-  {section: 'general', key: 'change-wallpaper', name: 'Change Wallpaper Automatically', type: 'boolean'},
+  {section: 'playlist', key: 'change-wallpaper', name: 'Change Wallpaper Automatically', type: 'boolean',
+    afterSave: playlistSettingsChanged},
   {
-    section: 'general',
+    section: 'playlist',
     key: 'change-wallpaper-mode',
     name: 'Change Wallpaper Mode',
     type: 'select',
     valueType: 'integer',
     options: [
       ['0', 'Sequential'],
-      ['1', 'Inverse Sequential'],
+      ['1', 'Reverse'],
       ['2', 'Random'],
     ],
   },
   {
-    section: 'general',
+    section: 'playlist',
     key: 'change-wallpaper-interval',
     name: 'Change Wallpaper Interval',
     note: 'Minutes',
@@ -1753,6 +1771,8 @@ function formatWallpaperCount(count) {
 }
 
 function formatProjectDetail(project) {
+  if (project.customTags?.length)
+    return project.customTags.join(', ');
   if (project.tags?.[0])
     return project.tags[0];
   if (project.contentrating)
@@ -1936,6 +1956,7 @@ function availableProjectTags(projects = []) {
 
 function defaultBrowserFilterState(projects = []) {
   const state = {
+    favoritesOnly: false,
     type: {
       scene: true,
       web: true,
@@ -1946,7 +1967,7 @@ function defaultBrowserFilterState(projects = []) {
       Questionable: true,
       Mature: false,
     },
-    tags: {},
+    tags: Object.create(null),
   };
   for (const tag of availableProjectTags(projects))
     state.tags[tag] = true;
@@ -1964,6 +1985,7 @@ function normalizeBrowserFilterState(serialized, projects = []) {
   }
 
   const state = defaultBrowserFilterState(projects);
+  state.favoritesOnly = parsed?.favoritesOnly === true;
   for (const type of Object.keys(state.type)) {
     if (typeof parsed?.type?.[type] === 'boolean')
       state.type[type] = parsed.type[type];
@@ -1983,9 +2005,10 @@ function normalizeBrowserFilterState(serialized, projects = []) {
 function serializeBrowserFilterState(state) {
   const normalized = normalizeBrowserFilterState(state, app.projects);
   const payload = {
+    favoritesOnly: normalized.favoritesOnly,
     type: {...normalized.type},
     contentrating: {...normalized.contentrating},
-    tags: {},
+    tags: Object.create(null),
   };
   for (const tag of Object.keys(normalized.tags).sort((left, right) => left.localeCompare(right)))
     payload.tags[tag] = normalized.tags[tag];
@@ -1994,6 +2017,7 @@ function serializeBrowserFilterState(state) {
 
 function browserFilterFromControls() {
   const state = normalizeBrowserFilterState(app.browserFilterState, app.projects);
+  state.favoritesOnly = dom.favoritesToggle.getAttribute('aria-pressed') === 'true';
   for (const control of dom.typeFilters)
     state.type[control.value] = control.checked;
 
@@ -2008,7 +2032,10 @@ function browserFilterFromControls() {
 }
 
 function persistBrowserFilterState() {
+  const previous = app.browserFilterState?.contentrating;
   app.browserFilterState = browserFilterFromControls();
+  if (contentRatings.some(rating => previous?.[rating] !== app.browserFilterState.contentrating[rating]))
+    playlists.render();
   sendConfigPatch({
     'project-browser-filter-state': serializeBrowserFilterState(app.browserFilterState),
   });
@@ -2082,12 +2109,14 @@ function addApplicationRuleRow(control, definition, rule = {}) {
     rule.condition ?? 0,
     'settingOption.applicationRule.condition');
   condition.dataset.ruleField = 'condition';
+  condition.setAttribute('aria-label', t('rule.condition'));
 
   const playback = createRuleSelect(
     applicationRulePlaybackOptions,
     rule.playback ?? 1,
     'settingOption.playback');
   playback.dataset.ruleField = 'playback';
+  playback.setAttribute('aria-label', t('rule.playback'));
 
   const remove = document.createElement('button');
   remove.type = 'button';
@@ -2106,6 +2135,7 @@ function addApplicationRuleRow(control, definition, rule = {}) {
   playback.addEventListener('change', () => scheduleConfigPatch(definition, readApplicationRules(control)));
 
   row.append(name, condition, playback, remove);
+  enhanceAllSelects(row);
   control.querySelector('.application-rule-list')?.append(row);
 }
 
@@ -2301,7 +2331,7 @@ async function sendConfigPatch(patch, afterSave = null) {
 }
 
 async function resetAllDefaults() {
-  if (!window.confirm(t('confirm.restoreDefaults')))
+  if (!await confirmAction(t('action.restoreDefaults'), t('confirm.restoreDefaults')))
     return;
 
   setLocalizedStatus('status.restoringDefaults', 'working');
@@ -2465,7 +2495,8 @@ function createUpscaleControl(setting, label, save, allowInherit = false) {
 }
 
 function createSettingRow(definition) {
-  const hasMultipleControls = definition.type === 'upscale' || definition.key === 'wallpaper-transition';
+  const hasMultipleControls = definition.type === 'upscale' || definition.type === 'rules' ||
+    definition.key === 'wallpaper-transition';
   const row = document.createElement(hasMultipleControls ? 'div' : 'label');
   row.className = 'setting-row';
   if (definition.type === 'upscale')
@@ -2485,7 +2516,7 @@ function createSettingRow(definition) {
     label.append(note);
   }
 
-  const controlWrap = document.createElement(definition.type === 'upscale' ? 'div' : 'span');
+  const controlWrap = document.createElement(hasMultipleControls ? 'div' : 'span');
   controlWrap.className = 'setting-control';
   let control;
   let output = null;
@@ -2550,6 +2581,54 @@ function buildSettings() {
   }
   setupTransitionPreview();
   updateEmptySettingSections();
+  buildSettingsNavigation();
+}
+
+function showSettingsPage(page) {
+  for (const section of dom.settingsForm.children)
+    section.hidden = section.dataset.page !== page;
+  for (const tab of dom.settingsNav.querySelectorAll('button[data-page]')) {
+    if (tab.dataset.page === page)
+      tab.setAttribute('aria-current', 'page');
+    else
+      tab.removeAttribute('aria-current');
+  }
+  setSelectValue(dom.settingsCategory, page);
+  dom.settingsForm.scrollTop = 0;
+}
+
+function buildSettingsNavigation() {
+  const icons = {
+    library: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Zm0 5h18',
+    general: 'M4 7h6m5 0h5M4 17h3m5 0h8M15 7a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0M12 17a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0',
+    web: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18',
+    scene: 'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM3 16l5-5 5 5 3-3 5 5M16 8a1 1 0 1 1-2 0a1 1 0 1 1 2 0',
+    playback: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM10 8l6 4-6 4Z',
+    experimental: 'M9 3h6M10 3v7L4 20h16l-6-10V3M8 14h8',
+    developer: 'm7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
+  };
+  const picker = dom.settingsCategory;
+  for (const [page, path] of Object.entries(icons)) {
+    const sections = dom.settingsForm.querySelectorAll(`[data-page="${page}"]:not(.is-empty)`);
+    if (!sections.length)
+      continue;
+    const key = 'section.' + page;
+    const option = new Option(t(key), page);
+    option.dataset.i18n = key;
+    picker.add(option);
+    const button = iconButton(path, t(key), 'tab');
+    button.dataset.page = page;
+    button.dataset.i18nTitle = button.dataset.i18nAriaLabel = key;
+    button.setAttribute('aria-controls', 'settingsForm');
+    const label = document.createElement('span');
+    label.dataset.i18n = key;
+    label.textContent = t(key);
+    button.append(label);
+    button.addEventListener('click', () => showSettingsPage(page));
+    dom.settingsNav.append(button);
+  }
+  picker.addEventListener('change', () => showSettingsPage(picker.value));
+  showSettingsPage(picker.value);
 }
 
 function setupTransitionPreview() {
@@ -2652,6 +2731,7 @@ function populateSettings() {
     applySettingControlValue(definition, value);
   }
   updateTransitionControls();
+  updatePlaylistStatus(app.state.playlist);
   app.populatingSettings = false;
 }
 
@@ -3160,6 +3240,8 @@ function cloneDisplayBadge(output, outputs) {
   return `c${cloneOutputs.findIndex(item => outputDisplayKey(item) === key) + 1}`;
 }
 
+let displayActions;
+
 function createDisplayActionMenu(output, outputs) {
   const menu = document.createElement('div');
   menu.className = 'display-monitor-menu';
@@ -3177,6 +3259,10 @@ function createDisplayActionMenu(output, outputs) {
 
   const list = document.createElement('div');
   list.className = 'display-monitor-menu-list';
+  const popup = createPopup(trigger, list, {
+    end: true, above: true,
+    onClose() { displayActions = null; },
+  });
   const key = outputDisplayKey(output);
 
   if (multiDisplayMode() === 'clone') {
@@ -3206,9 +3292,13 @@ function createDisplayActionMenu(output, outputs) {
 
   trigger.addEventListener('click', event => {
     event.stopPropagation();
-    const open = !menu.classList.contains('is-open');
-    closeDisplayMenus();
-    menu.classList.toggle('is-open', open);
+    if (displayActions === popup) {
+      popup.close();
+    } else {
+      closeDisplayMenus();
+      displayActions = popup;
+      popup.open();
+    }
   });
 
   menu.append(trigger, list);
@@ -3257,8 +3347,7 @@ function createDisplayMonitor(output, outputs, bounds, index) {
 }
 
 function closeDisplayMenus() {
-  dom.displayCanvas?.querySelectorAll('.display-monitor-menu.is-open')
-    .forEach(menu => menu.classList.remove('is-open'));
+  displayActions?.close();
 }
 
 function renderDisplayModal() {
@@ -3273,6 +3362,7 @@ function renderDisplayModal() {
   dom.displayScreenshotStatus.textContent = '';
   dom.displayCanvas.classList.toggle('is-empty', outputs.length === 0);
   dom.displayEmpty?.classList.toggle('is-visible', outputs.length === 0);
+  closeDisplayMenus();
   dom.displayCanvas.replaceChildren();
   if (outputs.length === 0)
     return;
@@ -3322,6 +3412,7 @@ function syncSelectedProjectFromState() {
     ? storedOverridesForProject(displayKey, app.selectedProject)
     : {};
   updateActiveProjectCard(projectPath);
+  playlists.updateStatus();
   renderInspector();
 }
 
@@ -4195,10 +4286,9 @@ function prepareProjects(projects = []) {
   app.projectByPath = new Map();
   app.projectCards.clear();
   for (const project of projects) {
-    const item = {
-      ...project,
-      searchText: buildProjectSearchText(project),
-    };
+    const item = {...project};
+    applyProjectMetadata(item, app.global['wallpaper-metadata']);
+    item.searchText = buildProjectSearchText(item);
     prepared.push(item);
     app.projectByPath.set(item.path, item);
   }
@@ -4252,6 +4342,7 @@ function syncBrowserControlsFromState() {
     app.global['project-browser-filter-state'],
     app.projects,
   );
+  dom.favoritesToggle.setAttribute('aria-pressed', String(app.browserFilterState.favoritesOnly));
   for (const control of dom.typeFilters)
     control.checked = app.browserFilterState.type[control.value] !== false;
   renderDynamicFilters();
@@ -4261,6 +4352,8 @@ function visibleProjects() {
   const query = dom.projectSearch.value.trim().toLowerCase();
   const filterState = app.browserFilterState ?? normalizeBrowserFilterState(app.browserFilterState, app.projects);
   const projects = app.projects.filter(project => {
+    if (filterState.favoritesOnly && !project.favorite)
+      return false;
     if (!filterState.type[project.type])
       return false;
     if (filterState.contentrating[project.contentrating ?? 'Everyone'] === false)
@@ -4361,6 +4454,7 @@ function createProjectCard(project) {
   const card = document.createElement('article');
   card.className = 'project-card';
   card.dataset.projectPath = project.path;
+  card.dataset.configId = project.configId;
   card.title = project.path;
 
   const selectButton = document.createElement('button');
@@ -4371,6 +4465,7 @@ function createProjectCard(project) {
   thumb.className = 'project-thumb';
   if (project.previewPath) {
     const image = document.createElement('img');
+    image.draggable = false;
     image.alt = '';
     image.decoding = 'async';
     const src = projectPreviewImageSource(project);
@@ -4413,19 +4508,10 @@ function createProjectCard(project) {
     </svg>
   `;
 
-  const reportButton = document.createElement('button');
-  reportButton.type = 'button';
-  reportButton.className = 'project-action project-report-button';
-  reportButton.title = t('report.action');
-  reportButton.setAttribute('aria-label', t('report.wallpaper', {title: title.textContent}));
-  reportButton.innerHTML = `
-    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M21 14a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3z"/>
-      <path d="M12 7v3m0 3h.01"/>
-    </svg>
-  `;
+  selectButton.draggable = true;
+  selectButton.setAttribute('aria-keyshortcuts', 'Shift+F10');
   selectButton.append(thumb, meta);
-  card.append(selectButton, reportButton, settingsButton);
+  card.append(selectButton, ...projectActions(project, t), settingsButton);
   return card;
 }
 
@@ -4434,6 +4520,111 @@ function cancelProjectRender() {
   cancelIdleWork(app.projectRenderHandle);
   app.projectRenderHandle = null;
   previewObserver.disconnect();
+}
+
+function playlistSettingsChanged(settings = {}) {
+  for (const [key, value] of Object.entries(settings)) {
+    const entry = app.settingControls.get(key);
+    if (entry) {
+      window.clearTimeout(app.configTimers.get(key));
+      app.configTimers.delete(key);
+      applySettingControlValue(entry.definition, value);
+    }
+  }
+  updateStateOutput();
+  updatePlaylistStatus({
+    ...app.state.playlist, active: {}, failed: false, scanning: Boolean(app.global['change-wallpaper']),
+  });
+}
+
+function updatePlaylistStatus(status) {
+  app.state.playlist = status;
+  playlists.updateStatus(status);
+  window.clearTimeout(app.playlistTimer);
+  if (status?.scanning)
+    app.playlistTimer = window.setTimeout(checkRendererStatus, 1000);
+}
+
+function metadataChanged(configId) {
+  const focused = document.activeElement.closest('.project-card');
+  const focusMenu = document.activeElement.classList.contains('project-more');
+  let tagsChanged = false;
+  for (const project of app.projects) {
+    if (project.configId !== configId)
+      continue;
+    const previous = project.customTags;
+    applyProjectMetadata(project, app.global['wallpaper-metadata']);
+    tagsChanged ||= JSON.stringify(previous) !== JSON.stringify(project.customTags);
+    project.searchText = buildProjectSearchText(project);
+    const card = app.projectCards.get(project.path);
+    if (card) {
+      const [heart] = projectActions(project, t);
+      card.querySelector('.project-favorite').replaceWith(heart);
+      card.querySelector('.project-subtitle').textContent = t('project.subtitle', {
+        type: formatType(project.type), detail: formatProjectDetail(project),
+      });
+    }
+  }
+  if (tagsChanged)
+    renderDynamicFilters();
+  if (tagsChanged || app.browserFilterState?.favoritesOnly)
+    renderProjects();
+  if (focused) {
+    const card = app.projectCards.get(focused.dataset.projectPath);
+    const control = card?.querySelector(focusMenu ? '.project-more' : '.project-favorite');
+    (control ?? dom.favoritesToggle).focus({preventScroll: true});
+  }
+  playlists.render();
+  playlistSettingsChanged();
+}
+
+async function syncPlaylistStatus(status, selection) {
+  if (app.state.playlist?.serial !== status.serial) {
+    // A full snapshot can contain thousands of saved properties. Only read it
+    // after an actual switch and defer while a debounced edit owns the panel.
+    const busy = () => selection !== app.selectionRequest || app.pendingPropertyEdit || app.playbackEdits.size;
+    if (busy())
+      return;
+    const state = controlPayload(await requestJson('/api/state'));
+    if (busy())
+      return;
+    const previous = activeProjectPath();
+    app.global['per-output-projects'] = state.global['per-output-projects'];
+    app.state.outputs = state.outputs;
+    status = state.playlist;
+    const path = activeProjectPath();
+    if (path && !projectByPath(path))
+      await refreshProjects();
+    else if (path !== previous)
+      syncSelectedProjectFromState();
+    renderDisplayModal();
+    updateStateOutput();
+  }
+  updatePlaylistStatus(status);
+}
+
+async function nextWallpaper() {
+  const displayKey = wallpaperTargetDisplayKey();
+  if (!displayKey)
+    return;
+  if (app.propertyTimer) {
+    window.clearTimeout(app.propertyTimer);
+    app.propertyTimer = 0;
+    await sendWallpaperProperties(app.pendingPropertyEdit);
+  }
+  const request = ++app.selectionRequest;
+  setLocalizedStatus('status.selectingWallpaper', 'working');
+  try {
+    await sendWallpaperChange(request, '/api/control', {action: 'nextWallpaper', displayKey});
+    if (request === app.selectionRequest)
+      setLocalizedStatus('status.wallpaperSelected', 'ok');
+  } catch (error) {
+    if (request === app.selectionRequest)
+      setStatus(error.message, 'error', error.target);
+  } finally {
+    if (request === app.selectionRequest)
+      await checkRendererStatus();
+  }
 }
 
 function appendProjectRenderBatch(projects, previousCards, startIndex, startedAt, deadline = null) {
@@ -4457,6 +4648,7 @@ function appendProjectRenderBatch(projects, previousCards, startIndex, startedAt
     const project = projects[index];
     const card = previousCards.get(project.path) ?? createProjectCard(project);
     card.classList.toggle('is-active', activePath === project.path);
+    playlists.syncCard(card, project);
     scheduleCardPreview(card, index, initialPreviews);
     app.projectCards.set(project.path, card);
     fragment.append(card);
@@ -4490,7 +4682,8 @@ function renderProjects() {
   dom.projectCount.textContent = formatWallpaperCount(projects.length);
   dom.projectEmpty.classList.toggle('is-visible', projects.length === 0);
   if (projects.length === 0) {
-    dom.projectEmpty.textContent = app.projects.length ? t('empty.noMatches')
+    const noFavorites = app.browserFilterState?.favoritesOnly && !app.projects.some(project => project.favorite);
+    dom.projectEmpty.textContent = app.projects.length ? t(noFavorites ? 'playlist.noFavorites' : 'empty.noMatches')
       : t(library.sources.length ? 'empty.noProjects' : 'empty.setLibrary');
     return;
   }
@@ -4508,8 +4701,16 @@ function handleProjectGridClick(event) {
   const project = projectByPath(card.dataset.projectPath);
   if (!project)
     return;
-  if (target.closest('.project-report-button')) {
-    openWallpaperReport(project);
+  if (target.closest('.project-favorite')) {
+    playlists.toggleFavorite(project);
+    return;
+  }
+  if (target.closest('.project-queue')) {
+    playlists.toggle(project);
+    return;
+  }
+  if (target.closest('.project-more')) {
+    playlists.menu(event, project, target.closest('button'));
     return;
   }
   if (target.closest('.project-settings-button')) {
@@ -4539,8 +4740,13 @@ async function refreshState({projects = false} = {}) {
     if (!dom.gpuWarning.hidden)
       showIssue(dom.gpuWarning.textContent);
     renderDisplayModal();
-    if (!projects && app.projects.length > 0)
+    if (!projects && app.projects.length > 0) {
+      app.projects = prepareProjects(app.projects);
+      syncBrowserControlsFromState();
       syncSelectedProjectFromState();
+      playlists.render();
+      renderProjects();
+    }
     setLocalizedStatus('status.connected', 'ok');
     if (projects)
       await refreshProjects();
@@ -4582,6 +4788,7 @@ async function refreshProjects({syncSources = false} = {}) {
       renderErrorReports();
     syncSelectedProjectFromState();
     syncBrowserControlsFromState();
+    playlists.render();
     updateStateOutput();
     renderProjects();
     renderDisplayModal();
@@ -4591,13 +4798,14 @@ async function refreshProjects({syncSources = false} = {}) {
       return;
     setStatus(error.message, 'error');
     app.projects = prepareProjects([]);
+    playlists.render();
     workshop.libraryChanged();
     syncSelectedProjectFromState();
     renderProjects();
   }
 }
 
-function showView(viewId) {
+function showView(viewId, settingsPage) {
   for (const view of dom.views)
     view.classList.toggle('is-active', view.id === viewId);
   const isSettings = viewId === 'settingsView';
@@ -4606,15 +4814,22 @@ function showView(viewId) {
   dom.settingsButton.style.display = isSettings ? 'none' : '';
   if (dom.displayButton)
     dom.displayButton.style.display = isSettings ? 'none' : '';
+  if (isSettings) {
+    if (settingsPage)
+      showSettingsPage(settingsPage);
+    checkRendererStatus();
+  }
 }
 
 function refreshLocalizedUi() {
   localizeStaticDocument();
   workshop.localize();
   library.render();
+  playlists.render();
   showAssetDirectory(app.state);
   renderGpuWarning();
-  selectViews.get(dom.projectSort)?.();
+  syncSelect(dom.projectSort);
+  syncSelect(dom.settingsCategory);
   if (dom.languageSelect)
     setSelectValue(dom.languageSelect, app.locale);
   renderThemeButton();
@@ -4656,7 +4871,7 @@ function installEventHandlers() {
     dom.errorDialog.close();
     if (app.displayModalOpen)
       closeDisplayModal();
-    showView('settingsView');
+    showView('settingsView', 'scene');
     dom.sceneAssetsDirectory.focus();
     dom.sceneAssetsDirectory.scrollIntoView({block: 'center'});
   });
@@ -4692,6 +4907,23 @@ function installEventHandlers() {
   });
   dom.inspectorBackButton.addEventListener('click', closeInspectorAndRestoreProject);
   dom.projectGrid.addEventListener('click', handleProjectGridClick);
+  dom.projectGrid.addEventListener('dragstart', event => {
+    const card = event.target.closest('.project-card');
+    const project = card && projectByPath(card.dataset.projectPath);
+    if (project)
+      playlists.dragCard(event, project);
+  });
+  dom.projectGrid.addEventListener('contextmenu', event => {
+    const card = event.target.closest('.project-card');
+    const project = card && projectByPath(card.dataset.projectPath);
+    if (project)
+      playlists.menu(event, project, card.querySelector('.project-select-button'));
+  });
+  dom.favoritesToggle.addEventListener('click', () => {
+    dom.favoritesToggle.setAttribute('aria-pressed', String(!app.browserFilterState?.favoritesOnly));
+    persistBrowserFilterState();
+    renderProjects();
+  });
   for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout'])
     dom.projectGrid.addEventListener(type, handlePreviewInteraction);
   dom.stateDetails?.addEventListener('toggle', scheduleStateOutputRender);
@@ -4723,19 +4955,8 @@ function installEventHandlers() {
     renderProjects();
     persistBrowserFilterState();
   });
-  dom.filterDropdownButton?.addEventListener('click', event => {
-    event.stopPropagation();
-    dom.filterDropdown.classList.toggle('is-open');
-  });
-  document.addEventListener('click', event => {
-    if (!dom.displayCanvas?.contains(event.target))
-      closeDisplayMenus();
-    if (dom.filterDropdown && dom.filterDropdownButton &&
-        !dom.filterDropdownButton.contains(event.target) &&
-        !dom.filterDropdown.contains(event.target)) {
-      dom.filterDropdown.classList.remove('is-open');
-    }
-  });
+  const filters = createPopup(dom.filterDropdownButton, dom.filterDropdown, {end: true});
+  dom.filterDropdownButton.addEventListener('click', filters.toggle);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && app.displayModalOpen && !dom.errorDialog.open && !dom.reportDialog.open)
       closeDisplayModal();
@@ -4743,183 +4964,26 @@ function installEventHandlers() {
   dom.settingsForm.addEventListener('submit', event => event.preventDefault());
 }
 
-/* ===================================================
-   Custom Select Dropdown
-   =================================================== */
-const selectViews = new WeakMap();
-let nextSelectId = 0;
-
-function setSelectValue(select, value) {
-  select.value = value ?? '';
-  selectViews.get(select)?.();
-}
-
-function enhanceSelect(nativeSelect) {
-  if (selectViews.has(nativeSelect)) return;
-
-  const wrapper = document.createElement('div');
-  wrapper.className = 'custom-select';
-
-  const trigger = document.createElement('div');
-  trigger.className = 'custom-select-trigger';
-  trigger.tabIndex = 0;
-  trigger.setAttribute('role', 'combobox');
-  trigger.setAttribute('aria-expanded', 'false');
-
-  const text = document.createElement('span');
-  text.className = 'custom-select-trigger-text';
-
-  const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  arrow.setAttribute('class', 'custom-select-arrow');
-  arrow.setAttribute('viewBox', '0 0 24 24');
-  arrow.setAttribute('fill', 'none');
-  arrow.setAttribute('stroke', 'currentColor');
-  arrow.setAttribute('stroke-width', '2.5');
-  arrow.setAttribute('stroke-linecap', 'round');
-  arrow.setAttribute('stroke-linejoin', 'round');
-  arrow.innerHTML = '<path d="m6 9 6 6 6-6"/>';
-
-  trigger.append(text, arrow);
-
-  const dropdown = document.createElement('div');
-  dropdown.className = 'custom-select-dropdown';
-  dropdown.id = `select-menu-${++nextSelectId}`;
-  dropdown.setAttribute('role', 'listbox');
-  dropdown.setAttribute('aria-hidden', 'true');
-  trigger.setAttribute('aria-controls', dropdown.id);
-
-  wrapper.append(trigger, dropdown);
-  nativeSelect.parentNode.insertBefore(wrapper, nativeSelect);
-  wrapper.append(nativeSelect);
-
-  // A wrapping label forwards clicks to the select. Keep it unfocusable so
-  // releasing the mouse doesn't blur the trigger and close the menu.
-  nativeSelect.hidden = true;
-
-  let isOpen = false;
-  let activeIndex = -1;
-  let choices = [];
-
-  function syncText() {
-    text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
-    const label = nativeSelect.getAttribute('aria-label') || wrapper.closest('.property-row, .setting-row, label')
-      ?.querySelector('.property-name, .setting-name, .visually-hidden')?.textContent;
-    if (label)
-      trigger.setAttribute('aria-label', label);
-  }
-
-  function choose(option) {
-    if (option) {
-      nativeSelect.value = option.value;
-      nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-    }
-    close();
-  }
-
-  function renderOptions() {
-    dropdown.replaceChildren();
-    // Filter only the menu. A saved value remains selected while a dependent
-    // property hides its option, and becomes available again when restored.
-    choices = Array.from(nativeSelect.options).filter(option => !option.hidden && !option.disabled);
-    activeIndex = choices.indexOf(nativeSelect.selectedOptions[0]);
-    for (const option of choices) {
-      const item = document.createElement('div');
-      item.className = 'custom-select-option';
-      item.id = `${dropdown.id}-${dropdown.childElementCount}`;
-      item.setAttribute('role', 'option');
-      item.setAttribute('aria-selected', String(option.selected));
-      item.textContent = option.textContent;
-      if (option.selected) item.classList.add('is-selected');
-      item.addEventListener('mousedown', evt => {
-        evt.preventDefault();
-        choose(option);
-      });
-      dropdown.append(item);
-    }
-  }
-
-  function updateActive() {
-    for (let i = 0; i < dropdown.children.length; i++)
-      dropdown.children[i].classList.toggle('is-active', i === activeIndex);
-    const active = dropdown.children[activeIndex];
-    if (active) {
-      trigger.setAttribute('aria-activedescendant', active.id);
-      active.scrollIntoView({block: 'nearest'});
-    } else {
-      trigger.removeAttribute('aria-activedescendant');
-    }
-  }
-
-  function open() {
-    if (isOpen || nativeSelect.disabled) return;
-    isOpen = true;
-    wrapper.classList.add('is-open');
-    trigger.setAttribute('aria-expanded', 'true');
-    dropdown.setAttribute('aria-hidden', 'false');
-    renderOptions();
-    updateActive();
-  }
-
-  function close() {
-    if (!isOpen) return;
-    isOpen = false;
-    wrapper.classList.remove('is-open');
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.removeAttribute('aria-activedescendant');
-    dropdown.setAttribute('aria-hidden', 'true');
-  }
-
-  function onKey(evt) {
-    if (!isOpen) {
-      if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(evt.key)) {
-        evt.preventDefault();
-        open();
-      }
-      return;
-    }
-    if (evt.key === 'Escape') { close(); return; }
-    if (evt.key === 'Enter' || evt.key === ' ') {
-      evt.preventDefault();
-      choose(choices[activeIndex]);
-      return;
-    }
-    if (evt.key === 'ArrowDown') {
-      evt.preventDefault();
-      activeIndex = Math.min(activeIndex + 1, dropdown.children.length - 1);
-      updateActive();
-      return;
-    }
-    if (evt.key === 'ArrowUp') {
-      evt.preventDefault();
-      activeIndex = Math.max(activeIndex - 1, 0);
-      updateActive();
-      return;
-    }
-  }
-
-  trigger.addEventListener('mousedown', evt => {
-    evt.preventDefault();
-    trigger.focus({preventScroll: true});
-    isOpen ? close() : open();
-  });
-  trigger.addEventListener('keydown', onKey);
-  trigger.addEventListener('blur', close);
-
-  nativeSelect.addEventListener('change', syncText);
-  selectViews.set(nativeSelect, () => {
-    syncText();
-    if (isOpen) renderOptions();
-  });
-
-  syncText();
-}
-
-function enhanceAllSelects(root = document) {
-  root.querySelectorAll('select:not([data-native])').forEach(enhanceSelect);
-}
-
 const library = createWallpaperLibrary(dom.library, {
   t, requestJson, setStatus, setLocalizedStatus, refreshProjects,
+});
+
+const playlists = createSmartPlaylists({
+  t, requestJson, setStatus, setLocalizedStatus, metadataChanged,
+  config: () => app.global,
+  cards: () => app.projectCards,
+  select: selectProject,
+  report: openWallpaperReport,
+  settings: openProjectSettings,
+  projects: () => app.projects,
+  ratings: () => app.browserFilterState?.contentrating,
+  displays: liveOutputOptions,
+  target: () => outputDisplayKey(wallpaperTargetOutput()),
+  currentPath: activeProjectPath,
+  preview: project => gifPosterUrl(projectPreviewImageSource(project)),
+  openSettings: () => showView('settingsView', 'library'),
+  rulesChanged: playlistSettingsChanged,
+  next: nextWallpaper,
 });
 
 const workshop = createWorkshop({
@@ -4927,12 +4991,12 @@ const workshop = createWorkshop({
   projects: () => app.projects,
   sources: () => library.sources,
   openLibrary() {
-    showView('settingsView');
+    showView('settingsView', 'library');
     dom.library.scrollIntoView({block: 'start'});
     library.openMenu();
   },
   updateInspector: updateInspectorPanelState,
-  syncSelect: select => selectViews.get(select)?.(),
+  syncSelect,
 });
 
 app.locale = detectInitialLocale();

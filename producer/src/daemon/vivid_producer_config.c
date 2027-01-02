@@ -515,6 +515,21 @@ vivid_display_prefs_project_path(const VividDisplayPrefs* prefs)
     return prefs ? vivid_json_get_string(prefs->project, "project-path", "") : "";
 }
 
+void
+vivid_producer_config_select_project(VividProducerConfig* config, const gchar* display_key,
+                                     const gchar* path, const gchar* type)
+{
+    VividDisplayPrefs* prefs = g_hash_table_lookup(config->display_prefs, display_key);
+    if (!prefs) {
+        prefs = vivid_display_prefs_new();
+        g_hash_table_insert(config->display_prefs, g_strdup(display_key), prefs);
+    }
+    /* Rotation changes only the pointer to the current project. In particular,
+     * browsing a large library must not create a saved override for every item. */
+    json_object_set_string_member(prefs->project, "project-path", path);
+    json_object_set_string_member(prefs->project, "project-type", type);
+}
+
 static JsonObject*
 display_prefs_saved_project(const VividDisplayPrefs* prefs)
 {
@@ -669,6 +684,117 @@ valid_wallpaper_source(JsonNode* node)
 }
 
 static gboolean
+optional_value(JsonObject* object, const gchar* member, GType type)
+{
+    JsonNode* node = json_object_get_member(object, member);
+    return !node || (JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == type);
+}
+
+static gboolean
+valid_string_list(JsonObject* object, const gchar* key)
+{
+    JsonNode* node = json_object_get_member(object, key);
+    if (!node)
+        return TRUE;
+    if (!JSON_NODE_HOLDS_ARRAY(node))
+        return FALSE;
+    JsonArray* values = json_node_get_array(node);
+    for (guint i = 0; i < json_array_get_length(values); ++i) {
+        JsonNode* value = json_array_get_element(values, i);
+        if (!json_node_matches_schema_type(value, VIVID_CONFIG_SCHEMA_STRING) ||
+            !*json_node_get_string(value))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean
+valid_clock_time(const gchar* time)
+{
+    return strlen(time) == 5 && g_ascii_isdigit(time[0]) && g_ascii_isdigit(time[1]) &&
+        time[2] == ':' && g_ascii_isdigit(time[3]) && g_ascii_isdigit(time[4]) &&
+        strncmp(time, "24", 2) < 0 && time[3] < '6';
+}
+
+static gboolean
+valid_smart_playlist(JsonNode* node)
+{
+    if (!JSON_NODE_HOLDS_OBJECT(node))
+        return FALSE;
+    JsonObject* rule = json_node_get_object(node);
+    if (!optional_value(rule, "enabled", G_TYPE_BOOLEAN) ||
+        !optional_value(rule, "auto-fill", G_TYPE_BOOLEAN) ||
+        !optional_value(rule, "favorites-only", G_TYPE_BOOLEAN) ||
+        !optional_value(rule, "match-all-tags", G_TYPE_BOOLEAN) ||
+        !optional_value(rule, "display-key", G_TYPE_STRING) ||
+        !optional_value(rule, "appearance", G_TYPE_STRING) ||
+        !optional_value(rule, "start", G_TYPE_STRING) ||
+        !optional_value(rule, "end", G_TYPE_STRING) ||
+        !*vivid_json_get_string(rule, "name", "") || !valid_string_list(rule, "tags") ||
+        !valid_string_list(rule, "items") || !valid_string_list(rule, "excluded"))
+        return FALSE;
+    const gchar* appearance = vivid_json_get_string(rule, "appearance", "any");
+    if (!g_str_equal(appearance, "any") && !g_str_equal(appearance, "dark") &&
+        !g_str_equal(appearance, "light"))
+        return FALSE;
+    const gchar* start = vivid_json_get_string(rule, "start", "");
+    const gchar* end = vivid_json_get_string(rule, "end", "");
+    return (!*start && !*end) ||
+        (valid_clock_time(start) && valid_clock_time(end) && !g_str_equal(start, end));
+}
+
+static gboolean
+validate_playlist_settings(JsonObject* settings, GError** error)
+{
+    JsonNode* metadata = json_object_get_member(settings, "wallpaper-metadata");
+    JsonNode* playlists = json_object_get_member(settings, "smart-playlists");
+    if ((metadata && !JSON_NODE_HOLDS_OBJECT(metadata)) ||
+        (playlists && !JSON_NODE_HOLDS_ARRAY(playlists))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid playlist settings");
+        return FALSE;
+    }
+    if (metadata) {
+        JsonObjectIter iter;
+        const gchar* id;
+        JsonNode* node;
+        json_object_iter_init(&iter, json_node_get_object(metadata));
+        while (json_object_iter_next(&iter, &id, &node)) {
+            if (!*id || !JSON_NODE_HOLDS_OBJECT(node) ||
+                !optional_value(json_node_get_object(node), "favorite", G_TYPE_BOOLEAN) ||
+                !valid_string_list(json_node_get_object(node), "tags")) {
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                    "Invalid wallpaper favorite or tags");
+                return FALSE;
+            }
+        }
+    }
+    if (playlists) {
+        JsonArray* rules = json_node_get_array(playlists);
+        for (guint i = 0; i < json_array_get_length(rules); ++i) {
+            if (!valid_smart_playlist(json_array_get_element(rules, i))) {
+                g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "Invalid smart playlist at index %u", i);
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static void
+load_playlist_settings(VividProducerConfig* config, JsonObject* settings)
+{
+    if (json_object_has_member(settings, "wallpaper-metadata")) {
+        g_clear_pointer(&config->wallpaper_metadata, json_object_unref);
+        config->wallpaper_metadata = json_object_ref(json_object_get_object_member(settings, "wallpaper-metadata"));
+    }
+    if (json_object_has_member(settings, "smart-playlists")) {
+        g_clear_pointer(&config->smart_playlists, json_array_unref);
+        config->smart_playlists = json_array_ref(json_object_get_array_member(settings, "smart-playlists"));
+    }
+}
+
+static gboolean
 validate_set_state_payload(JsonObject* payload, GError** error)
 {
     if (!payload)
@@ -722,6 +848,8 @@ validate_set_state_payload(JsonObject* payload, GError** error)
     }
     g_list_free(members);
 
+    if (!validate_playlist_settings(payload, error))
+        return FALSE;
     if (json_object_has_member(payload, "wallpaper-sources")) {
         JsonArray* sources = json_object_get_array_member(payload, "wallpaper-sources");
         for (guint i = 0; i < json_array_get_length(sources); ++i) {
@@ -803,12 +931,16 @@ vivid_producer_config_reset_defaults(VividProducerConfig* config)
     config->mute = FALSE;
     config->volume = 50;
     config->change_wallpaper = FALSE;
+    g_clear_pointer(&config->wallpaper_metadata, json_object_unref);
+    config->wallpaper_metadata = json_object_new();
+    g_clear_pointer(&config->smart_playlists, json_array_unref);
+    config->smart_playlists = json_array_new();
     g_clear_pointer(&config->wallpaper_sources, json_array_unref);
     config->wallpaper_sources = json_array_new();
     g_clear_pointer(&config->scene_library_paths, g_ptr_array_unref);
     config->scene_library_paths = g_ptr_array_new_with_free_func(g_free);
     config->change_wallpaper_interval = 15;
-    config->change_wallpaper_mode = 1;
+    config->change_wallpaper_mode = 0;
     config->wallpaper_transition = VIVID_TRANSITION_FADE;
     config->wallpaper_transition_duration_ms = 600;
     config->playback_on_focus = VIVID_PLAYBACK_ACTION_KEEP_RUNNING;
@@ -1017,6 +1149,8 @@ vivid_producer_config_clear(VividProducerConfig* config)
         g_source_remove(config->save_source_id);
 
     g_free(config->config_path);
+    g_clear_pointer(&config->wallpaper_metadata, json_object_unref);
+    g_clear_pointer(&config->smart_playlists, json_array_unref);
     g_clear_pointer(&config->wallpaper_sources, json_array_unref);
     g_clear_pointer(&config->scene_library_paths, g_ptr_array_unref);
     g_free(config->scene_assets_directory);
@@ -1063,6 +1197,14 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->mute = vivid_json_get_boolean(global, "mute", config->mute);
     config->volume = json_get_int_clamped(global, "volume", config->volume, 0, 100);
     config->change_wallpaper = vivid_json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
+    if (validate_playlist_settings(global, NULL)) {
+        load_playlist_settings(config, global);
+    } else {
+        /* Dropping an invalid constraint must never broaden automatic playback
+         * to the whole library when recovering from a malformed config file. */
+        g_warning("VividProducer: invalid playlist settings, disabling automatic wallpaper changes");
+        config->change_wallpaper = FALSE;
+    }
     load_wallpaper_sources(config, global);
     config->change_wallpaper_interval =
         json_get_int_clamped(global, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
@@ -1199,6 +1341,10 @@ builder_add_config_global(JsonBuilder* builder, const VividProducerConfig* confi
     ADD_BOOL("mute", config->mute);
     ADD_INT("volume", config->volume);
     ADD_BOOL("change-wallpaper", config->change_wallpaper);
+    json_builder_set_member_name(builder, "wallpaper-metadata");
+    json_builder_add_value(builder, json_node_init_object(json_node_alloc(), config->wallpaper_metadata));
+    json_builder_set_member_name(builder, "smart-playlists");
+    json_builder_add_value(builder, json_node_init_array(json_node_alloc(), config->smart_playlists));
     /* Older controllers can display one path. Prefer a Steam library so
      * they can still find shared assets in a mixed collection. */
     const gchar* legacy = config->scene_library_paths->len
@@ -1335,6 +1481,7 @@ apply_set_state_payload(VividProducerConfig* config,
     config->mute = vivid_json_get_boolean(payload, "mute", config->mute);
     config->volume = json_get_int_clamped(payload, "volume", config->volume, 0, 100);
     config->change_wallpaper = vivid_json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
+    load_playlist_settings(config, payload);
     load_wallpaper_sources(config, payload);
     config->change_wallpaper_interval =
         json_get_int_clamped(payload, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);

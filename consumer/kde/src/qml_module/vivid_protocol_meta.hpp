@@ -30,6 +30,7 @@ inline constexpr std::string_view error_name(int code) noexcept
     case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "CONTROL_NO_FRAME";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "CONTROL_SCREENSHOT_BUSY";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "CONTROL_SCREENSHOT_FAILED";
+    case VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED: return "CONTROL_PLAYLIST_CHANGED";
     default: return "UNKNOWN";
     }
 }
@@ -67,6 +68,7 @@ inline constexpr std::string_view error_domain(int code) noexcept
     case VIVID_DISPLAY_ERR_CONTROL_NO_FRAME: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY: return "control";
     case VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED: return "control";
+    case VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED: return "control";
     default: return "unknown";
     }
 }

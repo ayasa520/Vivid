@@ -1,3 +1,5 @@
+import {createPopup, syncSelect} from './vivid-controls.mjs';
+
 export function librarySnapshot(previous, {sources, unavailable}) {
   // A state snapshot arrives before the project scan and doesn't include
   // availability. Retain the scan result only while the indices still refer
@@ -26,6 +28,7 @@ export function createWallpaperLibrary(section, {t, requestJson, setStatus, setL
   const add = section.querySelector('#libraryAdd');
   const addLabel = add.querySelector('span');
   const menu = section.querySelector('#libraryMenu');
+  const popup = createPopup(add, menu, {end: true});
   const choices = [...menu.querySelectorAll('button')];
   const icons = new Map([...menu.querySelectorAll('[data-source]')].map(button =>
     [button.dataset.source, button.querySelector('.icon')]));
@@ -148,29 +151,24 @@ export function createWallpaperLibrary(section, {t, requestJson, setStatus, setL
     await refreshProjects({syncSources: true});
   }
 
-  function closeMenu() {
-    menu.hidden = true;
-    add.setAttribute('aria-expanded', 'false');
-  }
-
   function openMenu(initial = choices[0]) {
     if (section.disabled)
       return;
     feedback(section);
-    menu.hidden = false;
-    add.setAttribute('aria-expanded', 'true');
-    initial.focus({preventScroll: true});
+    popup.open();
+    initial.focus();
   }
 
-  add.addEventListener('click', () => menu.hidden ? openMenu() : closeMenu());
+  add.addEventListener('click', () => menu.hidden ? openMenu() : popup.close());
   for (const button of choices) {
     button.addEventListener('click', () => {
-      closeMenu();
+      popup.close();
       add.focus({preventScroll: true});
       if (button.dataset.source) {
         update(button.dataset.source, 'add');
       } else {
         form.reset();
+        syncSelect(sourceType);
         feedback(dialog);
         submit.disabled = true;
         dialog.showModal();
@@ -178,21 +176,14 @@ export function createWallpaperLibrary(section, {t, requestJson, setStatus, setL
     });
   }
 
-  const actions = add.parentElement;
-  actions.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !menu.hidden) {
-      closeMenu();
-      add.focus();
-      return;
-    }
+  add.addEventListener('keydown', event => {
     const up = event.key === 'ArrowUp';
-    if (event.target === add) {
-      if (up || event.key === 'ArrowDown') {
-        event.preventDefault();
-        openMenu(up ? choices.at(-1) : choices[0]);
-      }
-      return;
+    if (up || event.key === 'ArrowDown') {
+      event.preventDefault();
+      openMenu(up ? choices.at(-1) : choices[0]);
     }
+  });
+  menu.addEventListener('keydown', event => {
     const index = choices.indexOf(event.target);
     const next = {
       ArrowDown: (index + 1) % choices.length,
@@ -205,13 +196,6 @@ export function createWallpaperLibrary(section, {t, requestJson, setStatus, setL
       choices[next].focus();
     }
   });
-
-  function dismissMenu(event) {
-    if (!menu.hidden && !actions.contains(event.target))
-      closeMenu();
-  }
-  document.addEventListener('pointerdown', dismissMenu);
-  document.addEventListener('focusin', dismissMenu);
 
   form.addEventListener('input', () => {
     feedback(dialog);

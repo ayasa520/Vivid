@@ -96,6 +96,7 @@ Every display socket message:
 | 13 | `VIVID_DISPLAY_CONTROL_SET_STATE` | controller -> producer |  |
 | 14 | `VIVID_DISPLAY_CONTROL_GET_SCREENSHOT` | controller -> producer | Optional displayKey selects an output. Omit it for the primary display. |
 | 15 | `VIVID_DISPLAY_CONTROL_SCREENSHOT` | producer -> controller | Reply with requestId, displayKey, width, height and one sealed PNG file descriptor. |
+| 16 | `VIVID_DISPLAY_CONTROL_NEXT_WALLPAPER` | producer -> controller | Advance the active smart playlist on displayKey, or the primary display if omitted. Clone mode advances its shared primary route. |
 
 ## Error codes (`EVT_ERROR` JSON `code`)
 
@@ -120,6 +121,7 @@ Every display socket message:
 | 304 | `VIVID_DISPLAY_ERR_CONTROL_NO_FRAME` |  |
 | 305 | `VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_BUSY` |  |
 | 306 | `VIVID_DISPLAY_ERR_CONTROL_SCREENSHOT_FAILED` |  |
+| 307 | `VIVID_DISPLAY_ERR_CONTROL_PLAYLIST_CHANGED` |  |
 
 ## Error code segments
 
@@ -349,6 +351,7 @@ Variable-length binary body.
 | --- | --- |
 | `code` | `code` |
 | `configSaved` | `configSaved` |
+| `ifPlaylistSerial` | `ifPlaylistSerial` |
 | `message` | `message` |
 | `ok` | `ok` |
 | `requestId` | `requestId` |
@@ -532,6 +535,8 @@ Variable-length binary body.
 | `change-wallpaper` | `changeWallpaper` | bool |
 | `change-wallpaper-directory-path` | `changeWallpaperDirectoryPath` | string |
 | `wallpaper-sources` | `wallpaperSources` | array |
+| `wallpaper-metadata` | `wallpaperMetadata` | object |
+| `smart-playlists` | `smartPlaylists` | array |
 | `change-wallpaper-interval` | `changeWallpaperInterval` | int |
 | `change-wallpaper-mode` | `changeWallpaperMode` | int |
 | `wallpaper-transition` | `wallpaperTransition` | int |

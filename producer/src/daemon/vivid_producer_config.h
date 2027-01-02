@@ -80,6 +80,8 @@ struct _VividProducerConfig
      * edits and resets instead of modifying it in place. */
     JsonArray* wallpaper_sources;
     GPtrArray* scene_library_paths;
+    JsonObject* wallpaper_metadata;
+    JsonArray* smart_playlists;
     gint change_wallpaper_interval;
     gint change_wallpaper_mode;
     gint wallpaper_transition;
@@ -149,6 +151,8 @@ const VividDisplayPrefs* vivid_producer_config_display_prefs(
     const gchar*               display_key);
 
 const gchar* vivid_display_prefs_project_path(const VividDisplayPrefs* prefs);
+void vivid_producer_config_select_project(VividProducerConfig* config, const gchar* display_key,
+                                          const gchar* path, const gchar* type);
 gint vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs);
 void vivid_display_prefs_apply_settings(const VividDisplayPrefs* prefs, VividProducerConfig* config);
 gchar* vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs);

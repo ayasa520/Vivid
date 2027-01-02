@@ -72,6 +72,7 @@ struct CONSUMER_CAPS {
 struct CONTROL_ENVELOPE {
     static inline const QString code{QStringLiteral("code")};
     static inline const QString configSaved{QStringLiteral("configSaved")};
+    static inline const QString ifPlaylistSerial{QStringLiteral("ifPlaylistSerial")};
     static inline const QString message{QStringLiteral("message")};
     static inline const QString ok{QStringLiteral("ok")};
     static inline const QString requestId{QStringLiteral("requestId")};
