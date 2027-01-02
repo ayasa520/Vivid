@@ -657,13 +657,29 @@ log_gpu_device(guint index, const VividGpuDevice* device)
     }
 }
 
+struct VividGpuProbe {
+    VkInstance instance;
+};
+
+void
+vivid_gpu_probe_free(VividGpuProbe* probe)
+{
+    if (!probe)
+        return;
+    vkDestroyInstance(probe->instance, NULL);
+    g_free(probe);
+}
+
 gboolean
-vivid_gpu_devices_query(VividGpuDeviceList* out_list,
-                        const gchar*        selector,
-                        VividGpuQuery       query)
+vivid_gpu_devices_query_with_probe(VividGpuDeviceList* out_list,
+                                   const gchar*        selector,
+                                   VividGpuQuery       query,
+                                   VividGpuProbe**     out_probe)
 {
     g_return_val_if_fail(out_list != NULL, FALSE);
 
+    if (out_probe)
+        *out_probe = NULL;
     memset(out_list, 0, sizeof(*out_list));
 
     const VkApplicationInfo app_info = {
@@ -793,7 +809,12 @@ vivid_gpu_devices_query(VividGpuDeviceList* out_list,
             probe_scene_caps(&pending[i], &out_list->devices[i]);
     }
     g_free(gpus);
-    vkDestroyInstance(instance, NULL);
+    if (out_probe && out_list->n_devices != 0) {
+        *out_probe = g_new(VividGpuProbe, 1);
+        (*out_probe)->instance = instance;
+    } else {
+        vkDestroyInstance(instance, NULL);
+    }
 
     qsort(out_list->devices,
           out_list->n_devices,
@@ -812,6 +833,14 @@ vivid_gpu_devices_query(VividGpuDeviceList* out_list,
         }
     }
     return TRUE;
+}
+
+gboolean
+vivid_gpu_devices_query(VividGpuDeviceList* out_list,
+                        const gchar*        selector,
+                        VividGpuQuery       query)
+{
+    return vivid_gpu_devices_query_with_probe(out_list, selector, query, NULL);
 }
 
 gboolean

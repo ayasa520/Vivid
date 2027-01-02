@@ -36,6 +36,7 @@ typedef struct
 {
     VividRendererHost* host;
     VividGpuDevice gpu;
+    VividGpuProbe* gpu_probe;
     gchar* project_path;
     gchar* settings_json;
     gchar* properties_json;

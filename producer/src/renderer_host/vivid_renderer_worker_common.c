@@ -18,7 +18,7 @@ byte_view_dup(const VividRendererByteView* view)
 
 static gboolean
 resolve_expected_gpu(const VividRendererHostInit* init,
-                     VividGpuDevice* out_gpu,
+                     VividRendererWorkerCommon* common,
                      GError** error)
 {
     g_autofree gchar* render_node = byte_view_dup(&init->render_node);
@@ -26,10 +26,12 @@ resolve_expected_gpu(const VividRendererHostInit* init,
         vivid_gpu_uuid_selector(init->expected_device_uuid);
     const gchar* selector = uuid ? uuid : render_node;
     VividGpuDeviceList devices;
-    const VividGpuQuery query = init->renderer_kind == VIVID_RENDERER_KIND_SCENE
-        ? VIVID_GPU_QUERY_SCENE_CAPS : VIVID_GPU_QUERY_IDENTITY;
-    if (!selector || !*selector || !vivid_gpu_devices_query(&devices, selector, query) ||
-        !vivid_gpu_devices_resolve(&devices, selector, out_gpu)) {
+    const gboolean scene = init->renderer_kind == VIVID_RENDERER_KIND_SCENE;
+    if (!selector || !*selector ||
+        !vivid_gpu_devices_query_with_probe(&devices, selector,
+                                            scene ? VIVID_GPU_QUERY_SCENE_CAPS : VIVID_GPU_QUERY_IDENTITY,
+                                            scene ? &common->gpu_probe : NULL) ||
+        !vivid_gpu_devices_resolve(&devices, selector, &common->gpu)) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_NOT_FOUND,
@@ -37,7 +39,7 @@ resolve_expected_gpu(const VividRendererHostInit* init,
                     selector ? selector : "(unspecified)");
         return FALSE;
     }
-    if (memcmp(out_gpu->uuid,
+    if (memcmp(common->gpu.uuid,
                init->expected_device_uuid,
                VIVID_RENDERER_UUID_BYTES) != 0) {
         g_set_error(error,
@@ -68,7 +70,7 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
     common->signaled_sync_fd = -1;
     common->host = host;
     g_mutex_init(&common->release_lock);
-    if (!resolve_expected_gpu(init, &common->gpu, error)) {
+    if (!resolve_expected_gpu(init, common, error)) {
         vivid_renderer_worker_common_clear(common);
         return FALSE;
     }
@@ -355,6 +357,9 @@ vivid_renderer_worker_common_publish_pool(
                             "backend pool does not match the negotiated scheme");
         return FALSE;
     }
+    /* The backend now owns a live instance. Dropping the probe earlier
+     * would let the loader unload and reload drivers during negotiation. */
+    g_clear_pointer(&common->gpu_probe, vivid_gpu_probe_free);
     const guint32 plane_count = pool->buffers[0].n_planes;
     if (plane_count == 0 || plane_count > G_N_ELEMENTS(pool->buffers[0].planes) ||
         plane_count != negotiation->plane_count) {
@@ -678,6 +683,7 @@ vivid_renderer_worker_common_clear(VividRendererWorkerCommon* common)
 {
     if (!common)
         return;
+    g_clear_pointer(&common->gpu_probe, vivid_gpu_probe_free);
     vivid_renderer_release_timeline_clear(&common->release_timeline);
     vivid_renderer_transport_close_fds(&common->signaled_sync_fd, 1);
     if (common->drm_fd >= 0) {

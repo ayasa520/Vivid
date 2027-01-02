@@ -109,6 +109,15 @@ gboolean vivid_gpu_devices_query(VividGpuDeviceList* out_list,
                                  const gchar*        selector,
                                  VividGpuQuery       query);
 
+/* A scene worker can keep the Vulkan loader active between discovery and
+ * backend initialization. The probe owns no logical device or image resources. */
+typedef struct VividGpuProbe VividGpuProbe;
+gboolean vivid_gpu_devices_query_with_probe(VividGpuDeviceList* out_list,
+                                            const gchar*        selector,
+                                            VividGpuQuery       query,
+                                            VividGpuProbe**     out_probe);
+void vivid_gpu_probe_free(VividGpuProbe* probe);
+
 /* Display names do not affect the lifetime of renderer resources. */
 gboolean vivid_gpu_device_runtime_equal(const VividGpuDevice* a, const VividGpuDevice* b);
 
