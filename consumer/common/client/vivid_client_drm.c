@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
 
-#include "vivid_wayland_drm.h"
+#include "vivid_client_drm.h"
 
 #include "vivid_drm_sync.h"
-#include "vivid_wayland_drm_fourcc.h"
-#include "vivid_wayland_log.h"
-#include "vivid_wayland_util.h"
+#include "vivid_drm_fourcc.h"
+#include "vivid_client_log.h"
+#include "vivid_client_util.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,28 +19,13 @@
 #include <unistd.h>
 
 bool
-vivid_wayland_fourcc_supported(uint32_t fourcc)
+vivid_client_fourcc_supported(uint32_t fourcc)
 {
     return ww_drm_fourcc_supported(fourcc);
 }
 
-/* The wallpaper layer is opaque and the EGL path disables blending. Use
- * the corresponding packed RGB view so a compositor need not interpret
- * straight alpha. Check modifier and plane compatibility before offering it. */
-uint32_t
-vivid_wayland_opaque_fourcc(uint32_t fourcc)
-{
-    switch (fourcc) {
-    case WW_DRM_FORMAT_ABGR8888: return WW_DRM_FORMAT_XBGR8888;
-    case WW_DRM_FORMAT_ARGB8888: return WW_DRM_FORMAT_XRGB8888;
-    case WW_DRM_FORMAT_RGBA8888: return WW_DRM_FORMAT_RGBX8888;
-    case WW_DRM_FORMAT_BGRA8888: return WW_DRM_FORMAT_BGRX8888;
-    default: return fourcc;
-    }
-}
-
 void
-vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ...)
+vivid_client_append_diag(VividClientGpuIdentity* identity, const char* fmt, ...)
 {
     if (!identity || !fmt)
         return;
@@ -57,18 +42,18 @@ vivid_wayland_append_diag(VividWaylandGpuIdentity* identity, const char* fmt, ..
 }
 
 bool
-vivid_wayland_finish_release(int drm_fd, int token_fd, int sync_file_fd, const char* context)
+vivid_client_finish_release(int drm_fd, int token_fd, int sync_file_fd, const char* context)
 {
     const int rc = vivid_frame_sync_release(drm_fd, token_fd, sync_file_fd);
     if (rc < 0)
-        vivid_wayland_warn("frame release failed context=%s: %s", context, strerror(-rc));
+        vivid_client_warn("frame release failed context=%s: %s", context, strerror(-rc));
     return rc == 0;
 }
 
 void
-vivid_wayland_signal_release(int drm_fd, int token_fd, const char* context)
+vivid_client_signal_release(int drm_fd, int token_fd, const char* context)
 {
-    vivid_wayland_finish_release(drm_fd, token_fd, -1, context);
+    vivid_client_finish_release(drm_fd, token_fd, -1, context);
 }
 
 static char*
@@ -108,17 +93,17 @@ vendor_from_id_text(const char* text)
 }
 
 void
-vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity)
+vivid_client_gpu_identity_from_render_node(VividClientGpuIdentity* identity)
 {
     if (!identity || !identity->render_node[0])
         return;
 
     struct stat st;
     if (stat(identity->render_node, &st) != 0) {
-        vivid_wayland_append_diag(identity,
-                                  " stat(%s) failed: %s;",
-                                  identity->render_node,
-                                  strerror(errno));
+        vivid_client_append_diag(identity,
+                                 " stat(%s) failed: %s;",
+                                 identity->render_node,
+                                 strerror(errno));
         return;
     }
 
@@ -133,7 +118,7 @@ vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity)
     if (realpath(device_path, resolved)) {
         const char* slash = strrchr(resolved, '/');
         if (slash && slash[1])
-            vivid_wayland_strlcpy(identity->pci_address, slash + 1, sizeof(identity->pci_address));
+            vivid_client_strlcpy(identity->pci_address, slash + 1, sizeof(identity->pci_address));
     }
 
     if (!identity->vendor[0]) {
@@ -143,7 +128,7 @@ vivid_wayland_gpu_identity_from_render_node(VividWaylandGpuIdentity* identity)
         if (read_sysfs_text(vendor_path, vendor_text, sizeof(vendor_text))) {
             const char* vendor = vendor_from_id_text(vendor_text);
             if (vendor)
-                vivid_wayland_strlcpy(identity->vendor, vendor, sizeof(identity->vendor));
+                vivid_client_strlcpy(identity->vendor, vendor, sizeof(identity->vendor));
         }
     }
 }

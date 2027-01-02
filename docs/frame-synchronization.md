@@ -61,6 +61,7 @@ the same release contract. Consumer logs report this fallback.
 | GNOME | A Wayland subsurface uses the compositor's DMA-BUF feedback, viewporter and DRM syncobj timelines. Straight alpha requires color representation support. | Vulkan copies to a texture owned by the GTK paintable. |
 | KDE | Qt Quick samples a persistent EGL or Vulkan texture per slot. Vulkan needs Qt's actual render queue and queue family. | A private OpenGL or Vulkan texture holds the frame. |
 | Layer shell | A Wayland subsurface uses the same explicit sync path and an opaque view of the format for the background layer. | EGL draws the frame into the layer surface. |
+| X11 | Unavailable | EGL copies the frame into a private texture per monitor. The consumer releases the producer slot after that draw and can repaint the texture on Expose or desktop icon changes even when playback is paused. |
 
 Direct import removes the consumer's extra image copy. The compositor
 still decides how to compose the desktop. The scene renderer independently

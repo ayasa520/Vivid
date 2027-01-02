@@ -30,6 +30,7 @@ producer (AppImage or Flatpak) and one consumer matching the desktop.
 | GNOME Shell | `vivid-consumer-gnome-<version>-<arch>.zip` |
 | KDE Plasma | `vivid-consumer-kde-<version>-<arch>.zip` |
 | Hyprland, Sway, niri, and other layer-shell compositors | `vivid-layer-shell-consumer-<version>-<arch>` |
+| X11 sessions on Xfce, i3, or Linux Mint (Cinnamon, MATE, Xfce) | `vivid-x11-consumer-<version>-<arch>` |
 
 The commands below use the `1.0.6` x86_64 assets as examples. Run them from the
 directory containing the downloaded files.
@@ -190,6 +191,20 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 Start the producer first, then run `vivid-layer-shell-consumer`. See the
 [layer-shell consumer guide](consumer/layer-shell/README.md) for compositor
 autostart configuration.
+
+### X11 consumer
+
+For an X11 session, download the X11 executable and the producer from the same
+release. Start the producer, then run the following in the download directory.
+
+```sh
+install -Dm755 ./vivid-x11-consumer-*-"$(uname -m)" "$HOME/.local/bin/vivid-x11-consumer"
+"$HOME/.local/bin/vivid-x11-consumer"
+```
+
+If Xfce desktop icons disappear, select **None** for the background image
+style and **Solid color** for the background color in Desktop Settings.
+See the [X11 guide](consumer/x11/README.md) for details and login startup.
 
 ## Wallpaper library
 
@@ -435,6 +450,14 @@ tools/vivid.sh layer-shell run
 ```
 
 See `consumer/layer-shell/README.md` and `consumer/layer-shell/examples/` for Hyprland Lua autostart / `hl.layer_rule`, Sway `exec`, and niri autostart. GNOME still needs the Shell extension; Mutter does not implement layer-shell.
+
+Use the [X11 consumer](consumer/x11/README.md) for Xfce, i3, Cinnamon or MATE
+on Xorg. In a second terminal with the producer running, run
+
+```sh
+tools/vivid.sh x11 build
+tools/vivid.sh x11 run
+```
 
 ### Clean
 

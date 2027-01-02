@@ -817,6 +817,21 @@ log_cef_graphics_command_line(const char*               reason,
               cef_switch_value_for_log(command_line, "disable-features").c_str());
 }
 
+const char*
+cef_ozone_platform()
+{
+    // Wayland sessions often export DISPLAY for Xwayland. Keep native Wayland
+    // there, and support startx sessions which may omit XDG_SESSION_TYPE.
+    const char* display = g_getenv("DISPLAY");
+    const char* wayland = g_getenv("WAYLAND_DISPLAY");
+    const char* socket = g_getenv("WAYLAND_SOCKET");
+    if (display && *display &&
+        (g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "x11") == 0 ||
+         ((!wayland || !*wayland) && (!socket || !*socket))))
+        return "x11";
+    return "wayland";
+}
+
 void
 apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
                                          const char*               reason,
@@ -830,13 +845,13 @@ apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
 
     /*
      * Keep Chromium's page compositor on the Linux shared-texture path that CEF
-     * expects for OSR: ANGLE/EGL plus Wayland ozone. Chromium's own Vulkan
+     * expects for OSR: ANGLE/EGL plus the session's Ozone platform. Chromium's own Vulkan
      * compositor/shared-image path is a different producer of GBM images and is
      * the path that fails NVIDIA Wayland SkSurface creation, while Vivid's
      * later Vulkan DMA-BUF import/blit remains enabled.
      */
     force_cef_switch_with_value(command_line, "use-angle", "gl-egl");
-    force_cef_switch_with_value(command_line, "ozone-platform", "wayland");
+    force_cef_switch_with_value(command_line, "ozone-platform", cef_ozone_platform());
 
     if (disable_chromium_vulkan) {
         force_cef_switch_with_value(command_line, "use-vulkan", "disabled");
@@ -890,7 +905,7 @@ apply_cef_shared_texture_graphics_policy(CefRefPtr<CefCommandLine> command_line,
                   "for %s",
                   disable_chromium_vulkan ? "enable-features" : "disable-features",
                   disable_chromium_vulkan
-                      ? "NVIDIA/Wayland shared textures"
+                      ? "NVIDIA shared textures"
                       : "non-NVIDIA child graphics policy");
     }
     log_cef_graphics_command_line(reason, chromium_process_type, command_line);

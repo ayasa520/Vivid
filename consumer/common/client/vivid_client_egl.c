@@ -1,13 +1,13 @@
 #define _GNU_SOURCE
 
-#include "vivid_wayland_egl.h"
+#include "vivid_client.h"
 
 #include "vivid_gbm.h"
 #include "vivid_display_protocol_json.h"
 #include "vivid_drm_sync.h"
-#include "vivid_wayland_drm_fourcc.h"
-#include "vivid_wayland_log.h"
-#include "vivid_wayland_util.h"
+#include "vivid_drm_fourcc.h"
+#include "vivid_client_log.h"
+#include "vivid_client_util.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <wayland-egl.h>
 
 #ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
 #define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
@@ -77,7 +76,7 @@ compile_shader(GLenum type, const char* prefix, const char* src)
     if (!ok) {
         char log[512];
         glGetShaderInfoLog(shader, sizeof(log), NULL, log);
-        vivid_wayland_error("shader compile failed: %s", log);
+        vivid_client_error("shader compile failed: %s", log);
         glDeleteShader(shader);
         return 0;
     }
@@ -88,8 +87,8 @@ static GLuint
 link_program(GLenum target)
 {
     const char* prefix = target == GL_TEXTURE_EXTERNAL_OES
-        ? "#extension GL_OES_EGL_image_external : require\n#define VIVID_SAMPLER samplerExternalOES\n"
-        : "#define VIVID_SAMPLER sampler2D\n";
+                             ? "#extension GL_OES_EGL_image_external : require\n#define VIVID_SAMPLER samplerExternalOES\n"
+                             : "#define VIVID_SAMPLER sampler2D\n";
     GLuint vs = compile_shader(GL_VERTEX_SHADER, "", k_vert_src);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, prefix, k_frag_src);
     if (!vs || !fs) {
@@ -112,7 +111,7 @@ link_program(GLenum target)
     if (!ok) {
         char log[512];
         glGetProgramInfoLog(program, sizeof(log), NULL, log);
-        vivid_wayland_error("program link failed: %s", log);
+        vivid_client_error("program link failed: %s", log);
         glDeleteProgram(program);
         return 0;
     }
@@ -142,7 +141,7 @@ query_device_uuid(PFNEGLQUERYDEVICEBINARYEXTPROC query, EGLDeviceEXT device,
 #endif
 
 static void
-fill_gpu_identity(VividWaylandEgl* egl)
+fill_gpu_identity(VividClientEgl* egl)
 {
     memset(&egl->identity, 0, sizeof(egl->identity));
     PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display =
@@ -168,28 +167,28 @@ fill_gpu_identity(VividWaylandEgl* egl)
 #ifdef EGL_DRM_RENDER_NODE_FILE_EXT
             const char* render = query_device(device, EGL_DRM_RENDER_NODE_FILE_EXT);
             if (render)
-                vivid_wayland_strlcpy(egl->identity.render_node,
-                                      render,
-                                      sizeof(egl->identity.render_node));
+                vivid_client_strlcpy(egl->identity.render_node,
+                                     render,
+                                     sizeof(egl->identity.render_node));
 #endif
 #ifdef EGL_DRM_DEVICE_FILE_EXT
             if (!egl->identity.render_node[0]) {
                 const char* drm = query_device(device, EGL_DRM_DEVICE_FILE_EXT);
                 if (drm)
-                    vivid_wayland_strlcpy(egl->identity.render_node,
-                                          drm,
-                                          sizeof(egl->identity.render_node));
+                    vivid_client_strlcpy(egl->identity.render_node,
+                                         drm,
+                                         sizeof(egl->identity.render_node));
             }
 #endif
         } else {
-            vivid_wayland_append_diag(&egl->identity,
-                                      " eglQueryDisplayAttribEXT(EGL_DEVICE_EXT) failed;");
+            vivid_client_append_diag(&egl->identity,
+                                     " eglQueryDisplayAttribEXT(EGL_DEVICE_EXT) failed;");
         }
     } else {
-        vivid_wayland_append_diag(&egl->identity, " EGL device query functions unavailable;");
+        vivid_client_append_diag(&egl->identity, " EGL device query functions unavailable;");
     }
 
-    vivid_wayland_gpu_identity_from_render_node(&egl->identity);
+    vivid_client_gpu_identity_from_render_node(&egl->identity);
 
     if (!egl->identity.vendor[0]) {
         const char* vendor = (const char*)glGetString(GL_VENDOR);
@@ -197,18 +196,18 @@ fill_gpu_identity(VividWaylandEgl* egl)
         const char* text = vendor ? vendor : renderer;
         if (text) {
             if (strcasestr(text, "nvidia"))
-                vivid_wayland_strlcpy(egl->identity.vendor, "nvidia", sizeof(egl->identity.vendor));
+                vivid_client_strlcpy(egl->identity.vendor, "nvidia", sizeof(egl->identity.vendor));
             else if (strcasestr(text, "intel"))
-                vivid_wayland_strlcpy(egl->identity.vendor, "intel", sizeof(egl->identity.vendor));
+                vivid_client_strlcpy(egl->identity.vendor, "intel", sizeof(egl->identity.vendor));
             else if (strcasestr(text, "amd") || strcasestr(text, "radeon") ||
                      strcasestr(text, "ati"))
-                vivid_wayland_strlcpy(egl->identity.vendor, "amd", sizeof(egl->identity.vendor));
+                vivid_client_strlcpy(egl->identity.vendor, "amd", sizeof(egl->identity.vendor));
         }
     }
 }
 
 static void
-init_gl_resources(VividWaylandEgl* egl)
+init_gl_resources(VividClientEgl* egl)
 {
     egl->program = link_program(GL_TEXTURE_2D);
     // Probe GLES while the context is current. A monitor can disappear and
@@ -221,9 +220,11 @@ init_gl_resources(VividWaylandEgl* egl)
 }
 
 bool
-vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
+vivid_client_egl_init(VividClientEgl* egl, EGLenum platform, void* display, const EGLint* attrs)
 {
     memset(egl, 0, sizeof(*egl));
+    const bool x11 = platform == EGL_PLATFORM_X11_EXT;
+    egl->backend = x11 ? "x11-egl-gles" : "wayland-egl-gles";
     egl->display = EGL_NO_DISPLAY;
     egl->context = EGL_NO_CONTEXT;
     egl->create_window_surface =
@@ -242,52 +243,52 @@ vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
         (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
 
     if (!display) {
-        vivid_wayland_error("missing Wayland display for EGL");
+        vivid_client_error("missing native display for EGL");
         return false;
     }
 
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (get_platform)
-        egl->display = get_platform(EGL_PLATFORM_WAYLAND_EXT, display, NULL);
+        egl->display = get_platform(platform, display, attrs);
     else
         egl->display = eglGetDisplay((EGLNativeDisplayType)display);
 
     if (egl->display == EGL_NO_DISPLAY) {
-        vivid_wayland_error("eglGetDisplay failed");
+        vivid_client_error("eglGetDisplay failed");
         return false;
     }
 
     EGLint major = 0, minor = 0;
     if (!eglInitialize(egl->display, &major, &minor)) {
-        vivid_wayland_error("eglInitialize failed");
+        vivid_client_error("eglInitialize failed");
         return false;
     }
     if (!eglBindAPI(EGL_OPENGL_ES_API)) {
-        vivid_wayland_error("eglBindAPI(OpenGL ES) failed");
+        vivid_client_error("eglBindAPI(OpenGL ES) failed");
         return false;
     }
 
     const char* display_extensions = eglQueryString(egl->display, EGL_EXTENSIONS);
     egl->native_fence_import = egl->create_sync && egl->wait_sync && egl->destroy_sync &&
-        has_ext(display_extensions, "EGL_ANDROID_native_fence_sync") &&
-        has_ext(display_extensions, "EGL_KHR_wait_sync");
+                               has_ext(display_extensions, "EGL_ANDROID_native_fence_sync") &&
+                               has_ext(display_extensions, "EGL_KHR_wait_sync");
     egl->native_fence_export = egl->create_sync && egl->destroy_sync &&
-        egl->dup_native_fence_fd && has_ext(display_extensions, "EGL_ANDROID_native_fence_sync");
+                               egl->dup_native_fence_fd && has_ext(display_extensions, "EGL_ANDROID_native_fence_sync");
 
     const EGLint config_attrs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
+        EGL_ALPHA_SIZE, x11 ? 0 : 8,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_NONE,
     };
     EGLint n_configs = 0;
     if (!eglChooseConfig(egl->display, config_attrs, &egl->config, 1, &n_configs) ||
         n_configs < 1) {
-        vivid_wayland_error("eglChooseConfig failed");
+        vivid_client_error("eglChooseConfig failed");
         return false;
     }
 
@@ -297,29 +298,29 @@ vivid_wayland_egl_init(VividWaylandEgl* egl, struct wl_display* display)
     };
     egl->context = eglCreateContext(egl->display, egl->config, EGL_NO_CONTEXT, context_attrs);
     if (egl->context == EGL_NO_CONTEXT) {
-        vivid_wayland_error("eglCreateContext failed egl=0x%x", eglGetError());
+        vivid_client_error("eglCreateContext failed egl=0x%x", eglGetError());
         return false;
     }
 
     /* Surfaceless current context is enough to compile shaders and probe caps. */
     if (!eglMakeCurrent(egl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl->context)) {
-        vivid_wayland_warn("surfaceless eglMakeCurrent failed egl=0x%x; caps probe will retry after the first window surface",
-                           eglGetError());
+        vivid_client_warn("surfaceless eglMakeCurrent failed egl=0x%x; caps probe will retry after the first window surface",
+                          eglGetError());
     } else {
         init_gl_resources(egl);
     }
 
     egl->ready = true;
-    vivid_wayland_log("EGL ready version=%d.%d render-node=%s vendor=%s",
-                      major,
-                      minor,
-                      egl->identity.render_node[0] ? egl->identity.render_node : "(unknown)",
-                      egl->identity.vendor[0] ? egl->identity.vendor : "(unknown)");
+    vivid_client_log("EGL ready version=%d.%d render-node=%s vendor=%s",
+                     major,
+                     minor,
+                     egl->identity.render_node[0] ? egl->identity.render_node : "(unknown)",
+                     egl->identity.vendor[0] ? egl->identity.vendor : "(unknown)");
     return true;
 }
 
 void
-vivid_wayland_egl_finish(VividWaylandEgl* egl)
+vivid_client_egl_finish(VividClientEgl* egl)
 {
     if (!egl)
         return;
@@ -341,22 +342,27 @@ vivid_wayland_egl_finish(VividWaylandEgl* egl)
 }
 
 EGLSurface
-vivid_wayland_egl_create_window_surface(VividWaylandEgl* egl, struct wl_egl_window* window)
+vivid_client_egl_create_window_surface(VividClientEgl* egl, void* window, EGLNativeWindowType native_window)
 {
     if (!egl || !window || egl->display == EGL_NO_DISPLAY)
         return EGL_NO_SURFACE;
     if (egl->create_window_surface)
         return egl->create_window_surface(egl->display, egl->config, window, NULL);
-    return eglCreateWindowSurface(egl->display, egl->config, (EGLNativeWindowType)window, NULL);
+    return eglCreateWindowSurface(egl->display, egl->config, native_window, NULL);
 }
 
 bool
-vivid_wayland_egl_make_current(VividWaylandEgl* egl, EGLSurface surface)
+vivid_client_egl_make_current(VividClientEgl* egl, EGLSurface surface)
 {
     if (!egl || egl->display == EGL_NO_DISPLAY)
         return false;
+    /* Preparing a private framebuffer, sampling a slot and repainting its
+     * window can all use the same context and surface in one dispatch. */
+    if (egl->program && eglGetCurrentContext() == egl->context &&
+        eglGetCurrentSurface(EGL_DRAW) == surface)
+        return true;
     if (!eglMakeCurrent(egl->display, surface, surface, egl->context)) {
-        vivid_wayland_warn("eglMakeCurrent failed egl=0x%x", eglGetError());
+        vivid_client_warn("eglMakeCurrent failed egl=0x%x", eglGetError());
         return false;
     }
     if (!egl->program)
@@ -365,13 +371,13 @@ vivid_wayland_egl_make_current(VividWaylandEgl* egl, EGLSurface surface)
 }
 
 void
-vivid_wayland_egl_disable_compositor_swap_throttle(VividWaylandEgl* egl, EGLSurface surface)
+vivid_client_egl_disable_compositor_swap_throttle(VividClientEgl* egl, EGLSurface surface)
 {
     static bool logged;
 
     if (!egl || egl->display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE)
         return;
-    if (!vivid_wayland_egl_make_current(egl, surface))
+    if (!vivid_client_egl_make_current(egl, surface))
         return;
     /*
      * Request immediate swaps so presentation is not intentionally throttled
@@ -380,13 +386,13 @@ vivid_wayland_egl_disable_compositor_swap_throttle(VividWaylandEgl* egl, EGLSurf
      */
     if (!eglSwapInterval(egl->display, 0) && !logged) {
         logged = true;
-        vivid_wayland_warn("eglSwapInterval(0) failed egl=0x%x; compositor frame waits may still block",
-                           eglGetError());
+        vivid_client_warn("eglSwapInterval(0) failed egl=0x%x; compositor frame waits may still block",
+                          eglGetError());
         return;
     }
     if (!logged) {
         logged = true;
-        vivid_wayland_log("EGL swap interval 0 requested for layer-shell presentation");
+        vivid_client_log("EGL swap interval 0 requested");
     }
 }
 
@@ -415,26 +421,27 @@ modifier_entry(uint32_t fourcc, uint64_t modifier, uint32_t plane_count)
 }
 
 static bool
-dmabuf_requirements_available(VividWaylandEgl* egl)
+dmabuf_requirements_available(VividClientEgl* egl)
 {
     if (!egl || egl->display == EGL_NO_DISPLAY || !egl->program) {
-        vivid_wayland_error("DMA-BUF capability probing requires an initialized GLES context");
+        vivid_client_error("DMA-BUF capability probing requires an initialized GLES context");
         return false;
     }
 
     const char* egl_exts = eglQueryString(egl->display, EGL_EXTENSIONS);
     bool import_ready = has_ext(egl_exts, "EGL_EXT_image_dma_buf_import") &&
-        has_ext(egl_exts, "EGL_EXT_image_dma_buf_import_modifiers") && egl->create_image &&
-        egl->destroy_image && egl->query_dmabuf_formats && egl->query_dmabuf_modifiers &&
-        egl->image_target_texture;
+                        has_ext(egl_exts, "EGL_EXT_image_dma_buf_import_modifiers") && egl->create_image &&
+                        egl->destroy_image && egl->query_dmabuf_formats && egl->query_dmabuf_modifiers &&
+                        egl->image_target_texture;
     if (!import_ready)
-        vivid_wayland_error("EGL/GLES does not provide the required DMA-BUF image import path");
+        vivid_client_error("EGL/GLES does not provide the required DMA-BUF image import path");
     return import_ready;
 }
 
 struct json_object*
-vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* direct)
+vivid_client_egl_build_dmabuf_caps(VividClient* client)
 {
+    VividClientEgl* egl = &client->egl;
     /*
      * display-v1 caps are authoritative: every tuple and synchronization mode
      * published here may be selected immediately by the producer. Refuse to
@@ -472,8 +479,8 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
     const char* probe = "egl-query";
     struct gbm_device* gbm = vivid_gbm_open(egl->identity.render_node);
     if (!gbm)
-        vivid_wayland_append_diag(&egl->identity, " GBM plane queries unavailable on %s;",
-                                  egl->identity.render_node);
+        vivid_client_append_diag(&egl->identity, " GBM plane queries unavailable on %s;",
+                                 egl->identity.render_node);
     EGLint format_count = 0;
     if (egl->query_dmabuf_formats(egl->display, 0, NULL, &format_count) && format_count > 0) {
         EGLint* formats = calloc((size_t)format_count, sizeof(EGLint));
@@ -481,7 +488,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
             egl->query_dmabuf_formats(egl->display, format_count, formats, &format_count)) {
             for (EGLint i = 0; i < format_count; i++) {
                 uint32_t fourcc = (uint32_t)formats[i];
-                if (!vivid_wayland_fourcc_supported(fourcc))
+                if (!vivid_client_fourcc_supported(fourcc))
                     continue;
                 EGLint mod_count = 0;
                 if (!egl->query_dmabuf_modifiers(
@@ -496,11 +503,11 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
                 EGLBoolean* external = calloc((size_t)mod_count, sizeof(EGLBoolean));
                 if (!mods || !external ||
                     !egl->query_dmabuf_modifiers(egl->display,
-                                                formats[i],
-                                                mod_count,
-                                                mods,
-                                                external,
-                                                &mod_count)) {
+                                                 formats[i],
+                                                 mod_count,
+                                                 mods,
+                                                 external,
+                                                 &mod_count)) {
                     free(mods);
                     free(external);
                     continue;
@@ -512,23 +519,19 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
                     int planes = vivid_gbm_rgba_plane_count(gbm, fourcc, modifier);
                     if (planes <= 0 || planes > (int)VIVID_DISPLAY_DMABUF_MAX_PLANES) {
                         if (gbm)
-                            vivid_wayland_append_diag(
+                            vivid_client_append_diag(
                                 &egl->identity, " GBM rejected fourcc=0x%08x modifier=0x%016llx;",
                                 fourcc, (unsigned long long)modifier);
                         continue;
                     }
                     json_array_add_u32_unique(fourccs, fourcc);
                     json_object* entry = modifier_entry(fourcc, modifier, (uint32_t)planes);
-#ifdef VIVID_HAVE_WAYLAND_DIRECT
-                    const uint32_t opaque = vivid_wayland_opaque_fourcc(fourcc);
-                    if (vivid_wayland_direct_supports(direct, opaque, modifier, true) &&
-                        (opaque == fourcc || vivid_gbm_rgba_plane_count(gbm, opaque, modifier) == planes)) {
-                        json_object_object_add(entry, VIVID_JSON_DMABUF_CAPS_DIRECT, json_object_new_boolean(true));
+                    if (client->ops.supports_direct &&
+                        client->ops.supports_direct(client, gbm, fourcc, modifier, planes)) {
+                        json_object_object_add(entry, VIVID_JSON_DMABUF_CAPS_DIRECT,
+                                               json_object_new_boolean(true));
                         has_direct = true;
                     }
-#else
-                    (void)direct;
-#endif
                     json_object_array_add(modifiers, entry);
                 }
                 free(mods);
@@ -550,7 +553,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
         json_object_array_add(memory, json_object_new_string("implicit-linear"));
 
     if (json_object_array_length(fourccs) == 0) {
-        vivid_wayland_error("EGL DMA-BUF query returned no importable format/modifier tuples");
+        vivid_client_error("EGL DMA-BUF query returned no importable format/modifier tuples");
         json_object_put(caps);
         json_object_put(fourccs);
         json_object_put(modifiers);
@@ -564,7 +567,7 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
     }
 
     json_object_object_add(caps, "version", json_object_new_int(3));
-    json_object_object_add(caps, "backend", json_object_new_string("wayland-egl-gles"));
+    json_object_object_add(caps, "backend", json_object_new_string(egl->backend));
     json_object_object_add(caps, "probe", json_object_new_string(probe));
     json_object_object_add(caps, "relayModes", relay);
     json_object_object_add(caps, "renderNode", json_object_new_string(egl->identity.render_node));
@@ -586,21 +589,21 @@ vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl, VividWaylandDirect* di
 }
 
 bool
-vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* context)
+vivid_client_egl_wait_acquire(VividClientEgl* egl, int* sync_fd, const char* context)
 {
     if (!egl || !sync_fd || *sync_fd < 0) {
-        vivid_wayland_warn("invalid EGL acquire fence fd context=%s", context ? context : "");
+        vivid_client_warn("invalid EGL acquire fence fd context=%s", context ? context : "");
         return false;
     }
     if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        vivid_wayland_warn("EGL acquire wait without current context context=%s",
-                           context ? context : "");
+        vivid_client_warn("EGL acquire wait without current context context=%s",
+                          context ? context : "");
         return false;
     }
 
     if (!egl->create_sync || !egl->wait_sync || !egl->destroy_sync) {
-        vivid_wayland_warn("EGL native-fence wait functions unavailable context=%s",
-                           context ? context : "");
+        vivid_client_warn("EGL native-fence wait functions unavailable context=%s",
+                          context ? context : "");
         return false;
     }
 
@@ -611,9 +614,9 @@ vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* c
     };
     EGLSyncKHR sync = egl->create_sync(egl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
     if (sync == EGL_NO_SYNC_KHR) {
-        vivid_wayland_warn("eglCreateSyncKHR(acquire) failed egl=0x%x context=%s",
-                           eglGetError(),
-                           context ? context : "");
+        vivid_client_warn("eglCreateSyncKHR(acquire) failed egl=0x%x context=%s",
+                          eglGetError(),
+                          context ? context : "");
         return false;
     }
     /* Successful createSync takes ownership of the native fence fd. */
@@ -621,16 +624,16 @@ vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* c
     EGLBoolean waited = egl->wait_sync(egl->display, sync, 0);
     egl->destroy_sync(egl->display, sync);
     if (!waited) {
-        vivid_wayland_warn("eglWaitSyncKHR(acquire) failed egl=0x%x context=%s",
-                           eglGetError(),
-                           context ? context : "");
+        vivid_client_warn("eglWaitSyncKHR(acquire) failed egl=0x%x context=%s",
+                          eglGetError(),
+                          context ? context : "");
         return false;
     }
     return true;
 }
 
 static GLenum
-bind_image(VividWaylandEgl* egl, EGLImageKHR image, GLenum target, GLuint* texture)
+bind_image(VividClientEgl* egl, EGLImageKHR image, GLenum target, GLuint* texture)
 {
     glGenTextures(1, texture);
     glBindTexture(target, *texture);
@@ -647,11 +650,11 @@ bind_image(VividWaylandEgl* egl, EGLImageKHR image, GLenum target, GLuint* textu
 }
 
 GLuint
-vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
-                                 EGLImageKHR image,
-                                 GLenum* texture_target,
-                                 char* error,
-                                 size_t error_size)
+vivid_client_egl_create_texture(VividClientEgl* egl,
+                                EGLImageKHR image,
+                                GLenum* texture_target,
+                                char* error,
+                                size_t error_size)
 {
     if (!egl || !egl->image_target_texture || image == EGL_NO_IMAGE_KHR) {
         if (error && error_size)
@@ -684,7 +687,7 @@ vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
 }
 
 void
-vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image)
+vivid_client_egl_destroy_image(VividClientEgl* egl, EGLImageKHR* image)
 {
     if (!egl || !image || *image == EGL_NO_IMAGE_KHR)
         return;
@@ -694,24 +697,30 @@ vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image)
 }
 
 bool
-vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
-                             GLuint texture,
-                             GLenum texture_target,
-                             int surface_w,
-                             int surface_h,
-                             int buffer_w,
-                             int buffer_h,
-                             const VividWaylandLayout* layout)
+vivid_client_egl_draw_frame(VividClientEgl* egl,
+                            GLuint texture,
+                            GLenum texture_target,
+                            int surface_w,
+                            int surface_h,
+                            int buffer_w,
+                            int buffer_h,
+                            const VividClientLayout* layout)
 {
     if (!egl || !egl->program || surface_w <= 0 || surface_h <= 0)
         return false;
 
     glViewport(0, 0, surface_w, surface_h);
-    glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
-    const float* clear_color = layout->clear_color;
-    glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (layout->overlay) {
+        /* The desktop icon layer already has premultiplied alpha. */
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        glDisable(GL_BLEND);
+        const float* clear_color = layout->clear_color;
+        glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     if (!texture || buffer_w <= 0 || buffer_h <= 0)
         return true;
@@ -722,12 +731,12 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
     const uint32_t transform = layout->transform;
     const int canvas_w = (transform & 1u) ? surface_h : surface_w;
     const int canvas_h = (transform & 1u) ? surface_w : surface_h;
-    VividWaylandRect src = layout->source;
-    VividWaylandRect dst = layout->dest;
+    VividClientRect src = layout->source;
+    VividClientRect dst = layout->dest;
     if (src.w <= 0.0 || src.h <= 0.0)
-        src = (VividWaylandRect) { 0, 0, buffer_w, buffer_h };
+        src = (VividClientRect) { 0, 0, buffer_w, buffer_h };
     if (dst.w <= 0.0 || dst.h <= 0.0)
-        dst = (VividWaylandRect) { 0, 0, canvas_w, canvas_h };
+        dst = (VividClientRect) { 0, 0, canvas_w, canvas_h };
 
     const float x0 = (float)(2.0 * dst.x / canvas_w - 1.0);
     const float x1 = (float)(2.0 * (dst.x + dst.w) / canvas_w - 1.0);
@@ -786,27 +795,27 @@ vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
      * producer's acquire fence, so finishing it on the CPU would block this
      * single-threaded consumer for the producer's whole GPU frame time. The
      * caller orders the producer's release against the draw with a fence
-     * exported by vivid_wayland_egl_export_draw_fence() instead.
+     * exported by vivid_client_egl_export_draw_fence() instead.
      */
     return true;
 }
 
 int
-vivid_wayland_egl_export_draw_fence(VividWaylandEgl* egl, const char* context)
+vivid_client_egl_export_draw_fence(VividClientEgl* egl, const char* context)
 {
     if (!egl || egl->display == EGL_NO_DISPLAY)
         return -1;
     if (!egl->native_fence_export) {
         if (!egl->native_fence_export_logged) {
             egl->native_fence_export_logged = true;
-            vivid_wayland_warn("EGL_ANDROID_native_fence_sync export unavailable; "
-                               "release fences fall back to glFinish()");
+            vivid_client_warn("EGL_ANDROID_native_fence_sync export unavailable; "
+                              "release fences fall back to glFinish()");
         }
         return -1;
     }
     if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        vivid_wayland_warn("EGL draw fence export without current context context=%s",
-                           context ? context : "");
+        vivid_client_warn("EGL draw fence export without current context context=%s",
+                          context ? context : "");
         return -1;
     }
 
@@ -823,25 +832,25 @@ vivid_wayland_egl_export_draw_fence(VividWaylandEgl* egl, const char* context)
     };
     EGLSyncKHR sync = egl->create_sync(egl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
     if (sync == EGL_NO_SYNC_KHR) {
-        vivid_wayland_warn("eglCreateSyncKHR(draw fence) failed egl=0x%x context=%s",
-                           eglGetError(),
-                           context ? context : "");
+        vivid_client_warn("eglCreateSyncKHR(draw fence) failed egl=0x%x context=%s",
+                          eglGetError(),
+                          context ? context : "");
         return -1;
     }
     glFlush();
     int fd = egl->dup_native_fence_fd(egl->display, sync);
     egl->destroy_sync(egl->display, sync);
     if (fd == EGL_NO_NATIVE_FENCE_FD_ANDROID) {
-        vivid_wayland_warn("eglDupNativeFenceFDANDROID(draw fence) failed egl=0x%x context=%s",
-                           eglGetError(),
-                           context ? context : "");
+        vivid_client_warn("eglDupNativeFenceFDANDROID(draw fence) failed egl=0x%x context=%s",
+                          eglGetError(),
+                          context ? context : "");
         return -1;
     }
     return fd;
 }
 
 void
-vivid_wayland_egl_wait_draw_idle(VividWaylandEgl* egl)
+vivid_client_egl_wait_draw_idle(VividClientEgl* egl)
 {
     if (!egl || egl->display == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT)
         return;

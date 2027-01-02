@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
 #include "vivid_wayland_app.h"
-#include "vivid_wayland_log.h"
+#include "vivid_client_log.h"
 #include "vivid_wayland_util.h"
 
 #include <stdio.h>
@@ -79,11 +79,11 @@ main(int argc, char** argv)
         return 1;
     }
 
-    vivid_wayland_log("listening on %s compositor=%s layer=%s namespace=%s",
-                      app.socket_path,
-                      vivid_wayland_compositor_name(compositor),
-                      layer_name(layer),
-                      VIVID_WAYLAND_SURFACE_NAMESPACE);
+    vivid_client_log("listening on %s compositor=%s layer=%s namespace=%s",
+                     app.client.socket_path,
+                     vivid_wayland_compositor_name(compositor),
+                     layer_name(layer),
+                     VIVID_WAYLAND_SURFACE_NAMESPACE);
     int rc = vivid_wayland_app_run(&app);
     vivid_wayland_app_finish(&app);
     return rc;

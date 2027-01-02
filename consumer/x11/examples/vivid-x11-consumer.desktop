@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vivid X11 Wallpaper
+Name[zh_CN]=Vivid X11 动态壁纸
+TryExec=vivid-x11-consumer
+Exec=vivid-x11-consumer
+OnlyShowIn=XFCE;X-Cinnamon;MATE;
+Terminal=false
+StartupNotify=false

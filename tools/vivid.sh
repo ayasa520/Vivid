@@ -8,8 +8,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
     cat <<'EOF'
 Usage:
-  tools/vivid.sh build {direct-run|gnome|kde|layer-shell|appimage|flatpak|all}
-  tools/vivid.sh clean {direct-run|gnome|kde|layer-shell|appimage|flatpak|producer|consumer|all}
+  tools/vivid.sh build {direct-run|gnome|kde|layer-shell|x11|appimage|flatpak|all}
+  tools/vivid.sh clean {direct-run|gnome|kde|layer-shell|x11|appimage|flatpak|producer|consumer|all}
   tools/vivid.sh completion bash
 
   tools/vivid.sh direct-run {build|clean}
@@ -19,6 +19,7 @@ Usage:
 
   tools/vivid.sh gnome {build|clean|install|zip|enable|disable|reset|uninstall|log}
   tools/vivid.sh kde {build|clean|install|zip|uninstall|log}
+  tools/vivid.sh x11 {build|test|release|clean|run} [--layer auto|below|above] [--list-outputs]
   tools/vivid.sh layer-shell {build|release|clean|run}
   # run forwards the optional --layer override to vivid-layer-shell-consumer.
   # Compositor snippets: consumer/layer-shell/examples/{hyprland.lua,hyprland.conf,sway.conf,niri.kdl}
@@ -44,6 +45,7 @@ Usage:
     tools/vivid.sh consumer gnome ...
   tools/vivid.sh consumer kde ...
   tools/vivid.sh consumer layer-shell ...
+  tools/vivid.sh consumer x11 ...
   tools/vivid.sh producer build-direct-run
   tools/vivid.sh producer run-direct-run
   tools/vivid.sh producer prefetch
@@ -65,9 +67,9 @@ _vivid_sh_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     COMPREPLY=()
 
-    local top_commands="build clean direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell consumer appimage flatpak producer protocol test golden completion help -h --help"
-    local build_targets="direct-run producer gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell appimage flatpak all"
-    local clean_targets="direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell appimage flatpak producer consumer all"
+    local top_commands="build clean direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell x11 consumer-x11 consumer appimage flatpak producer protocol test golden completion help -h --help"
+    local build_targets="direct-run producer gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell x11 consumer-x11 appimage flatpak all"
+    local clean_targets="direct-run gnome consumer-gnome kde consumer-kde layer-shell consumer-layer-shell x11 consumer-x11 appimage flatpak producer consumer all"
     local direct_run_actions="build clean run run-producer run-webui"
     local gnome_actions="build clean install zip enable disable reset uninstall log"
     local kde_actions="build clean install zip uninstall log"
@@ -115,6 +117,11 @@ _vivid_sh_completion() {
                 _vivid_complete_words "${kde_actions}"
             fi
             ;;
+        x11|consumer-x11)
+            if [[ "${COMP_CWORD}" -eq 2 ]]; then
+                _vivid_complete_words "build test release clean run"
+            fi
+            ;;
         layer-shell|consumer-layer-shell)
             if [[ "${COMP_CWORD}" -eq 2 ]]; then
                 _vivid_complete_words "${layer_shell_actions}"
@@ -122,7 +129,7 @@ _vivid_sh_completion() {
             ;;
         consumer)
             if [[ "${COMP_CWORD}" -eq 2 ]]; then
-                _vivid_complete_words "gnome kde layer-shell"
+                _vivid_complete_words "gnome kde layer-shell x11"
             elif [[ "${COMP_CWORD}" -eq 3 ]]; then
                 case "${COMP_WORDS[2]}" in
                     gnome)
@@ -130,6 +137,9 @@ _vivid_sh_completion() {
                         ;;
                     kde)
                         _vivid_complete_words "${kde_actions}"
+                        ;;
+                    x11)
+                        _vivid_complete_words "build test release clean run"
                         ;;
                     layer-shell)
                         _vivid_complete_words "${layer_shell_actions}"
@@ -237,6 +247,10 @@ clean_layer_shell_consumer() {
     clean_path "Layer-shell consumer build cache" "${VIVID_LAYER_SHELL_BUILD_ROOT}"
 }
 
+clean_x11_consumer() {
+    clean_path "X11 consumer build cache" "${VIVID_X11_BUILD_ROOT:-${REPO_ROOT}/consumer/x11/.build}"
+}
+
 clean_direct_run() {
     local root_dir
     root_dir="$(cd "${SCRIPT_DIR}/../producer" && pwd)"
@@ -294,6 +308,9 @@ run_clean() {
         layer-shell|consumer-layer-shell)
             clean_layer_shell_consumer
             ;;
+        x11|consumer-x11)
+            clean_x11_consumer
+            ;;
         appimage)
             run_appimage clean
             ;;
@@ -307,12 +324,14 @@ run_clean() {
             clean_gnome_consumer
             clean_kde_consumer
             clean_layer_shell_consumer
+            clean_x11_consumer
             ;;
         all)
             clean_producer
             clean_gnome_consumer
             clean_kde_consumer
             clean_layer_shell_consumer
+            clean_x11_consumer
             ;;
         *)
             die_usage "unknown clean target: ${target}"
@@ -415,6 +434,9 @@ run_build_group() {
         kde|consumer-kde)
             run_kde build "$@"
             ;;
+        x11|consumer-x11)
+            run_x11 build "$@"
+            ;;
         layer-shell|consumer-layer-shell)
             run_layer_shell build "$@"
             ;;
@@ -429,6 +451,7 @@ run_build_group() {
             build_gnome_consumer
             run_kde build
             run_layer_shell build
+            run_x11 build
             ;;
         *)
             die_usage "unknown build target: ${target}"
@@ -452,6 +475,21 @@ run_kde() {
     fi
 
     "${SCRIPT_DIR}/consumer_kde/run.sh" "$@"
+}
+
+run_x11() {
+    case "${1:-}" in
+        build|test|release|run)
+            "${SCRIPT_DIR}/consumer_x11/run.sh" "$@"
+            ;;
+        clean)
+            [[ $# -eq 1 ]] || die_usage "unexpected X11 clean arguments"
+            clean_x11_consumer
+            ;;
+        *)
+            die_usage "expected X11 consumer action: build, test, release, run or clean"
+            ;;
+    esac
 }
 
 run_layer_shell() {
@@ -661,6 +699,10 @@ case "${1:-help}" in
         shift
         run_kde "$@"
         ;;
+    x11|consumer-x11)
+        shift
+        run_x11 "$@"
+        ;;
     layer-shell|consumer-layer-shell)
         shift
         run_layer_shell "$@"
@@ -678,6 +720,9 @@ case "${1:-help}" in
                 ;;
             kde)
                 run_kde "$@"
+                ;;
+            x11)
+                run_x11 "$@"
                 ;;
             layer-shell)
                 run_layer_shell "$@"

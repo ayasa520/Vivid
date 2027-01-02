@@ -33,6 +33,7 @@ exec flatpak build \
     --share=ipc \
     --share=network \
     --socket=wayland \
+    --socket=fallback-x11 \
     --socket=pulseaudio \
     --device=dri \
     --filesystem=host:ro \

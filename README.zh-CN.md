@@ -29,6 +29,7 @@ Vivid 为场景壁纸提供内置着色器。其他共享资源可以从 Steam �
 | GNOME Shell | `vivid-consumer-gnome-<版本>-<架构>.zip` |
 | KDE Plasma | `vivid-consumer-kde-<版本>-<架构>.zip` |
 | Hyprland、Sway、niri 及其他支持 layer-shell 的合成器 | `vivid-layer-shell-consumer-<版本>-<架构>` |
+| Xfce、i3 和 Linux Mint（Cinnamon、MATE、Xfce）的 X11 会话 | `vivid-x11-consumer-<版本>-<架构>` |
 
 下面以 `1.0.6` 的 x86_64 文件为例。请在下载文件所在的目录运行命令。
 
@@ -146,6 +147,18 @@ install -Dm755 ./vivid-layer-shell-consumer-1.0.6-x86_64 \
 
 先启动 producer，再运行 `vivid-layer-shell-consumer`。合成器的自启动配置见
 [layer-shell consumer 指南](consumer/layer-shell/README.md)。
+
+### X11 consumer
+
+使用 X11 会话时，请下载同一版本的 X11 可执行文件和 producer。启动 producer 后，在下载目录执行以下命令。
+
+```sh
+install -Dm755 ./vivid-x11-consumer-*-"$(uname -m)" "$HOME/.local/bin/vivid-x11-consumer"
+"$HOME/.local/bin/vivid-x11-consumer"
+```
+
+如果 Xfce 的桌面图标消失，请在“桌面设置 → 背景”中把图片样式设为“无”，颜色设为“纯色”。
+更多说明和登录自启动示例见 [X11 consumer 指南](consumer/x11/README.md)。
 
 ## 壁纸库
 
@@ -350,6 +363,14 @@ tools/vivid.sh layer-shell run
 Hyprland Lua 自启动和 `hl.layer_rule`、Sway `exec`、niri 自启动的示例位于
 `consumer/layer-shell/README.md` 和 `consumer/layer-shell/examples/`。GNOME 仍需安装
 Shell 扩展，因为 Mutter 不支持 layer-shell。
+
+Xfce、i3、Cinnamon 和 MATE 的 X11 会话使用 [X11 consumer](consumer/x11/README.md)。
+启动 producer 后，在另一个终端执行以下命令。
+
+```sh
+tools/vivid.sh x11 build
+tools/vivid.sh x11 run
+```
 
 ### 清理
 

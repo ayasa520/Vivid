@@ -41,7 +41,9 @@ jobs:
             libglib2.0-dev libjson-glib-dev libpng-dev libgbm-dev libdrm-dev libegl-dev libvulkan-dev glslang-tools \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good \
             libgtk-4-dev gobject-introspection libgirepository1.0-dev \
-            libwayland-dev wayland-protocols libgles-dev libjson-c-dev
+            libwayland-dev wayland-protocols libgles-dev libjson-c-dev \
+            libx11-dev libxext-dev libxrandr-dev libxi-dev libxcomposite-dev \
+            libxdamage-dev libxfixes-dev xvfb xauth
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -67,6 +69,8 @@ jobs:
           meson test -C consumer/gnome/.build --print-errorlogs
       - name: Build the layer-shell consumer
         run: tools/vivid.sh layer-shell build
+      - name: Build and test the X11 consumer
+        run: tools/vivid.sh x11 test
       - name: Build the KDE consumer
         if: matrix.image == 'debian:trixie'
         run: |

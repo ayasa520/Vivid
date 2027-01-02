@@ -8,43 +8,21 @@
 #ifndef VIVID_WAYLAND_DRM_FOURCC_H
 #define VIVID_WAYLAND_DRM_FOURCC_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "vivid_drm_fourcc.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define WW_DRM_FORMAT_ABGR8888 0x34324241u /* AB24 */
-#define WW_DRM_FORMAT_XBGR8888 0x34324258u /* XB24 */
-#define WW_DRM_FORMAT_ARGB8888 0x34325241u /* AR24 */
-#define WW_DRM_FORMAT_XRGB8888 0x34325258u /* XR24 */
-#define WW_DRM_FORMAT_RGBA8888 0x41424752u /* RGBA */
-#define WW_DRM_FORMAT_BGRA8888 0x41524742u /* BGRA */
-#define WW_DRM_FORMAT_RGBX8888 0x58424752u /* RGBX */
-#define WW_DRM_FORMAT_BGRX8888 0x58524742u /* BGRX */
-
-#define WW_DRM_FORMAT_MOD_LINEAR 0ULL
-
-static const uint32_t WW_DRM_FORMAT_RGBA_8888[8] = {
-    WW_DRM_FORMAT_ABGR8888, WW_DRM_FORMAT_XBGR8888, WW_DRM_FORMAT_ARGB8888, WW_DRM_FORMAT_XRGB8888,
-    WW_DRM_FORMAT_RGBA8888, WW_DRM_FORMAT_BGRA8888, WW_DRM_FORMAT_RGBX8888, WW_DRM_FORMAT_BGRX8888,
-};
-
-static inline bool
-ww_drm_fourcc_supported(uint32_t fourcc)
+/* The wallpaper layer is opaque and the EGL path disables blending. Use
+ * the corresponding packed RGB view so a compositor need not interpret
+ * straight alpha. Check modifier and plane compatibility before offering it. */
+static inline uint32_t
+vivid_wayland_opaque_fourcc(uint32_t fourcc)
 {
-    for (size_t i = 0; i < sizeof(WW_DRM_FORMAT_RGBA_8888) / sizeof(WW_DRM_FORMAT_RGBA_8888[0]);
-         ++i) {
-        if (fourcc == WW_DRM_FORMAT_RGBA_8888[i])
-            return true;
+    switch (fourcc) {
+    case WW_DRM_FORMAT_ABGR8888: return WW_DRM_FORMAT_XBGR8888;
+    case WW_DRM_FORMAT_ARGB8888: return WW_DRM_FORMAT_XRGB8888;
+    case WW_DRM_FORMAT_RGBA8888: return WW_DRM_FORMAT_RGBX8888;
+    case WW_DRM_FORMAT_BGRA8888: return WW_DRM_FORMAT_BGRX8888;
+    default: return fourcc;
     }
-    return false;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

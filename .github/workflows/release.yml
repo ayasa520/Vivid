@@ -338,7 +338,7 @@ jobs:
           if-no-files-found: error
 
   layer-shell:
-    name: Layer-shell consumer (${{ matrix.arch }})
+    name: Layer-shell and X11 consumers (${{ matrix.arch }})
     needs: metadata
     runs-on: ${{ matrix.runner }}
     container: almalinux:8
@@ -364,15 +364,25 @@ jobs:
           dnf install -y
           git gcc cmake ninja-build meson pkgconf-pkg-config
           wayland-devel libglvnd-devel mesa-libEGL-devel mesa-libgbm-devel libdrm-devel
+          libX11-devel libXext-devel libXrandr-devel libXi-devel
+          libXcomposite-devel libXdamage-devel libXfixes-devel
           vulkan-headers vulkan-loader-devel python3.11 curl tar xz
       - uses: actions/checkout@v4
       - name: Build layer-shell consumer
         run: tools/vivid.sh layer-shell release
+      - name: Build X11 consumer
+        run: tools/vivid.sh x11 release
       - name: Upload layer-shell consumer
         uses: actions/upload-artifact@v4
         with:
           name: vivid-layer-shell-consumer-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
           path: consumer/layer-shell/.build/dist/vivid-layer-shell-consumer-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
+          if-no-files-found: error
+      - name: Upload X11 consumer
+        uses: actions/upload-artifact@v4
+        with:
+          name: vivid-x11-consumer-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
+          path: consumer/x11/.build/dist/vivid-x11-consumer-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
           if-no-files-found: error
 
   publish:

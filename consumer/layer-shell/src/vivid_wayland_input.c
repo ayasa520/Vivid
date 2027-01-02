@@ -2,7 +2,7 @@
 
 #include "vivid_wayland_input.h"
 
-#include "vivid_wayland_log.h"
+#include "vivid_client_log.h"
 #include "vivid_wayland_util.h"
 
 #include <errno.h>
@@ -21,9 +21,9 @@ output_for_surface(VividWaylandApp* app, struct wl_surface* surface)
 {
     if (!app || !surface)
         return NULL;
-    for (uint32_t i = 0; i < app->n_outputs; i++) {
+    for (uint32_t i = 0; i < app->client.n_outputs; i++) {
         VividWaylandOutput* output = &app->outputs[i];
-        if (!output->destroyed && output->surface == surface)
+        if (!output->base.destroyed && output->surface == surface)
             return output;
     }
     return NULL;
@@ -41,7 +41,7 @@ cursor_base_size(void)
     long value = strtol(text, &end, 10);
     if (errno != 0 || end == text || *end != '\0' || value <= 0 ||
         value > VIVID_WAYLAND_MAX_CURSOR_SIZE) {
-        vivid_wayland_warn("ignoring invalid XCURSOR_SIZE=%s", text);
+        vivid_client_warn("ignoring invalid XCURSOR_SIZE=%s", text);
         return VIVID_WAYLAND_DEFAULT_CURSOR_SIZE;
     }
     return (int32_t)value;
@@ -63,14 +63,14 @@ load_cursor_for_scale(VividWaylandApp* app, int32_t scale)
     struct wl_cursor_theme* theme =
         wl_cursor_theme_load(getenv("XCURSOR_THEME"), base_size * scale, app->shm);
     if (!theme) {
-        vivid_wayland_warn("failed to load Wayland cursor theme");
+        vivid_client_warn("failed to load Wayland cursor theme");
         return false;
     }
     struct wl_cursor* cursor = wl_cursor_theme_get_cursor(theme, "left_ptr");
     if (!cursor)
         cursor = wl_cursor_theme_get_cursor(theme, "default");
     if (!cursor || cursor->image_count == 0) {
-        vivid_wayland_warn("Wayland cursor theme has no default pointer");
+        vivid_client_warn("Wayland cursor theme has no default pointer");
         wl_cursor_theme_destroy(theme);
         return false;
     }
@@ -78,7 +78,7 @@ load_cursor_for_scale(VividWaylandApp* app, int32_t scale)
     if (!app->cursor_surface)
         app->cursor_surface = wl_compositor_create_surface(app->compositor);
     if (!app->cursor_surface) {
-        vivid_wayland_warn("failed to create Wayland cursor surface");
+        vivid_client_warn("failed to create Wayland cursor surface");
         wl_cursor_theme_destroy(theme);
         return false;
     }
@@ -95,7 +95,7 @@ static void
 set_pointer_cursor(VividWaylandApp* app, struct wl_pointer* pointer, uint32_t serial,
                    const VividWaylandOutput* output)
 {
-    int32_t scale = output && output->scale_int > 0 ? output->scale_int : 1;
+    int32_t scale = output && output->base.scale_int > 0 ? output->base.scale_int : 1;
     if (!load_cursor_for_scale(app, scale))
         return;
 
@@ -123,14 +123,14 @@ update_pointer_position(VividWaylandApp* app, VividWaylandOutput* output,
 {
     if (!app || !output)
         return;
-    const double scale = vivid_wayland_output_scale(output);
+    const double scale = vivid_client_output_scale(&output->base);
     app->pointer_x = wl_fixed_to_double(surface_x) * scale;
     app->pointer_y = wl_fixed_to_double(surface_y) * scale;
     if (send) {
-        vivid_wayland_producer_send_pointer_motion(output,
-                                                    app->pointer_x,
-                                                    app->pointer_y,
-                                                    vivid_wayland_monotonic_usec());
+        vivid_client_send_pointer_motion(&output->base,
+                                         app->pointer_x,
+                                         app->pointer_y,
+                                         vivid_client_monotonic_usec());
     }
 }
 
@@ -150,19 +150,19 @@ flush_axis_frame(VividWaylandApp* app)
     if (!app)
         return;
     const double dx = app->pointer_axis_discrete_dx != 0.0
-        ? app->pointer_axis_discrete_dx
-        : app->pointer_axis_dx;
+                          ? app->pointer_axis_discrete_dx
+                          : app->pointer_axis_dx;
     const double dy = app->pointer_axis_discrete_dy != 0.0
-        ? app->pointer_axis_discrete_dy
-        : app->pointer_axis_dy;
+                          ? app->pointer_axis_discrete_dy
+                          : app->pointer_axis_dy;
     if (app->pointer_output && (dx != 0.0 || dy != 0.0)) {
-        vivid_wayland_producer_send_pointer_axis(app->pointer_output,
-                                                  app->pointer_x,
-                                                  app->pointer_y,
-                                                  dx,
-                                                  dy,
-                                                  app->pointer_axis_source,
-                                                  vivid_wayland_monotonic_usec());
+        vivid_client_send_pointer_axis(&app->pointer_output->base,
+                                       app->pointer_x,
+                                       app->pointer_y,
+                                       dx,
+                                       dy,
+                                       app->pointer_axis_source,
+                                       vivid_client_monotonic_usec());
     }
     reset_axis_frame(app);
 }
@@ -176,12 +176,12 @@ handle_pointer_enter(void* data, struct wl_pointer* pointer, uint32_t serial,
     app->pointer_output = output;
     reset_axis_frame(app);
     if (!output) {
-        vivid_wayland_warn("wl_pointer entered an unknown surface");
+        vivid_client_warn("wl_pointer entered an unknown surface");
         return;
     }
     set_pointer_cursor(app, pointer, serial, output);
     update_pointer_position(app, output, surface_x, surface_y, true);
-    vivid_wayland_log("pointer entered output=%s", output->name[0] ? output->name : "(unnamed)");
+    vivid_client_log("pointer entered output=%s", output->base.name[0] ? output->base.name : "(unnamed)");
 }
 
 static void
@@ -235,18 +235,18 @@ handle_pointer_button(void* data, struct wl_pointer* pointer, uint32_t serial, u
     if (!app->pointer_output || mapped == 0)
         return;
     uint32_t mapped_state = state == WL_POINTER_BUTTON_STATE_PRESSED
-        ? VIVID_DISPLAY_BUTTON_PRESSED
-        : VIVID_DISPLAY_BUTTON_RELEASED;
-    vivid_wayland_producer_send_pointer_button(app->pointer_output,
-                                                app->pointer_x,
-                                                app->pointer_y,
-                                                mapped,
-                                                mapped_state,
-                                                vivid_wayland_monotonic_usec());
-    vivid_wayland_log("pointer button output=%s button=%u state=%s",
-                      app->pointer_output->name[0] ? app->pointer_output->name : "(unnamed)",
-                      mapped,
-                      mapped_state == VIVID_DISPLAY_BUTTON_PRESSED ? "pressed" : "released");
+                                ? VIVID_DISPLAY_BUTTON_PRESSED
+                                : VIVID_DISPLAY_BUTTON_RELEASED;
+    vivid_client_send_pointer_button(&app->pointer_output->base,
+                                     app->pointer_x,
+                                     app->pointer_y,
+                                     mapped,
+                                     mapped_state,
+                                     vivid_client_monotonic_usec());
+    vivid_client_log("pointer button output=%s button=%u state=%s",
+                     app->pointer_output->base.name[0] ? app->pointer_output->base.name : "(unnamed)",
+                     mapped,
+                     mapped_state == VIVID_DISPLAY_BUTTON_PRESSED ? "pressed" : "released");
 }
 
 static void
@@ -348,10 +348,10 @@ handle_seat_capabilities(void* data, struct wl_seat* seat, uint32_t capabilities
     if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
         app->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(app->pointer, &pointer_listener, app);
-        vivid_wayland_log("wl_seat pointer capability enabled");
+        vivid_client_log("wl_seat pointer capability enabled");
     } else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && app->pointer) {
         release_pointer(app);
-        vivid_wayland_log("wl_seat pointer capability disabled");
+        vivid_client_log("wl_seat pointer capability disabled");
     }
 }
 
@@ -360,7 +360,7 @@ handle_seat_name(void* data, struct wl_seat* seat, const char* name)
 {
     (void)data;
     (void)seat;
-    vivid_wayland_log("wl_seat name=%s", name ? name : "(unnamed)");
+    vivid_client_log("wl_seat name=%s", name ? name : "(unnamed)");
 }
 
 static const struct wl_seat_listener seat_listener = {
@@ -385,8 +385,8 @@ vivid_wayland_input_bind_seat(VividWaylandApp* app, struct wl_registry* registry
     if (!app || app->seat)
         return;
     app->seat_version = version < VIVID_WAYLAND_MAX_SEAT_VERSION
-        ? version
-        : VIVID_WAYLAND_MAX_SEAT_VERSION;
+                            ? version
+                            : VIVID_WAYLAND_MAX_SEAT_VERSION;
     app->seat_registry_name = name;
     app->seat = wl_registry_bind(registry, name, &wl_seat_interface, app->seat_version);
     wl_seat_add_listener(app->seat, &seat_listener, app);

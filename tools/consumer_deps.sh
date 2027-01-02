@@ -75,3 +75,34 @@ vivid_prepare_wayland_protocols() (
         "${WAYLAND_PROTOCOLS_BUILD}" "${WAYLAND_PROTOCOLS_SOURCE}"
     meson install -C "${WAYLAND_PROTOCOLS_BUILD}"
 )
+
+vivid_prepare_json_c() (
+    deps="$1"
+    prefix="$2"
+    jobs="$3"
+    mkdir -p "${deps}"
+    JSON_C_VERSION=0.19
+    JSON_C_SHA256=37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de
+    JSON_C_ARCHIVE="${deps}/json-c-${JSON_C_VERSION}.tar.gz"
+    JSON_C_SOURCE="${deps}/json-c-${JSON_C_VERSION}"
+    JSON_C_BUILD="${deps}/json-c-build"
+
+    echo "==> Preparing static json-c ${JSON_C_VERSION}"
+    vivid_download_verified \
+        "https://s3.amazonaws.com/json-c_releases/releases/json-c-${JSON_C_VERSION}.tar.gz" \
+        "${JSON_C_SHA256}" \
+        "${JSON_C_ARCHIVE}"
+    vivid_extract_once "${JSON_C_ARCHIVE}" "${JSON_C_SOURCE}"
+
+    cmake \
+        -S "${JSON_C_SOURCE}" \
+        -B "${JSON_C_BUILD}" \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${prefix}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DDISABLE_EXTRA_LIBS=ON
+    cmake --build "${JSON_C_BUILD}" --parallel "${jobs}"
+    cmake --install "${JSON_C_BUILD}"
+)

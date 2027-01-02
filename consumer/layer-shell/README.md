@@ -46,13 +46,13 @@ all input for surfaces moved there.
 
 ## Presentation and diagnostics
 
-Vivid's producer has its own render clock. The consumer waits for the producer
-acquire fence, copies into its EGL window, signals the producer release
-immediately after `glFinish`, then requests `wl_surface.frame`, swaps, damages,
-and commits. It asks for swap interval 0. If a compositor omits the callback, a
-refresh-period timer schedules another swap attempt; like any main-thread timer,
-it cannot interrupt an `eglSwapBuffers` call already waiting inside the EGL
-driver.
+The consumer can present a DMA-BUF directly when the compositor supports
+the buffer layout and explicit synchronization. Otherwise it waits for the
+acquire fence, draws into its EGL window and returns a draw fence to the
+producer. Drivers without fence export use `glFinish` before release.
+The layer surface requests swap interval 0. A frame callback or a refresh
+timer paces swaps independently of the producer's render clock.
+See [frame synchronization](../../docs/frame-synchronization.md) for details.
 
 ## Compositor notes
 
