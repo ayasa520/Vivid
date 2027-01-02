@@ -62,6 +62,12 @@ report_cache_state "scene" "${VIVID_FLATPAK_SCENE_BUILD_DIR}"
 report_cache_state "video" "${VIVID_FLATPAK_VIDEO_BUILD_DIR}"
 report_cache_state "web" "${VIVID_FLATPAK_WEB_BUILD_DIR}"
 
+# DXC's ExternalProject starts its own CMake process during the build.
+# Pass the toolchain through the environment so both configurations see it.
+if [ "${VIVID_CMAKE_BUILD_TYPE}" = Release ]; then
+    export CMAKE_TOOLCHAIN_FILE="${CMAKE_TOOLCHAIN_FILE:-${ROOT_DIR}/packaging/renderer-toolchain.cmake}"
+fi
+
 echo "==> Building ${VIVID_SCENE_TARGET} in ${VIVID_FLATPAK_SCENE_BUILD_DIR}"
 "${CMAKE_BIN}" -S "${VIVID_SCENE_SOURCE_DIR}" --preset release \
     -B "${VIVID_FLATPAK_SCENE_BUILD_DIR}" \

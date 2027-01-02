@@ -1,0 +1,84 @@
+name: Build a Vivid package
+description: Reuse compiler results for one packaging environment and native architecture.
+inputs:
+  package:
+    description: Flatpak or AppImage build target
+    required: true
+  cache-run:
+    description: Previous successful release workflow run, if available
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Download compiler cache
+      id: restore
+      if: inputs.cache-run != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.cache-run }}
+        name: ccache-v1-${{ inputs.package }}-${{ env.VIVID_BUILD_ARCH }}
+        path: producer/.build/release-cache
+
+    - name: Build package
+      id: build
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        RESTORED: ${{ steps.restore.outcome }}
+      run: |
+        root="${GITHUB_WORKSPACE}/producer/.build"
+        staging="${root}/release-cache"
+        if [[ "${PACKAGE}" == flatpak ]]; then
+          # flatpak-builder mounts its state directory's ccache in the SDK.
+          cache="${root}/flatpak-builder-state/ccache"
+          stats=/run/ccache/build.log
+          export VIVID_FLATPAK_CCACHE_MAXSIZE=512M
+        else
+          cache="${root}/appimage/ccache"
+          stats="${cache}/build.log"
+          export CCACHE_DIR="${cache}"
+          export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+        fi
+        echo "cache=${cache}" >> "${GITHUB_OUTPUT}"
+        mkdir -p "${staging}" "${cache}"
+        if [[ "${RESTORED}" == success ]]; then
+          if ! tar -xf "${staging}/ccache.tar" -C "${staging}" ||
+              ! mv "${staging}"/[0-9a-f] "${cache}/"; then
+            echo "::warning::Compiler cache unreadable, building from source"
+          fi
+        fi
+
+        # The Flatpak SDK does not inherit the runner's CCACHE_* variables.
+        # Use the same checks for both packages, including DXC's sub-build.
+        printf 'compiler_check = content\nmax_size = 512M\nstats_log = %s\n' "${stats}" > "${cache}/ccache.conf"
+        tools/vivid.sh build "${PACKAGE}"
+
+    - name: Collect compiler results
+      id: collect
+      shell: bash
+      continue-on-error: true
+      working-directory: ${{ steps.build.outputs.cache }}
+      run: |
+        awk '
+          /^(direct|preprocessed)_cache_hit$/ { hits++ }
+          /^cache_miss$/ { misses++ }
+          END { printf "ccache: %d hits, %d misses\n", hits, misses }
+        ' build.log | tee -a "${GITHUB_STEP_SUMMARY}"
+        # Only keep ccache's data buckets. The SDK creates its own compiler
+        # symlinks, and configuration and per-build statistics are local.
+        tar -cf "${GITHUB_WORKSPACE}/producer/.build/release-cache/ccache.tar" [0-9a-f]
+
+    - name: Save compiler cache
+      if: steps.collect.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ccache-v1-${{ inputs.package }}-${{ env.VIVID_BUILD_ARCH }}
+        path: producer/.build/release-cache/ccache.tar
+        compression-level: 0
+        retention-days: 14
+        overwrite: true
+        if-no-files-found: error

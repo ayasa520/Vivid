@@ -1,12 +1,21 @@
 name: Release
+run-name: ${{ github.event_name == 'workflow_dispatch' && 'Verify packages' || 'Release' }} ${{ github.ref_name }}
 
 on:
+  # Manual builds exercise both packaging environments without publishing.
+  workflow_dispatch:
+    inputs:
+      clean:
+        description: Rebuild without restoring the compiler cache
+        type: boolean
+        default: false
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 jobs:
   metadata:
@@ -15,22 +24,51 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       release_date: ${{ steps.release.outputs.release_date }}
+      cache_run: ${{ steps.cache.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - id: release
-        name: Read tag metadata
+        name: Read build metadata
         shell: bash
         run: |
-          if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            version="0.0.0+ci.${GITHUB_RUN_ID}"
+          elif [[ "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
             echo "Release tags must use vMAJOR.MINOR.PATCH, got ${GITHUB_REF_NAME}." >&2
             exit 1
           fi
-          version="${BASH_REMATCH[1]}"
           release_date="$(git show -s --format=%cs "${GITHUB_SHA}")"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "release_date=${release_date}" >> "${GITHUB_OUTPUT}"
+      - id: cache
+        name: Find a trusted compiler cache
+        if: github.event_name == 'push' || !inputs.clean
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # GitHub's branch caches cannot be restored across release tags.
+          # Only accept artifacts from this workflow's successful releases
+          # and manual builds of the default branch in this repository.
+          api="repos/${GITHUB_REPOSITORY}/actions"
+          run="$(gh api "${api}/workflows/release.yml/runs?status=success&per_page=20" |
+            jq -r --arg branch "${DEFAULT_BRANCH}" '
+              first(.workflow_runs[] |
+                select(.head_repository.id == .repository.id and
+                  ((.event == "push" and (.head_branch | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))) or
+                   (.event == "workflow_dispatch" and .head_branch == $branch))) |
+                .id) // empty')"
+          if [[ -n "${run}" ]] && gh api "${api}/runs/${run}/artifacts" |
+              jq -e 'any(.artifacts[]; (.name | startswith("ccache-v1-")) and (.expired | not))' >/dev/null; then
+            echo "Restoring compiler caches from run ${run}"
+            echo "run=${run}" >> "${GITHUB_OUTPUT}"
+          fi
 
   flatpak:
     name: Flatpak (${{ matrix.arch }})
@@ -55,14 +93,17 @@ jobs:
       VIVID_FLATPAK_RELEASE_DATE: ${{ needs.metadata.outputs.release_date }}
       VIVID_FLATPAK_GIT_BRANCH: ${{ github.ref_name }}
       VIVID_FLATPAK_GIT_COMMIT: ${{ github.sha }}
-      VIVID_FLATPAK_CCACHE: "0"
+      VIVID_FLATPAK_CCACHE: "1"
       VIVID_FLATPAK_KEEP_BUILD_DIRS: "0"
       VIVID_FLATPAK_FORCE_CLEAN: "1"
       VIVID_FLATPAK_DISABLE_ROFILES_FUSE: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Build Flatpak bundle
-        run: tools/vivid.sh flatpak build
+        uses: ./.github/actions/build-package
+        with:
+          package: flatpak
+          cache-run: ${{ needs.metadata.outputs.cache_run }}
       - name: Verify release decoders and scene configuration
         shell: bash
         run: |
@@ -120,6 +161,7 @@ jobs:
           print("Scene release configuration verified; diagnostic inputs are absent.")
           PY
       - name: Upload Flatpak bundle
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: vivid-flatpak-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
@@ -132,8 +174,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     container: ghcr.io/pkgforge-dev/archlinux:latest
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -152,7 +192,7 @@ jobs:
           pacman-key --init
           pacman -Sy --noconfirm archlinux-keyring
           pacman -Syu --needed --noconfirm \
-            base-devel git cmake curl bzip2 python gdbm sqlite spdlog unifdef \
+            base-devel git cmake ccache curl bzip2 python gdbm sqlite spdlog unifdef \
             meson ninja patchelf glib2-devel libatomic \
             json-glib gdk-pixbuf2 libpng pango lz4 libdrm mesa libglvnd libva \
             vulkan-headers vulkan-icd-loader glslang ffnvcodec-headers \
@@ -163,7 +203,10 @@ jobs:
         with:
           submodules: recursive
       - name: Build AppImage
-        run: tools/vivid.sh build appimage
+        uses: ./.github/actions/build-package
+        with:
+          package: appimage
+          cache-run: ${{ needs.metadata.outputs.cache_run }}
       - name: Check bundled executables without FUSE or a GPU
         shell: bash
         run: |
@@ -178,7 +221,7 @@ jobs:
           done
           # Load the packaged plugin directly. Its decoder factories are
           # registered only when a compatible NVIDIA driver and GPU are present.
-          GST_PLUGIN_SYSTEM_PATH_1_0= GST_REGISTRY_1_0="${PWD}/gst-check.bin" \
+          GST_PLUGIN_SYSTEM_PATH_1_0="" GST_REGISTRY_1_0="${PWD}/gst-check.bin" \
             gst-inspect-1.0 "${PWD}/AppDir/lib/gstreamer-1.0/libgstnvcodec.so"
           # These decoders must be usable even on runners without a GPU.
           for decoder in avdec_h264 avdec_h265 vp9dec av1dec; do
@@ -193,6 +236,7 @@ jobs:
             grep -F "invalid spawn arguments" <<<"${output}"
           done
       - name: Upload AppImage
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: vivid-appimage-${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
@@ -200,6 +244,7 @@ jobs:
           if-no-files-found: error
 
   gnome:
+    if: github.event_name == 'push'
     name: GNOME consumer (${{ matrix.arch }})
     needs: metadata
     runs-on: ${{ matrix.runner }}
@@ -241,6 +286,7 @@ jobs:
           if-no-files-found: error
 
   kde:
+    if: github.event_name == 'push'
     name: KDE consumer (${{ matrix.arch }})
     needs: metadata
     runs-on: ${{ matrix.runner }}
@@ -338,6 +384,7 @@ jobs:
           if-no-files-found: error
 
   layer-shell:
+    if: github.event_name == 'push'
     name: Layer-shell and X11 consumers (${{ matrix.arch }})
     needs: metadata
     runs-on: ${{ matrix.runner }}
@@ -387,6 +434,9 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
     needs:
       - metadata
       - flatpak
@@ -411,6 +461,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: vivid-*
           path: dist
           merge-multiple: true
       - name: Create GitHub release
