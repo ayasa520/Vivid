@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#define BUTTON_CHECK_MS 16
+
 /* Xlib expands format-32 properties to an array of longs even on LP64.
  * Windows can disappear between reading the client list and these queries. */
 static unsigned long*
@@ -357,6 +359,52 @@ vivid_x11_update_windows(VividX11App* app)
 }
 
 static void
+release_button(VividX11App* app, int button, uint64_t now)
+{
+    VividX11Button* held = &app->buttons[button - 1];
+    VividX11Output* output = held->output;
+    if (!output)
+        return;
+    held->output = NULL;
+    vivid_client_send_pointer_button(&output->base, output->pointer_x, output->pointer_y,
+                                     button, VIVID_DISPLAY_BUTTON_RELEASED, now);
+}
+
+int
+vivid_x11_check_buttons(VividX11App* app)
+{
+    if (!app->button_check_usec)
+        return -1;
+    const uint64_t now = vivid_client_monotonic_usec();
+    if (now < app->button_check_usec)
+        return (int)((app->button_check_usec - now + 999) / 1000);
+
+    /* A desktop manager can take an implicit grab on press. Only the grab
+     * owner gets the release, even if the pointer never moves. Check just
+     * the master devices whose presses we forwarded. Keep the last desktop
+     * position so a release over an application cannot redirect the click. */
+    app->button_check_usec = 0;
+    for (int button = 1; button <= 3; ++button) {
+        const VividX11Button* held = &app->buttons[button - 1];
+        if (!held->output)
+            continue;
+        Window root, child;
+        double rx, ry, x, y;
+        XIButtonState state = { 0 };
+        XIModifierState mods;
+        XIGroupState group;
+        if (XIQueryPointer(app->display, held->device, app->root, &root, &child, &rx, &ry,
+                           &x, &y, &state, &mods, &group) &&
+            state.mask_len > 0 && XIMaskIsSet(state.mask, button))
+            app->button_check_usec = now + BUTTON_CHECK_MS * 1000;
+        else
+            release_button(app, button, now);
+        XFree(state.mask);
+    }
+    return app->button_check_usec ? BUTTON_CHECK_MS : -1;
+}
+
+static void
 pointer_event(VividX11App* app, const XIDeviceEvent* event)
 {
     if (event->event == app->root && event->child != None)
@@ -371,12 +419,22 @@ pointer_event(VividX11App* app, const XIDeviceEvent* event)
         uint64_t now = vivid_client_monotonic_usec();
         const int button = event->detail;
         const bool press = event->evtype == XI_ButtonPress;
+        output->pointer_x = x;
+        output->pointer_y = y;
         if (event->evtype == XI_Motion) {
             vivid_client_send_pointer_motion(base, x, y, now);
         } else if (button >= 1 && button <= 3) {
-            vivid_client_send_pointer_button(
-                base, x, y, button,
-                press ? VIVID_DISPLAY_BUTTON_PRESSED : VIVID_DISPLAY_BUTTON_RELEASED, now);
+            VividX11Button* held = &app->buttons[button - 1];
+            /* A quick second click can arrive before the first state check. */
+            if (press || held->device == event->deviceid)
+                release_button(app, button, now);
+            if (press) {
+                *held = (VividX11Button){ output, event->deviceid };
+                if (!app->button_check_usec)
+                    app->button_check_usec = now + BUTTON_CHECK_MS * 1000;
+                vivid_client_send_pointer_button(base, x, y, button, VIVID_DISPLAY_BUTTON_PRESSED,
+                                                 now);
+            }
         } else if (press && button >= 4 && button <= 7) {
             const double delta = button == 4 || button == 6 ? -1.0 : 1.0;
             vivid_client_send_pointer_axis(base, x, y, button >= 6 ? delta : 0,

@@ -39,10 +39,16 @@ typedef struct {
     Window window;
     bool mapped;
     bool repaint;
+    double pointer_x, pointer_y;
     GLuint texture;
     GLuint framebuffer;
     int texture_w, texture_h;
 } VividX11Output;
+
+typedef struct {
+    VividX11Output* output;
+    int device;
+} VividX11Button;
 
 typedef struct {
     Atom type, desktop, normal, dialog;
@@ -65,6 +71,8 @@ struct VividX11App {
     int randr_event;
     int xi_opcode;
     int damage_event;
+    VividX11Button buttons[3];
+    uint64_t button_check_usec;
     bool managed;
     bool layout_dirty;
     bool windows_dirty;
@@ -81,6 +89,7 @@ bool vivid_x11_desktop_init(VividX11App* app);
 void vivid_x11_configure_window(VividX11Output* output);
 void vivid_x11_update_windows(VividX11App* app);
 void vivid_x11_desktop_event(VividX11App* app, XEvent* event);
+int vivid_x11_check_buttons(VividX11App* app);
 void vivid_x11_icons_init(VividX11App* app);
 void vivid_x11_icons_track(VividX11App* app, Window window, const XWindowAttributes* attrs,
                            Pixmap background);

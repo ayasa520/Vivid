@@ -80,8 +80,9 @@ tools/vivid.sh x11 test
 tools/vivid.sh x11 release
 ```
 
-The test uses `xvfb-run` and `xauth` to create an isolated X server. It covers
-monitor layout, stacking, input pass-through and playback facts without
+The test uses `xvfb-run`, `xauth` and the Xtst development package to simulate
+input on an isolated X server. It covers monitor layout, stacking, input
+pass-through, missing button releases and playback facts without
 starting a producer or requiring a GPU. To check rendering, use the two
 terminals above, open an application over the wallpaper, then pause playback
 and uncover the desktop. The last frame should remain visible.

@@ -37,6 +37,10 @@ clear_output(VividClientOutput* base)
 {
     VividX11Output* output = (VividX11Output*)base;
     if (output->mapped) {
+        for (int i = 0; i < 3; ++i) {
+            if (output->app->buttons[i].output == output)
+                output->app->buttons[i].output = NULL;
+        }
         XUnmapWindow(output->app->display, output->window);
         output->mapped = false;
         output->repaint = false;
@@ -292,10 +296,11 @@ run(VividX11App* app)
                 paint_window(output);
         }
 
+        const int button_timeout = vivid_x11_check_buttons(app);
         XFlush(app->display);
         VividClientPoll set;
         const int timeout = vivid_client_prepare_poll(client, &set, ConnectionNumber(app->display),
-                                                      XPending(app->display) ? 0 : -1);
+                                                      XPending(app->display) ? 0 : button_timeout);
         if (stopping || !client->running)
             break;
         if (poll(set.fds, set.count, timeout) < 0) {

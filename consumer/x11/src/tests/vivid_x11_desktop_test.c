@@ -1,6 +1,7 @@
 #include "vivid_x11.h"
 
 #include <X11/Xatom.h>
+#include <X11/extensions/XTest.h>
 #include <X11/extensions/shape.h>
 #include <json-c/json.h>
 #include <stdlib.h>
@@ -144,6 +145,31 @@ check_flags(VividX11App* app, int fd, uint32_t expected)
 }
 
 static void
+dispatch_events(VividX11App* app)
+{
+    XSync(app->display, False);
+    while (XPending(app->display)) {
+        XEvent event;
+        XNextEvent(app->display, &event);
+        vivid_x11_desktop_event(app, &event);
+    }
+}
+
+static void
+check_button(int fd, uint32_t button, uint32_t state)
+{
+    VividDisplayRecvState frame = receive(fd, VIVID_DISPLAY_REQ_POINTER_BUTTON);
+    uint32_t output, actual_button, actual_state;
+    double x, y;
+    uint64_t time;
+    assert(vivid_display_pointer_button_body_read(frame.body, frame.body_len, &output, &x, &y,
+                                                  &actual_button, &actual_state, &time) == 0);
+    assert(output == 7 && x == 103 && y == 84 && time > 0);
+    assert(button == actual_button && state == actual_state);
+    vivid_display_recv_state_clear(&frame);
+}
+
+static void
 check_pointer(VividX11App* app, int fd, Window frame)
 {
     Display* display = app->display;
@@ -154,11 +180,7 @@ check_pointer(VividX11App* app, int fd, Window frame)
     assert(
         XQueryPointer(display, app->root, &root, &child, &x, &y, &relative_x, &relative_y, &mask));
     assert(child == frame);
-    while (XPending(display)) {
-        XEvent event;
-        XNextEvent(display, &event);
-        vivid_x11_desktop_event(app, &event);
-    }
+    dispatch_events(app);
     VividDisplayRecvState motion = receive(fd, VIVID_DISPLAY_REQ_POINTER_MOTION);
     double local_x, local_y;
     uint32_t output;
@@ -168,15 +190,33 @@ check_pointer(VividX11App* app, int fd, Window frame)
     assert(output == 7 && local_x == 103 && local_y == 84 && timestamp > 0);
     vivid_display_recv_state_clear(&motion);
 
+    struct pollfd peer = { .fd = fd, .events = POLLIN };
+    assert(vivid_x11_check_buttons(app) == -1);
+    for (unsigned button = 1; button <= 3; ++button) {
+        assert(XTestFakeButtonEvent(display, button, True, CurrentTime));
+        dispatch_events(app);
+        check_button(fd, button, VIVID_DISPLAY_BUTTON_PRESSED);
+        app->button_check_usec = 1;
+        assert(vivid_x11_check_buttons(app) > 0);
+        assert(poll(&peer, 1, 0) == 0);
+
+        assert(XTestFakeButtonEvent(display, button, False, CurrentTime));
+        XSync(display, False);
+        /* On the first click the server has released the button but the
+         * consumer has seen no release event. Deliver the queued event late
+         * to verify it cannot send a second release. */
+        if (button != 1)
+            dispatch_events(app);
+        app->button_check_usec = 1;
+        assert(vivid_x11_check_buttons(app) == -1);
+        check_button(fd, button, VIVID_DISPLAY_BUTTON_RELEASED);
+        dispatch_events(app);
+        assert(poll(&peer, 1, 0) == 0);
+    }
+
     /* A root event over an application must not reach the wallpaper. */
     XWarpPointer(display, None, app->root, 0, 0, 0, 0, 40, 35);
-    XSync(display, False);
-    while (XPending(display)) {
-        XEvent event;
-        XNextEvent(display, &event);
-        vivid_x11_desktop_event(app, &event);
-    }
-    struct pollfd peer = { .fd = fd, .events = POLLIN };
+    dispatch_events(app);
     assert(poll(&peer, 1, 0) == 0);
 }
 
@@ -247,12 +287,7 @@ test_desktop(VividX11App* app)
     vivid_x11_update_windows(app);
     check_stack(app, output->window, frame, normal);
     XDestroyWindow(display, desktop);
-    XSync(display, False);
-    while (XPending(display)) {
-        XEvent event;
-        XNextEvent(display, &event);
-        vivid_x11_desktop_event(app, &event);
-    }
+    dispatch_events(app);
     assert(!app->icons[0].damage);
     vivid_x11_icons_finish(app);
     vivid_client_disconnect(&app->client, false);
