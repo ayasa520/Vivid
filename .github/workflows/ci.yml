@@ -43,7 +43,7 @@ jobs:
             libgtk-4-dev gobject-introspection libgirepository1.0-dev \
             libwayland-dev wayland-protocols libgles-dev libjson-c-dev \
             libx11-dev libxext-dev libxrandr-dev libxi-dev libxcomposite-dev \
-            libxdamage-dev libxfixes-dev libx11-xcb-dev libxcb-present-dev xvfb xauth
+            libxdamage-dev libxfixes-dev xvfb xauth
       - uses: actions/checkout@v4
         with:
           submodules: true

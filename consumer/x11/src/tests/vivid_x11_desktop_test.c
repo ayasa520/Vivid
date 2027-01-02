@@ -1,14 +1,12 @@
 #include "vivid_x11.h"
 
 #include <X11/Xatom.h>
-#include <X11/Xlib-xcb.h>
 #include <X11/extensions/shape.h>
 #include <json-c/json.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <xcb/present.h>
 
 #undef NDEBUG
 #include <assert.h>
@@ -183,61 +181,6 @@ check_pointer(VividX11App* app, int fd, Window frame)
 }
 
 static void
-present_pixmap(VividX11Output* output, Pixmap pixmap, uint32_t serial)
-{
-    Display* display = output->app->display;
-    xcb_connection_t* conn = XGetXCBConnection(display);
-    xcb_void_cookie_t cookie = xcb_present_pixmap_checked(
-        conn, output->window, pixmap, serial, None, None, 0, 0, None, None, None,
-        XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL);
-    assert(!xcb_request_check(conn, cookie));
-    for (int i = 0; i < 200; ++i) {
-        int wait_ms = -1;
-        XPending(display);
-        if (vivid_x11_present_ready(output, &wait_ms) && output->pace_swaps)
-            return;
-        usleep(5000);
-    }
-    assert(0 && "missing Present pixmap completion");
-}
-
-static void
-test_present(VividX11App* app)
-{
-    Display* display = app->display;
-    VividX11Output output = { .app = app };
-    output.window = XCreateSimpleWindow(display, app->root, 0, 0, 64, 64, 0, 0, 0);
-    Pixmap pixmap = XCreatePixmap(display, output.window, 64, 64, DefaultDepth(display, app->screen));
-    XMapWindow(display, output.window);
-    XSync(display, False);
-    vivid_x11_present_init(&output);
-    assert(output.present_events);
-
-    /* A native driver that never presents a pixmap must not stall just
-     * because the X server advertises Present. */
-    int wait_ms = -1;
-    vivid_x11_present_submitted(&output);
-    assert(vivid_x11_present_ready(&output, &wait_ms) && wait_ms == -1);
-
-    /* After observing a swap, defer the next repaint without blocking
-     * the producer socket or extending another output's poll deadline. */
-    present_pixmap(&output, pixmap, 1);
-    vivid_x11_present_submitted(&output);
-    assert(!vivid_x11_present_ready(&output, &wait_ms) && wait_ms > 0);
-    wait_ms = 5;
-    assert(!vivid_x11_present_ready(&output, &wait_ms) && wait_ms == 5);
-    present_pixmap(&output, pixmap, 2);
-    assert(!output.swap_pending_since);
-
-    vivid_x11_present_submitted(&output);
-    output.swap_pending_since = 1;
-    assert(vivid_x11_present_ready(&output, &wait_ms) && !output.pace_swaps);
-    vivid_x11_present_finish(&output);
-    XFreePixmap(display, pixmap);
-    XDestroyWindow(display, output.window);
-}
-
-static void
 test_desktop(VividX11App* app)
 {
     Display* display = app->display;
@@ -333,7 +276,6 @@ main(void)
     assert(!vivid_x11_desktop_init(&duplicate));
     test_icons();
     test_monitors(&app);
-    test_present(&app);
     test_desktop(&app);
     XCloseDisplay(app.display);
     return 0;

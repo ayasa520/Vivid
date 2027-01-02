@@ -29,7 +29,8 @@ the default `$XDG_RUNTIME_DIR/vivid/display-v1.sock` with the same
 
 For **i3**, copy the line in [i3.conf](examples/i3.conf) into
 `~/.config/i3/config`. The wallpaper bypasses tiling. No floating rule is
-needed.
+needed. To see the wallpaper through a transparent terminal, run a compositor
+such as picom or xcompmgr.
 
 For **Xfce, Cinnamon and MATE**, add `vivid-x11-consumer` to your desktop's
 startup applications or copy [the autostart entry](examples/vivid-x11-consumer.desktop)
@@ -44,9 +45,6 @@ login separately if desired.
   One window covers each distinct rectangle, including virtual monitors.
   The consumer follows mode changes and reconnects when displays are added
   or removed. Servers without RandR 1.5 use a single window for the X screen.
-- The consumer tracks X Present completions when the driver uses them.
-  If the server slows presentation, each monitor keeps the latest frame
-  in a private texture so the producer can reuse its buffers.
 - The default `--layer auto` keeps the wallpaper below applications and
   panels. It passes clicks through to the desktop and forwards desktop
   pointer motion, buttons and scrolling to interactive wallpapers. The
@@ -72,9 +70,9 @@ login separately if desired.
 
 The consumer needs CMake 3.24 or newer, Ninja, a C11 compiler, Python 3.11+
 for the protocol check, pkg-config, json-c, libdrm, EGL, GLES 2 and the
-X11, Xext, Xrandr (1.5+), Xi, Xcomposite, Xdamage, Xfixes, X11-XCB and
-XCB Present development packages. GBM is used when available. The GPU driver
-must support DMA-BUF import through EGL on X11. The producer also needs Vulkan.
+X11, Xext, Xrandr (1.5+), Xi, Xcomposite, Xdamage and Xfixes development
+packages. GBM is used when available. The GPU driver must support DMA-BUF
+import through EGL on X11. The producer also needs Vulkan.
 
 ```sh
 tools/vivid.sh x11 build
@@ -83,10 +81,10 @@ tools/vivid.sh x11 release
 ```
 
 The test uses `xvfb-run` and `xauth` to create an isolated X server. It covers
-monitor layout, stacking, input pass-through, presentation and playback facts
-without starting a producer or requiring a GPU. To check rendering, use the
-two terminals above, open an application over the wallpaper, then pause
-playback and uncover the desktop. The last frame should remain visible.
+monitor layout, stacking, input pass-through and playback facts without
+starting a producer or requiring a GPU. To check rendering, use the two
+terminals above, open an application over the wallpaper, then pause playback
+and uncover the desktop. The last frame should remain visible.
 
 The local executable is `.build/build/vivid-x11-consumer`. Release builds
 link json-c statically and write `.build/dist/vivid-x11-consumer-<version>-<arch>`.

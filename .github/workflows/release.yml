@@ -365,7 +365,7 @@ jobs:
           git gcc cmake ninja-build meson pkgconf-pkg-config
           wayland-devel libglvnd-devel mesa-libEGL-devel mesa-libgbm-devel libdrm-devel
           libX11-devel libXext-devel libXrandr-devel libXi-devel
-          libXcomposite-devel libXdamage-devel libXfixes-devel libxcb-devel
+          libXcomposite-devel libXdamage-devel libXfixes-devel
           vulkan-headers vulkan-loader-devel python3.11 curl tar xz
       - uses: actions/checkout@v4
       - name: Build layer-shell consumer

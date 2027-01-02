@@ -40,7 +40,6 @@ clear_output(VividClientOutput* base)
         XUnmapWindow(output->app->display, output->window);
         output->mapped = false;
         output->repaint = false;
-        output->swap_pending_since = 0;
     }
 }
 
@@ -104,7 +103,6 @@ paint_window(VividX11Output* output)
         vivid_client_warn("eglSwapBuffers on %s failed: EGL error 0x%x", base->name, eglGetError());
         return;
     }
-    vivid_x11_present_submitted(output);
     if (!output->mapped) {
         output->mapped = true;
         XMapWindow(output->app->display, output->window);
@@ -124,12 +122,8 @@ present_output(VividClientOutput* base)
         base->app->running = false;
         return;
     }
-    if (vivid_client_output_draw(base)) {
-        if (output->mapped)
-            output->repaint = true;
-        else
-            paint_window(output);
-    }
+    if (vivid_client_output_draw(base))
+        paint_window(output);
 }
 
 static bool
@@ -153,7 +147,6 @@ create_window(VividX11Output* output)
         return false;
     vivid_x11_configure_window(output);
     XSync(app->display, False);
-    vivid_x11_present_init(output);
 
     VividClientEgl* egl = &app->client.egl;
     /* EXT_platform_x11 takes the address of the XID. The older EGL API
@@ -186,7 +179,6 @@ destroy_outputs(VividX11App* app)
             eglMakeCurrent(egl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             eglDestroySurface(egl->display, surface);
         }
-        vivid_x11_present_finish(output);
         if (output->window)
             XDestroyWindow(app->display, output->window);
         *output = (VividX11Output){ 0 };
@@ -294,24 +286,16 @@ run(VividX11App* app)
         if (app->windows_dirty)
             vivid_x11_update_windows(app);
         vivid_x11_icons_dispatch(app);
-
-        /* XPending can read Present events into XCB's special queues
-         * without reporting a normal X event. Drain those queues last,
-         * and check both again after a swap that could also read the
-         * shared connection. A paused producer may never wake us up. */
-        int wait_ms = XPending(app->display) ? 0 : -1;
         for (uint32_t i = 0; i < client->n_outputs; ++i) {
             VividX11Output* output = &app->outputs[i];
-            if (output->repaint && output->mapped && vivid_x11_present_ready(output, &wait_ms)) {
+            if (output->repaint && output->mapped)
                 paint_window(output);
-                wait_ms = 0;
-            }
         }
 
         XFlush(app->display);
         VividClientPoll set;
-        const int timeout =
-            vivid_client_prepare_poll(client, &set, ConnectionNumber(app->display), wait_ms);
+        const int timeout = vivid_client_prepare_poll(client, &set, ConnectionNumber(app->display),
+                                                      XPending(app->display) ? 0 : -1);
         if (stopping || !client->running)
             break;
         if (poll(set.fds, set.count, timeout) < 0) {
