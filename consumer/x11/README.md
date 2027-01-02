@@ -47,9 +47,11 @@ login separately if desired.
   or removed. Servers without RandR 1.5 use a single window for the X screen.
 - The default `--layer auto` keeps the wallpaper below applications and
   panels. It passes clicks through to the desktop and forwards desktop
-  pointer motion, buttons and scrolling to interactive wallpapers. The
-  consumer reports visible, focused, maximized and fullscreen windows per
-  monitor for playback rules.
+  pointer motion, buttons and scrolling to interactive wallpapers. If the
+  desktop captures the pointer during a drag, Vivid tracks movement over
+  the original desktop and monitor until the button is released. The consumer
+  reports visible, focused, maximized and fullscreen windows per monitor
+  for playback rules.
 - Nemo, Caja and xfdesktop keep handling icons, selection and context menus.
   If their desktop window covers the wallpaper, Vivid can composite the
   icon layer from transparency, the desktop's background pixmap or a solid
@@ -82,7 +84,7 @@ tools/vivid.sh x11 release
 
 The test uses `xvfb-run`, `xauth` and the Xtst development package to simulate
 input on an isolated X server. It covers monitor layout, stacking, input
-pass-through, missing button releases and playback facts without
+pass-through, missing drag and release events and playback facts without
 starting a producer or requiring a GPU. To check rendering, use the two
 terminals above, open an application over the wallpaper, then pause playback
 and uncover the desktop. The last frame should remain visible.

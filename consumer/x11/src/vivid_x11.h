@@ -47,6 +47,7 @@ typedef struct {
 
 typedef struct {
     VividX11Output* output;
+    Window desktop_frame;
     int device;
 } VividX11Button;
 

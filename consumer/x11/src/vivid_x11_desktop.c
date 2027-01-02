@@ -358,6 +358,13 @@ vivid_x11_update_windows(VividX11App* app)
     }
 }
 
+static bool
+pointer_in_output(const VividX11Output* output, double x, double y)
+{
+    return output->mapped && x >= 0 && y >= 0 && x < output->base.configured_w &&
+           y < output->base.configured_h;
+}
+
 static void
 release_button(VividX11App* app, int button, uint64_t now)
 {
@@ -379,23 +386,34 @@ vivid_x11_check_buttons(VividX11App* app)
     if (now < app->button_check_usec)
         return (int)((app->button_check_usec - now + 999) / 1000);
 
-    /* A desktop manager can take an implicit grab on press. Only the grab
-     * owner gets the release, even if the pointer never moves. Check just
-     * the master devices whose presses we forwarded. Keep the last desktop
-     * position so a release over an application cannot redirect the click. */
+    /* A desktop manager's implicit grab can hide both motion and release.
+     * Sample only devices whose presses we forwarded. XIQueryPointer on
+     * the root identifies the outer frame, not the reparented desktop.
+     * Keep the last desktop position while over another application. */
     app->button_check_usec = 0;
     for (int button = 1; button <= 3; ++button) {
         const VividX11Button* held = &app->buttons[button - 1];
-        if (!held->output)
+        VividX11Output* output = held->output;
+        if (!output)
             continue;
         Window root, child;
         double rx, ry, x, y;
         XIButtonState state = { 0 };
         XIModifierState mods;
         XIGroupState group;
-        if (XIQueryPointer(app->display, held->device, app->root, &root, &child, &rx, &ry,
-                           &x, &y, &state, &mods, &group) &&
-            state.mask_len > 0 && XIMaskIsSet(state.mask, button))
+        const bool same_screen = XIQueryPointer(app->display, held->device, app->root, &root,
+                                                &child, &rx, &ry, &x, &y, &state, &mods, &group);
+        if (same_screen && child == held->desktop_frame) {
+            x = rx - output->base.x;
+            y = ry - output->base.y;
+            if (pointer_in_output(output, x, y) &&
+                (x != output->pointer_x || y != output->pointer_y)) {
+                output->pointer_x = x;
+                output->pointer_y = y;
+                vivid_client_send_pointer_motion(&output->base, x, y, now);
+            }
+        }
+        if (same_screen && state.mask_len > 0 && XIMaskIsSet(state.mask, button))
             app->button_check_usec = now + BUTTON_CHECK_MS * 1000;
         else
             release_button(app, button, now);
@@ -414,7 +432,7 @@ pointer_event(VividX11App* app, const XIDeviceEvent* event)
         VividClientOutput* base = &output->base;
         double x = event->root_x - base->x;
         double y = event->root_y - base->y;
-        if (!output->mapped || x < 0 || y < 0 || x >= base->configured_w || y >= base->configured_h)
+        if (!pointer_in_output(output, x, y))
             continue;
         uint64_t now = vivid_client_monotonic_usec();
         const int button = event->detail;
@@ -429,7 +447,11 @@ pointer_event(VividX11App* app, const XIDeviceEvent* event)
             if (press || held->device == event->deviceid)
                 release_button(app, button, now);
             if (press) {
-                *held = (VividX11Button){ output, event->deviceid };
+                *held = (VividX11Button){
+                    .output = output,
+                    .desktop_frame = event->event == app->root ? None : root_child(app, event->event),
+                    .device = event->deviceid,
+                };
                 if (!app->button_check_usec)
                     app->button_check_usec = now + BUTTON_CHECK_MS * 1000;
                 vivid_client_send_pointer_button(base, x, y, button, VIVID_DISPLAY_BUTTON_PRESSED,

@@ -156,7 +156,20 @@ dispatch_events(VividX11App* app)
 }
 
 static void
-check_button(int fd, uint32_t button, uint32_t state)
+check_motion(int fd, double expected_x, double expected_y)
+{
+    VividDisplayRecvState frame = receive(fd, VIVID_DISPLAY_REQ_POINTER_MOTION);
+    uint32_t output;
+    double x, y;
+    uint64_t time;
+    assert(vivid_display_pointer_motion_body_read(frame.body, frame.body_len, &output, &x, &y,
+                                                  &time) == 0);
+    assert(output == 7 && x == expected_x && y == expected_y && time > 0);
+    vivid_display_recv_state_clear(&frame);
+}
+
+static void
+check_button(int fd, uint32_t button, uint32_t state, double expected_x, double expected_y)
 {
     VividDisplayRecvState frame = receive(fd, VIVID_DISPLAY_REQ_POINTER_BUTTON);
     uint32_t output, actual_button, actual_state;
@@ -164,9 +177,19 @@ check_button(int fd, uint32_t button, uint32_t state)
     uint64_t time;
     assert(vivid_display_pointer_button_body_read(frame.body, frame.body_len, &output, &x, &y,
                                                   &actual_button, &actual_state, &time) == 0);
-    assert(output == 7 && x == 103 && y == 84 && time > 0);
+    assert(output == 7 && x == expected_x && y == expected_y && time > 0);
     assert(button == actual_button && state == actual_state);
     vivid_display_recv_state_clear(&frame);
+}
+
+static int
+sample_during_grab(VividX11App* app)
+{
+    /* Discard the events xfdesktop would have received exclusively and
+     * advance the check without depending on the wall clock. */
+    XSync(app->display, True);
+    app->button_check_usec = 1;
+    return vivid_x11_check_buttons(app);
 }
 
 static void
@@ -181,21 +204,14 @@ check_pointer(VividX11App* app, int fd, Window frame)
         XQueryPointer(display, app->root, &root, &child, &x, &y, &relative_x, &relative_y, &mask));
     assert(child == frame);
     dispatch_events(app);
-    VividDisplayRecvState motion = receive(fd, VIVID_DISPLAY_REQ_POINTER_MOTION);
-    double local_x, local_y;
-    uint32_t output;
-    uint64_t timestamp;
-    assert(vivid_display_pointer_motion_body_read(motion.body, motion.body_len, &output, &local_x,
-                                                  &local_y, &timestamp) == 0);
-    assert(output == 7 && local_x == 103 && local_y == 84 && timestamp > 0);
-    vivid_display_recv_state_clear(&motion);
+    check_motion(fd, 103, 84);
 
     struct pollfd peer = { .fd = fd, .events = POLLIN };
     assert(vivid_x11_check_buttons(app) == -1);
     for (unsigned button = 1; button <= 3; ++button) {
         assert(XTestFakeButtonEvent(display, button, True, CurrentTime));
         dispatch_events(app);
-        check_button(fd, button, VIVID_DISPLAY_BUTTON_PRESSED);
+        check_button(fd, button, VIVID_DISPLAY_BUTTON_PRESSED, 103, 84);
         app->button_check_usec = 1;
         assert(vivid_x11_check_buttons(app) > 0);
         assert(poll(&peer, 1, 0) == 0);
@@ -209,13 +225,42 @@ check_pointer(VividX11App* app, int fd, Window frame)
             dispatch_events(app);
         app->button_check_usec = 1;
         assert(vivid_x11_check_buttons(app) == -1);
-        check_button(fd, button, VIVID_DISPLAY_BUTTON_RELEASED);
+        check_button(fd, button, VIVID_DISPLAY_BUTTON_RELEASED, 103, 84);
         dispatch_events(app);
         assert(poll(&peer, 1, 0) == 0);
     }
 
-    /* A root event over an application must not reach the wallpaper. */
+    /* Recover each new desktop position once, even with a WM frame and
+     * an output whose origin differs from the root's. */
+    assert(XTestFakeButtonEvent(display, 1, True, CurrentTime));
+    dispatch_events(app);
+    check_button(fd, 1, VIVID_DISPLAY_BUTTON_PRESSED, 103, 84);
+    XWarpPointer(display, None, app->root, 0, 0, 0, 0, 160, 120);
+    assert(sample_during_grab(app) > 0);
+    check_motion(fd, 140, 110);
+    assert(sample_during_grab(app) > 0);
+    assert(poll(&peer, 1, 0) == 0);
+
+    /* A final move and release can both happen between two checks. */
+    XWarpPointer(display, None, app->root, 0, 0, 0, 0, 190, 140);
+    assert(XTestFakeButtonEvent(display, 1, False, CurrentTime));
+    assert(sample_during_grab(app) == -1);
+    check_motion(fd, 170, 130);
+    check_button(fd, 1, VIVID_DISPLAY_BUTTON_RELEASED, 170, 130);
+
+    /* Crossing an application must not send its coordinates to the wallpaper. */
+    assert(XTestFakeButtonEvent(display, 1, True, CurrentTime));
+    dispatch_events(app);
+    check_button(fd, 1, VIVID_DISPLAY_BUTTON_PRESSED, 170, 130);
     XWarpPointer(display, None, app->root, 0, 0, 0, 0, 40, 35);
+    assert(sample_during_grab(app) > 0);
+    assert(poll(&peer, 1, 0) == 0);
+    assert(XTestFakeButtonEvent(display, 1, False, CurrentTime));
+    assert(sample_during_grab(app) == -1);
+    check_button(fd, 1, VIVID_DISPLAY_BUTTON_RELEASED, 170, 130);
+
+    /* A root event over an application must not reach the wallpaper. */
+    XWarpPointer(display, None, app->root, 0, 0, 0, 0, 41, 35);
     dispatch_events(app);
     assert(poll(&peer, 1, 0) == 0);
 }
