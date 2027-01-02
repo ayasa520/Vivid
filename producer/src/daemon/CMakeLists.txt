@@ -103,10 +103,11 @@ add_library(vivid_transition_gpu STATIC
   ../graphics/vivid_vulkan_transfer.cpp
 )
 target_compile_features(vivid_transition_gpu PRIVATE cxx_std_20)
+target_compile_definitions(vivid_transition_gpu PRIVATE VIVID_REPEATED_VULKAN_INSTANCES)
 target_include_directories(vivid_transition_gpu PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR} ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS} ${VULKAN_INCLUDE_DIRS})
 target_link_libraries(vivid_transition_gpu PRIVATE
-  PkgConfig::LIBDRM PkgConfig::GIO PNG::PNG ${VULKAN_LIBRARIES})
+  PkgConfig::LIBDRM PkgConfig::GIO PNG::PNG ${VULKAN_LIBRARIES} ${CMAKE_DL_LIBS})
 
 add_executable(vivid-producer ${VIVID_PRODUCER_DAEMON_SOURCES})
 target_include_directories(vivid-producer PRIVATE

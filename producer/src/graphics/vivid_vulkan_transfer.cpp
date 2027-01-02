@@ -14,11 +14,75 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#if defined(VIVID_REPEATED_VULKAN_INSTANCES) && defined(__GLIBC__)
+#include <cstddef>
+#include <dlfcn.h>
+#include <link.h>
+#include <memory>
+#include <set>
+#endif
 
 namespace vivid::vulkan
 {
 namespace
 {
+
+#if defined(VIVID_REPEATED_VULKAN_INSTANCES) && defined(__GLIBC__)
+// Repeatedly unloading a driver can leave holes in glibc's fixed static
+// thread-local storage area. Once it fills up, the Vulkan loader can no
+// longer load that driver. Only consider modules that both provide TLS and
+// use the static model. The driver itself can reference another module's
+// TLS without providing any of its own.
+using ModulePaths = std::set<std::string>;
+
+int collect_static_tls(dl_phdr_info* info, size_t size, void* data)
+{
+    if (size < offsetof(dl_phdr_info, dlpi_tls_modid) + sizeof(info->dlpi_tls_modid) ||
+        !info->dlpi_tls_modid || !info->dlpi_name[0])
+        return 0;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& header = info->dlpi_phdr[i];
+        if (header.p_type != PT_DYNAMIC)
+            continue;
+        const auto* entries = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + header.p_vaddr);
+        const auto count = header.p_memsz / sizeof(*entries);
+        for (size_t j = 0; j < count && entries[j].d_tag != DT_NULL; ++j) {
+            if (entries[j].d_tag == DT_FLAGS && (entries[j].d_un.d_val & DF_STATIC_TLS)) {
+                static_cast<ModulePaths*>(data)->emplace(info->dlpi_name);
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+ModulePaths static_tls_modules()
+{
+    ModulePaths modules;
+    dl_iterate_phdr(collect_static_tls, &modules);
+    return modules;
+}
+
+struct ReleaseModule {
+    void operator()(void* handle) const { dlclose(handle); }
+};
+
+auto retain_driver_tls(const ModulePaths& before)
+{
+    std::vector<std::unique_ptr<void, ReleaseModule>> retained;
+    // Acquire references outside the module walk. Never load a library that
+    // has gone away, and let the Vulkan instance close unused GPU devices.
+    for (const auto& path : static_tls_modules()) {
+        if (before.contains(path))
+            continue;
+        if (auto* handle = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL))
+            retained.emplace_back(handle);
+        else
+            g_debug("VividVulkan: cannot retain TLS module %s", path.c_str());
+    }
+    return retained;
+}
+#endif
 
 bool create_instance(VkInstance& instance, const char* app_name)
 {
@@ -38,9 +102,20 @@ bool create_instance(VkInstance& instance, const char* app_name)
     // Serialize loader initialization across independent output routes.
     static std::mutex mutex;
     std::lock_guard lock(mutex);
+#if defined(VIVID_REPEATED_VULKAN_INSTANCES) && defined(__GLIBC__)
+    // Only the daemon repeatedly creates short-lived transfer instances.
+    // Defer this work until the first transition or screenshot, and bound
+    // it to the dependencies introduced during the first successful load.
+    static const auto before = static_tls_modules();
+#endif
     const auto status = vkCreateInstance(&info, nullptr, &instance);
     if (status != VK_SUCCESS)
         g_warning("%s: vkCreateInstance failed (%d)", app_name, status);
+#if defined(VIVID_REPEATED_VULKAN_INSTANCES) && defined(__GLIBC__)
+    else {
+        static const auto retained = retain_driver_tls(before);
+    }
+#endif
     return status == VK_SUCCESS;
 }
 
