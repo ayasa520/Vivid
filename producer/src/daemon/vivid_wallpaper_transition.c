@@ -384,9 +384,11 @@ transition_tick(gpointer data)
     if (slot == t->pool.n_buffers)
         return G_SOURCE_CONTINUE;
 
-    // Poll acquire fences without blocking the GLib main loop. Between
-    // worker frames the GPU reuses its private copy at display cadence.
-    gint input = -1;
+    // The first submission must copy the input saved between ticks if the
+    // newest frame is still rendering. Subsequent ticks can reuse the GPU
+    // copy while polling new acquire fences without blocking the main loop.
+    gint input = !t->start_usec && t->current.release_point
+        ? (gint)t->current.buffer_index : -1;
     if (t->latest.release_point) {
         const gint rc = t->latest.acquire_sync_fd < 0
             ? 0 : vivid_sync_file_wait(t->latest.acquire_sync_fd, 0);
@@ -426,7 +428,17 @@ vivid_transition_offer(RenderRoute* route, VividProducerRendererFrame* frame)
     VividWallpaperTransition* t = route->transition;
     if (!t || !t->gpu || t->generation != vivid_producer_renderer_generation(route->renderer))
         return FALSE;
-    vivid_frame_discard(route->renderer, &t->latest);
+    // A worker running at the display rate can offer an unsignaled frame
+    // just before every tick. Save the first completed input in the unused
+    // current slot before replacing it. A newer ready frame still wins on
+    // the tick, and finish can always forward the latest frame and fence.
+    if (!t->current.release_point && t->latest.release_point &&
+        (t->latest.acquire_sync_fd < 0 ||
+         vivid_sync_file_wait(t->latest.acquire_sync_fd, 0) == 0)) {
+        t->current = t->latest;
+    } else {
+        vivid_frame_discard(route->renderer, &t->latest);
+    }
     t->latest = *frame;
     frame->acquire_sync_fd = -1;
     frame->release_point = 0;
