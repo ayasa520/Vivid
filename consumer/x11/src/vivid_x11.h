@@ -6,6 +6,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xrandr.h>
+#include <xcb/xcb.h>
 
 typedef struct {
     char name[64];
@@ -39,6 +40,9 @@ typedef struct {
     Window window;
     bool mapped;
     bool repaint;
+    xcb_special_event_t* present_events;
+    bool pace_swaps;
+    uint64_t swap_pending_since;
     GLuint texture;
     GLuint framebuffer;
     int texture_w, texture_h;
@@ -89,3 +93,7 @@ bool vivid_x11_icons_extract(VividX11Icons* source, uint32_t* pixels, const uint
 void vivid_x11_icons_dispatch(VividX11App* app);
 void vivid_x11_icons_paint(VividX11Output* output);
 void vivid_x11_icons_finish(VividX11App* app);
+void vivid_x11_present_init(VividX11Output* output);
+void vivid_x11_present_finish(VividX11Output* output);
+bool vivid_x11_present_ready(VividX11Output* output, int* timeout_ms);
+void vivid_x11_present_submitted(VividX11Output* output);

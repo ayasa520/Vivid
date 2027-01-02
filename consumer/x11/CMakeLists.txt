@@ -7,13 +7,15 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11 xext xrandr>=1.5 xi xcomposite xdamage xfixes)
+pkg_check_modules(X11 REQUIRED IMPORTED_TARGET
+    x11 xext xrandr>=1.5 xi xcomposite xdamage xfixes x11-xcb xcb-present)
 
 include(../common/client/vivid_client.cmake)
 add_library(vivid_x11 STATIC
     src/vivid_x11_monitors.c
     src/vivid_x11_desktop.c
     src/vivid_x11_icons.c
+    src/vivid_x11_present.c
 )
 vivid_add_display_client(vivid_x11 x11)
 target_include_directories(vivid_x11 PUBLIC src)
